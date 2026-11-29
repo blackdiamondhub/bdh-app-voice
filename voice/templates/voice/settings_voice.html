@@ -50,6 +50,11 @@
 
     function summary(d) {
         var el = document.getElementById('vo-summary');
+        if (!d.switched_on) {
+            el.innerHTML = '<span class="vo-off">The voice assistant is switched off.</span> Screens don’t stream to it. ' +
+                'Turn it on with the button on the home screen or in Settings → Voice assistant.';
+            return;
+        }
         if (!d.listen) {
             el.innerHTML = '<span class="vo-off">Listening is off.</span> Turn on “Listen for the wake word” in the app’s settings.';
             return;

@@ -57,6 +57,15 @@ END_TOOL_DEF = {"type": "function", "name": END_TOOL,
                 "description": "Stop listening and go back to waiting for the wake word. Call it "
                                "when the person is done, after a short goodbye.",
                 "parameters": {"type": "object", "properties": {}}}
+OFF_TOOL = "turn_off_assistant"  # handled here: flips the hub's voice assistant switch
+OFF_TOOL_DEF = {"type": "function", "name": OFF_TOOL,
+                "description": "Turn yourself (the voice assistant) off on every screen: you stop listening "
+                               "for the wake word until someone taps the Assistant button on the home "
+                               "screen. Only when asked to turn yourself off, mute yourself or stop "
+                               "listening for good. Then just say something like \"Okay, I'm off.\" "
+                               "You can't be turned back on by voice.",
+                "parameters": {"type": "object", "properties": {}}}
+OFF_REASON = "asked by voice"
 LOG_TEXT = 500  # transcript characters kept per log line
 NOT_CONFIGURED = "The assistant isn't set up yet."
 BUSY = "The assistant is busy, try again in a moment."
@@ -152,10 +161,10 @@ def realtime_url(endpoint, model):
 
 
 def function_tools(listed):
-    """The gateway's tools as realtime function tools, plus :data:`END_TOOL`."""
-    out = [END_TOOL_DEF]
+    """The gateway's tools as realtime function tools, plus :data:`END_TOOL` and :data:`OFF_TOOL`."""
+    out = [END_TOOL_DEF, OFF_TOOL_DEF]
     for t in listed:
-        if t.get("name") == END_TOOL:
+        if t.get("name") in (END_TOOL, OFF_TOOL):
             continue
         desc = t.get("description") or ""
         if t.get("title"):
@@ -215,6 +224,7 @@ class Out:
 
     async def close(self, code=1000):
         await self._raw({"type": "websocket.close", "code": code})
+        self.closed = True
 
     async def _raw(self, message):
         if self.closed:
@@ -299,6 +309,7 @@ class Conversation:
         self.tool_tasks = {}  # call_id -> task
         self.followups = 0  # response.create calls waiting on tools
         self.ending = False  # the model called END_TOOL; end once its goodbye has played
+        self.switched_off = False  # asked to turn the assistant off: end once the reply has played
         self.last_activity = time.monotonic()
         # Playback (what the screen is playing)
         self.speaking = False
@@ -425,7 +436,7 @@ class Conversation:
             t.cancel()
         if self._grace:
             self._grace.cancel()
-        if self.speaking and self.reason not in ("idle", "done"):
+        if self.speaking and self.reason not in ("idle", "done", "switched_off"):
             await self.out.text({"type": "speak_stop"})
         self.speaking = False
         self._publish_turn()
@@ -497,6 +508,8 @@ class Conversation:
                         raise exc
                 if reader in done:
                     raise RealtimeError("the realtime socket closed")
+                if self.switched_off:
+                    return "switched_off"
                 return "done" if self.ending else "idle"
             finally:
                 for t in (pump, watch, reader):
@@ -528,7 +541,7 @@ class Conversation:
             if busy:
                 continue
             quiet_since = max(self.last_activity, self.playback_end)
-            if self.ending and now >= self.playback_end:
+            if (self.ending or self.switched_off) and now >= self.playback_end:
                 return
             if now - quiet_since >= self.cfg.follow_up_seconds:
                 return
@@ -814,8 +827,27 @@ class Conversation:
 
     # --- tools ----------------------------------------------------------------------
 
+    def _switch_off(self):
+        """:data:`OFF_TOOL`: turn the hub's voice assistant switch off (in a thread)."""
+        from bdh_sdk import assistant as switch
+
+        try:
+            state = switch.set_enabled(False, OFF_REASON)
+        except rpc.BrokerError as exc:
+            log.warning("screen %s: couldn't turn the assistant off: %s", self.screen.display, exc)
+            return {"ok": False, "error": "the hub refused; the Assistant button on the home screen turns it off"}
+        except Exception as exc:
+            log.warning("screen %s: couldn't turn the assistant off: %s", self.screen.display, exc)
+            return {"ok": False, "error": "unavailable; the Assistant button on the home screen turns it off"}
+        self.switched_off = True
+        config.note_switch(state)
+        log.info("screen %s: the assistant was asked to turn itself off", self.screen.display)
+        return {"ok": True, "result": "off; only a tap on the screen or an owner turns it back on"}
+
     def _call(self, name, args):
         """Run a tool through the gateway (in a thread). Reopens an expired session once."""
+        if name == OFF_TOOL:
+            return self._switch_off()
         if self.token is None:
             return {"ok": False, "error": "no tools are available on this screen"}
         for attempt in (1, 2):

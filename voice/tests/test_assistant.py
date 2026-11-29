@@ -273,8 +273,8 @@ class ConversationTests(_Assistant, SimpleTestCase):
         session = rt.events("session.update")[0]["session"]
         self.assertEqual(session["type"], "realtime")
         self.assertIn("Black Diamond Lodge", session["instructions"])
-        self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "fireplace_on"])
-        self.assertEqual(session["tools"][1]["parameters"]["required"], ["level"])
+        self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant", "fireplace_on"])
+        self.assertEqual(session["tools"][2]["parameters"]["required"], ["level"])
         self.assertEqual(session["audio"]["output"]["voice"], "marin")
         self.assertEqual(session["audio"]["input"]["format"], {"type": "audio/pcm", "rate": 24000})
         self.assertEqual(session["audio"]["input"]["turn_detection"]["type"], "semantic_vad")
@@ -497,6 +497,55 @@ class ConversationTests(_Assistant, SimpleTestCase):
         end = asyncio.run(go())
         self.assertEqual(end["reason"], "error")
         self.assertTrue(end["message"])
+
+    def test_turn_yourself_off(self):
+        """The assistant switches itself off, says so, then the screen is told to stop."""
+        async def script(rt, ws):
+            await rt.wait_for("input_audio_buffer.append")
+            self.tool_output = await ask_tool(rt, ws, fc_item(name=assistant.OFF_TOOL, arguments="{}"))
+            await reply(rt, ws, "r2", "a1", "Okay, I'm off.", b"\x01\x00" * 4800)
+
+        async def go():
+            async with FakeRealtime(script) as rt:
+                self.use(rt, follow_up_seconds=30)
+                async with Kiosk() as kiosk:
+                    kiosk.push(tone(1.0))
+                    end = await kiosk.wait_for("conversation_end")
+                    kiosk.push(tone(0.5))  # the next audio closes the socket
+                    off = await kiosk.wait_for("config")
+                    await until(lambda: kiosk.task.done(), what="listen socket closed")
+                    return end, off, kiosk
+
+        end, off, kiosk = asyncio.run(go())
+        self.assertEqual(self.tool_output["ok"], True)
+        self.assertEqual(end["reason"], "switched_off")  # after the reply played, not cut off
+        self.assertIn(("assistant", "Okay, I'm off."),
+                      [(m["role"], m["text"]) for m in kiosk.texts("transcript") if m["final"]])
+        self.assertEqual(off, {"type": "config", "listen": False, "assistant_off": True})
+        self.assertFalse(self.broker.assistant["enabled"])
+        self.assertEqual(self.broker.assistant["source"], "app:voice")
+        self.assertEqual(self.broker.assistant["reason"], assistant.OFF_REASON)
+        self.assertEqual(self.broker.tool_calls, [])  # not a gateway tool
+        self.assertTrue(config.known_off())
+
+    def test_turn_yourself_off_refused(self):
+        self.broker.permissions = [p for p in self.broker.permissions if p != "assistant.control"]
+
+        async def script(rt, ws):
+            await rt.wait_for("input_audio_buffer.append")
+            self.tool_output = await ask_tool(rt, ws, fc_item(name=assistant.OFF_TOOL, arguments="{}"))
+
+        async def go():
+            async with FakeRealtime(script) as rt:
+                self.use(rt, follow_up_seconds=1)
+                async with Kiosk() as kiosk:
+                    kiosk.push(tone(1.0))
+                    await kiosk.wait_for("conversation_end")
+
+        asyncio.run(go())
+        self.assertFalse(self.tool_output["ok"])
+        self.assertTrue(self.broker.assistant["enabled"])
+        self.assertFalse(config.known_off())
 
 
 class RecordTests(_Assistant, SimpleTestCase):
@@ -799,7 +848,7 @@ class GatewayRefusedTests(_Assistant, SimpleTestCase):
         rt = asyncio.run(go())
         session = rt.events("session.update")[0]["session"]
         # Only the built-in end_conversation, which never reaches the gateway.
-        self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation"])
+        self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant"])
         self.assertFalse(self.tool_output["ok"])
         self.assertEqual(self.broker.tool_calls, [])
 
@@ -893,7 +942,7 @@ class HelperTests(SimpleTestCase):
         self.assertTrue(cfg.assistant)
 
     def test_confirm_tools_say_so(self):
-        [_, t] = assistant.function_tools([{"name": "a", "title": "Unlock", "description": "Unlock the door.",
+        [_, _, t] = assistant.function_tools([{"name": "a", "title": "Unlock", "description": "Unlock the door.",
                                          "parameters": {"type": "object", "properties": {}},
                                          "confirm": True}])
         self.assertEqual(t["description"], "Unlock: Unlock the door. (confirm first)")

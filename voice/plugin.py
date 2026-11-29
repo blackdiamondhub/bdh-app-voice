@@ -88,7 +88,8 @@ spec = PluginSpec(
     # stays.read: no training clips are collected while guests stay (by default), and
     # transcripts stay out of the log then.
     # events.subscribe:sentinel/sync: the sentinel asks for conversation records it missed.
-    permissions=("tools", "stays.read", "events.subscribe:sentinel/sync"),
+    # assistant.control: "turn yourself off" flips the hub's voice assistant switch.
+    permissions=("tools", "stays.read", "events.subscribe:sentinel/sync", "assistant.control"),
     # The kiosks reach the app through the hub; the realtime API is on the
     # internet. Host networking (lan) also reaches it directly; if an admin
     # hasn't allowed lan the app runs as outbound and goes through the proxy.
