@@ -12,7 +12,9 @@ answers with text JSON:
   proxy) and reconnect;
 - ``{"type": "wake", "word": ..., "score": 0.91, "at": "<iso8601>"}`` per
   detection, at most one per :data:`DEBOUNCE_SECONDS` of audio;
-- ``{"type": "config", "listen": false}`` then a close when listening is off.
+- ``{"type": "config", "listen": false}`` then a close when listening is off,
+  with ``"assistant_off": true`` when the hub's voice assistant switch is off
+  (sent instead of the hello, so a screen never opens its mic for us).
 
 After a wake the voice assistant (:mod:`voice.assistant`) may hold a
 conversation on the same socket: it sends ``state``/``transcript``/
@@ -37,6 +39,7 @@ import time
 import urllib.parse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import numpy as np
@@ -290,6 +293,14 @@ def hello(cfg):
             "assistant": cfg.assistant, "ping": PING_SECONDS}
 
 
+def off_message(cfg):
+    """Tells a screen to stop streaming; ``assistant_off`` when the hub's switch is off."""
+    msg = {"type": "config", "listen": False}
+    if not cfg.switched_on:
+        msg["assistant_off"] = True
+    return msg
+
+
 async def listen(scope, receive, send):
     message = await receive()
     if message.get("type") != "websocket.connect":
@@ -302,8 +313,9 @@ async def listen(scope, receive, send):
     query = _query(scope)
     cfg = await _config()
     await send({"type": "websocket.accept"})
-    if not cfg.listen:
-        await _text(send, {"type": "config", "listen": False})
+    if not cfg.listen or not cfg.switched_on:
+        # Before the hello: kiosks from 1.16 only open the mic after one.
+        await _text(send, off_message(cfg))
         await send({"type": "websocket.close", "code": 1000})
         return
     screen = Screen(ip, query.get("display", "")[:64], query.get("v", "")[:32])
@@ -318,7 +330,13 @@ async def listen(scope, receive, send):
     pinger = asyncio.ensure_future(_keepalive(out))
     try:
         while True:
-            message = await receive()
+            # Race the worker: when it closes the socket (switched off) stop reading at once.
+            receiving = asyncio.ensure_future(receive())
+            await asyncio.wait((receiving, worker), return_when=asyncio.FIRST_COMPLETED)
+            if not receiving.done():
+                receiving.cancel()
+                break
+            message = receiving.result()
             if message["type"] == "websocket.disconnect":
                 break
             if message.get("bytes"):
@@ -340,6 +358,12 @@ async def listen(scope, receive, send):
             log.exception("screen %s: listen worker failed", screen.display)
         _unregister(screen)
         log.info("screen %s disconnected", screen.display)
+
+
+def _finishing(screen):
+    """The conversation on this screen turned the assistant off and is saying so."""
+    conv = assistant.active(screen)
+    return bool(conv and conv.switched_off)
 
 
 async def _keepalive(out):
@@ -375,9 +399,9 @@ async def _work(session, inbox, out):
         if time.monotonic() - checked > config.TTL:
             checked = time.monotonic()
             cfg = await _config()
-            if not cfg.listen:
-                await assistant.end(session.screen, "disabled")
-                await out.text({"type": "config", "listen": False})
+            if (not cfg.listen or not cfg.switched_on) and not _finishing(session.screen):
+                await assistant.end(session.screen, "disabled" if cfg.switched_on else "switched off")
+                await out.text(off_message(cfg))
                 await out.close()
                 return
             if cfg.word != session.cfg.word or cfg.assistant != session.cfg.assistant:
@@ -385,6 +409,12 @@ async def _work(session, inbox, out):
                     await loop.run_in_executor(_executor, session.reset, cfg)
                 await out.text(hello(cfg))
             session.cfg = cfg
+        if config.known_off() and not _finishing(session.screen):
+            # Switched off (here by voice, or seen by another screen's check): stop now.
+            await assistant.end(session.screen, "switched off")
+            await out.text(off_message(replace(session.cfg, switched_on=False)))
+            await out.close()
+            return
         conv = assistant.active(session.screen)
         if conv:
             talking = True

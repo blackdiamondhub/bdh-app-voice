@@ -59,6 +59,7 @@ def status_data():
         found.append(d)
     return {
         "listen": cfg.listen,
+        "switched_on": cfg.switched_on,
         "word": cfg.word,
         "word_label": WAKE_WORDS[cfg.word][1],
         "threshold": cfg.threshold,

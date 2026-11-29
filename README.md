@@ -36,6 +36,7 @@ little-endian mono PCM, normally 20 ms (640 bytes) each. Any frame size works.
 | `{"type":"ping"}` | Every 15 s (0.2.0b5+). Websocket pings only reach the hub's proxy, so this is how a screen knows the app itself is still there: if nothing arrives for about three intervals, close the socket and reconnect. Ignore it otherwise. |
 | `{"type":"wake","word":"hey_jarvis","score":0.91,"at":"2026-…Z"}` | On each detection. A connection gets at most one wake per 2 s of audio. |
 | `{"type":"config","listen":false}` | When listening is off. The socket is then closed; the screen should retry later. |
+| `{"type":"config","listen":false,"assistant_off":true}` | (0.3.0b3+) The hub's **voice assistant switch** is off (the home screen's "Voice assistant off" button, an owner in Settings → Voice assistant, the stays app, or "turn yourself off"). Sent instead of `hello` when a screen connects, or before closing a live socket within ~10 s of the switch turning off. The screen must not open its microphone for the assistant until the switch is back on; other apps' microphone use is unaffected. |
 
 Each connection has its own detector. Inference runs in a small thread pool.
 

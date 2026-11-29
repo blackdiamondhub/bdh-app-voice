@@ -13,6 +13,7 @@ from django.urls import reverse
 
 from voice import clips, config, conversations, dataset, listen
 from voice.detector import CHUNK, SAMPLE_RATE, Detector, read_wav, score_clip
+from bdh_sdk import rpc
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 LAN = ("127.0.0.1", 50000)
@@ -141,6 +142,9 @@ class _DataDir:
         self.addCleanup(self.settings_ctx.disable)
         config.forget()
         self.addCleanup(config.forget)
+        p = patch.object(config, "_switch", None)
+        p.start()
+        self.addCleanup(p.stop)
         self.cfg = config.Config()
         p = patch("voice.config.load", side_effect=lambda: self.cfg)
         p.start()
@@ -284,6 +288,31 @@ class ListenSocketTests(_DataDir, SimpleTestCase):
         self.assertEqual(texts(sent)[0], {"type": "hello", "words": ["alexa"], "threshold": 0.7,
                                             "assistant": True, "ping": listen.PING_SECONDS})
 
+    def test_switched_off_refuses_before_any_audio(self):
+        # No hello, so the kiosk never opens its mic; nothing is listened to.
+        self.cfg = config.Config(switched_on=False)
+        audio = np.concatenate((silence(1), read_wav(FIXTURES / "hey_jarvis.wav"), silence(1.5)))
+        with patch.object(listen, "Session") as session:
+            sent = run_socket(scope(), frames(audio))
+        session.assert_not_called()
+        self.assertEqual(texts(sent), [{"type": "config", "listen": False, "assistant_off": True}])
+        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 1000})
+        self.assertEqual(clips.detections(), [])
+        self.assertEqual(listen.screens(), [])
+
+    def test_switching_off_closes_a_live_socket_before_detecting(self):
+        from bdh_sdk.assistant import AssistantState
+
+        audio = np.concatenate((silence(1), read_wav(FIXTURES / "hey_jarvis.wav"), silence(1.5)))
+        config.note_switch(AssistantState(enabled=False, source="screen"))
+        sent = run_socket(scope(), frames(audio))
+        msgs = texts(sent)
+        self.assertEqual(msgs[0]["type"], "hello")
+        self.assertEqual(msgs[-1], {"type": "config", "listen": False, "assistant_off": True})
+        self.assertEqual([m for m in msgs if m["type"] == "wake"], [])
+        self.assertEqual(clips.detections(), [])
+        self.assertEqual(sent[-1]["type"], "websocket.close")
+
 
     def test_keepalive_pings(self):
         sent = []
@@ -308,6 +337,51 @@ class ListenSocketTests(_DataDir, SimpleTestCase):
         msgs = texts(sent)
         self.assertEqual(msgs[0]["ping"], 0.05)
         self.assertEqual(msgs[1:3], [{"type": "ping"}] * 2)
+
+
+class SwitchTests(SimpleTestCase):
+    """Reading the hub's voice assistant switch (``config.switch``)."""
+
+    def setUp(self):
+        p = patch.object(config, "_switch", None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def status(self, *results):
+        return patch("bdh_sdk.assistant.status", side_effect=list(results))
+
+    def test_follows_the_hub_and_logs_changes(self):
+        from bdh_sdk.assistant import AssistantState
+
+        off = AssistantState(enabled=False, source="app:stays", reason="checkout")
+        with self.status(AssistantState(enabled=True), off, off), \
+                self.assertLogs("voice.config", "INFO") as logs:
+            self.assertTrue(config.switch())
+            self.assertFalse(config.switch())
+            self.assertFalse(config.switch())
+        self.assertEqual(len(logs.output), 2)  # one per change
+        self.assertIn("OFF (changed by app:stays", logs.output[1])
+        self.assertTrue(config.known_off())
+
+    def test_a_hub_without_the_switch_counts_as_on(self):
+        for code in ("unknown_op", "not_found"):
+            with self.status(rpc.BrokerError("no such op", code)):
+                self.assertTrue(config.switch(), code)
+
+    def test_unreadable_switch_keeps_the_last_state_or_fails_closed(self):
+        from bdh_sdk.assistant import AssistantState
+
+        with self.status(rpc.BrokerError("down", "unavailable")), self.assertLogs("voice.config", "WARNING"):
+            self.assertFalse(config.switch())
+        with self.status(AssistantState(enabled=True), OSError("down")), \
+                self.assertLogs("voice.config", "WARNING"):
+            self.assertTrue(config.switch())
+            self.assertTrue(config.switch())
+
+    def test_load_reads_the_switch(self):
+        with patch("voice.config.app_setting", side_effect=lambda app, key, default: default), \
+                patch.object(config, "switch", return_value=False):
+            self.assertFalse(config.load().switched_on)
 
 
 class ClipTests(_DataDir, SimpleTestCase):

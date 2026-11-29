@@ -4,13 +4,16 @@ In the container ``app_setting`` asks the hub broker, so the listen socket
 re-reads them at most every :data:`TTL` seconds rather than per frame. The
 assistant's API key is a secret and is read separately (:func:`api_key`).
 """
+import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from bdh_sdk import secrets
 from bdh_sdk.settings import app_setting, as_bool
 
 from .detector import DEFAULT_WORD, WAKE_WORDS
+
+log = logging.getLogger(__name__)
 
 DEFAULT_COLLECT_THRESHOLD = 30  # percent
 DEFAULT_MAX_CLIPS = 3000
@@ -55,6 +58,9 @@ class Config:
     # How long conversation records (Settings → Conversations) are kept.
     transcript_guest_days: int = DEFAULT_TRANSCRIPT_GUEST_DAYS  # after a guest stay's checkout
     transcript_days: int = DEFAULT_TRANSCRIPT_DAYS  # after any other conversation
+    # The hub's voice assistant switch (home screen button, Settings, the stays
+    # app). Off: no screen may stream to the app at all. Not an app setting.
+    switched_on: bool = True
 
 
 def room_for(cfg, *screen_ids):
@@ -110,7 +116,57 @@ def load():
         screen_rooms=str(app_setting(APP_ID, "screen_rooms", "") or "").strip(),
         transcript_guest_days=_int("transcript_guest_days", DEFAULT_TRANSCRIPT_GUEST_DAYS, 0, 365),
         transcript_days=_int("transcript_days", DEFAULT_TRANSCRIPT_DAYS, 1, 365),
+        switched_on=switch(),
     )
+
+
+_switch = None  # the last state the hub reported
+
+
+def switch():
+    """Whether the hub's voice assistant switch is on.
+
+    A hub without the switch (``unknown_op``/``not_found``) counts as on. If
+    the hub can't be asked, the last known state holds, or off if there's
+    none yet: a screen never streams to the app because the switch couldn't
+    be read. Each change is logged (who changed it, no guest details).
+    """
+    global _switch
+    from bdh_sdk import assistant
+    from bdh_sdk.rpc import BrokerError
+
+    try:
+        state = assistant.status()
+    except BrokerError as exc:
+        if exc.code in ("unknown_op", "not_found"):
+            return True
+        log.warning("couldn't read the voice assistant switch (%s)", exc.code)
+        return _switch is not None and _switch.enabled
+    except Exception:
+        log.warning("couldn't read the voice assistant switch", exc_info=True)
+        return _switch is not None and _switch.enabled
+    if _switch is None or state.enabled != _switch.enabled:
+        when = state.changed_at.isoformat() if state.changed_at else "-"
+        log.info("voice assistant switch is %s (changed by %s at %s%s)", "on" if state.enabled else "OFF",
+                 state.source or "-", when, f": {state.reason}" if state.reason else "")
+    _switch = state
+    return state.enabled
+
+
+def note_switch(state):
+    """The app changed the switch itself (the assistant's "turn yourself off")."""
+    global _switch, _cache
+    log.info("voice assistant switch is %s (changed by this app%s)", "on" if state.enabled else "OFF",
+             f": {state.reason}" if state.reason else "")
+    _switch = state
+    at, cfg = _cache
+    if cfg is not None:
+        _cache = (at, replace(cfg, switched_on=state.enabled))
+
+
+def known_off():
+    """The switch was last seen off (no broker call)."""
+    return _switch is not None and not _switch.enabled
 
 
 def api_key():
