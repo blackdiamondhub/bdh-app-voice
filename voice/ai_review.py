@@ -34,6 +34,7 @@ CONFIDENT = 0.9  # a verdict at least this sure (and clear) labels the clip
 MAX_GAIN = 20.0
 TARGET_PEAK = 30000
 TIMEOUT = 60.0  # seconds for one clip, connect to answer
+ATTEMPTS = 2  # asks per clip when the answer has no verdict in it
 PAUSE = 1.0  # seconds between clips
 MAX_ERRORS_IN_A_ROW = 3  # then the run stops (a bad key, the resource is down...)
 STALE = 120.0  # a run whose heartbeat is older than this died with its process
@@ -79,16 +80,29 @@ def _bool(value):
 
 def parse(text):
     """The verdict in the model's answer: the first JSON object in it (stray text around is ignored)."""
+    text = text or ""
     decoder = json.JSONDecoder()
-    for m in re.finditer(r"\{", text or ""):
+    obj = None
+    for m in re.finditer(r"\{", text):
         try:
-            obj, _ = decoder.raw_decode(text, m.start())
+            found, _ = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
-        if isinstance(obj, dict) and "wake" in obj:
+        if isinstance(found, dict) and "wake" in found:
+            obj = found
             break
-    else:
-        raise ReviewError(f"no verdict in the answer: {(text or '')[:120]!r}")
+    if obj is None:
+        # The model sometimes drops the opening brace: '"wake": false, ...}'.
+        m = re.search(r'"wake"\s*:', text)
+        if m:
+            try:
+                found, _ = decoder.raw_decode("{" + text[m.start():])
+            except ValueError:
+                found = None
+            if isinstance(found, dict):
+                obj = found
+    if obj is None:
+        raise ReviewError(f"no verdict in the answer: {text[:120]!r}")
     try:
         confidence = float(obj.get("confidence"))
     except (TypeError, ValueError):
@@ -186,17 +200,24 @@ async def ask(url, key, pcm, connect=None):
 def review(path, cfg, key, connect=None):
     """The model's verdict on the clip at ``path`` (see :func:`parse`)."""
     url = realtime_url(cfg.endpoint, cfg.review_model)
+    pcm = pcm24k(path)
 
     async def go():
-        return await asyncio.wait_for(ask(url, key, pcm24k(path), connect), TIMEOUT)
+        return await asyncio.wait_for(ask(url, key, pcm, connect), TIMEOUT)
 
-    try:
-        text = asyncio.run(go())
-    except ReviewError:
-        raise
-    except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
-        raise ReviewError(f"{type(exc).__name__}: {exc}") from exc
-    return parse(text)
+    for attempt in range(ATTEMPTS):
+        try:
+            text = asyncio.run(go())
+        except ReviewError:
+            raise
+        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
+            raise ReviewError(f"{type(exc).__name__}: {exc}") from exc
+        try:
+            return parse(text)
+        except ReviewError:
+            # A garbled answer is usually a one-off; ask again before giving up.
+            if attempt + 1 == ATTEMPTS:
+                raise
 
 
 def review_clip(clip_id, cfg, key, connect=None):
