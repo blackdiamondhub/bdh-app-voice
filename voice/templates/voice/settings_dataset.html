@@ -28,6 +28,26 @@
     .vd-head > div:not(.act) { flex: 1 1 320px; min-width: 0; }
     .vd-head .vd-ico { display: grid; place-items: center; padding: 0 16px; text-decoration: none; }
     .vd-head .act a { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; text-decoration: none; }
+    .vd-ai { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 14px 16px; margin-bottom: 12px; }
+    .vd-ai .txt { flex: 1 1 300px; min-width: 0; font-size: 14px; line-height: 1.5; }
+    .vd-ai .txt small { display: block; color: var(--mut); font-size: 12.5px; }
+    .vd-ai form { margin: 0; }
+    .vd-ai button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .vd-ai button[disabled] { opacity: .5; cursor: default; }
+    .vd-bar { flex: 1 1 100%; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+    .vd-bar span { display: block; height: 100%; background: var(--acc2); transition: width .4s; }
+    .vd-badge { display: inline-block; padding: 1px 7px; border-radius: 8px; font-size: 11.5px; font-weight: 600; letter-spacing: .03em; vertical-align: 1px; }
+    .vd-badge.ai { background: rgba(91,164,230,.18); color: #9cc8f0; }
+    .vd-badge.you { background: rgba(240,180,60,.18); color: #f0c060; }
+    .vd-heard { display: block; color: var(--mut); font-size: 12.5px; max-width: 260px; margin: 3px 0; }
+    .vd-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    @media (max-width: 640px) {
+        .vd-tbl { font-size: 13.5px; }
+        .vd-tbl th, .vd-tbl td { padding: 8px 8px; }
+        .vd-tbl audio { width: 150px; }
+        .vd-ai button { width: 100%; justify-content: center; }
+        .vd-ai form { flex: 1 1 100%; }
+    }
 </style>
 
 <div class="hst-head vd-head">
@@ -41,12 +61,27 @@
             {% else %}
             <span class="vd-no">Collecting is off.</span> Turn on “Collect wake-word training clips” in the Voice settings.
             {% endif %}
-            Clips stay on this hub. Times are {{ timezone }}.
+            Clips stay on this hub unless you review them with AI. Times are {{ timezone }}.
         </p>
     </div>
     <div class="act">
         <a class="hst-btn ghost" href="{% url 'voice_dataset_zip' %}" download><i class="fas fa-download" aria-hidden="true"></i> Download dataset</a>
     </div>
+</div>
+
+<div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}">
+    <div class="txt">
+        <b>Review with AI</b> ·
+        <span id="vd-ai-state">{% if ai.running %}Reviewing… {{ ai.done|default:0 }} of {{ ai.total|default:0 }}{% elif ai.pending %}{{ ai.pending }} unlabelled clip{{ ai.pending|pluralize }} not reviewed yet{% else %}nothing to review{% endif %}</span>
+        {% if ai_result %}<small class="vd-no">{{ ai_result }}</small>{% endif %}
+        {% if ai.started_at %}<small id="vd-ai-last">{% if ai.running %}So far{% else %}Last run{% endif %}: {{ ai.applied|default:0 }} labelled by AI, {{ ai.needs_review|default:0 }} need you, {{ ai.errors|default:0 }} error{{ ai.errors|pluralize }}{% if ai.last_error %} ({{ ai.last_error }}){% endif %}</small>{% endif %}
+        <small>Sends each unlabelled clip's audio to the Azure OpenAI resource ({{ cfg.review_model }}). It labels only clips it is sure of; the rest wait under “Needs you”. Your labels always win.</small>
+    </div>
+    <form method="post" action="{% url 'voice_dataset_ai_review' %}">
+        {% csrf_token %}<input type="hidden" name="filter" value="{{ label }}">
+        <button class="hst-btn" id="vd-ai-btn"{% if ai.running or not ai.pending %} disabled{% endif %}><i class="fas fa-robot" aria-hidden="true"></i> Review with AI</button>
+    </form>
+    {% if ai.running %}<div class="vd-bar"><span id="vd-ai-bar" style="width: {% widthratio ai.done ai.total 100 %}%"></span></div>{% endif %}
 </div>
 
 <div class="vd-filters">
@@ -56,7 +91,7 @@
     {% endfor %}
 </div>
 
-<div class="hst-card">
+<div class="hst-card vd-wrap">
     {% if items %}
     <table class="vd-tbl">
         <thead><tr><th>Time</th><th class="num">Score</th><th>Woke</th><th>Suggested</th><th>What was said</th><th>Audio</th><th>Label</th></tr></thead>
@@ -71,6 +106,9 @@
             <td><audio controls preload="none" src="{% url 'voice_dataset_clip' c.id %}"></audio></td>
             <td class="vd-lbl">
                 {% if c.label == "true" %}<span class="vd-yes">True wake</span>{% elif c.label == "false" %}<span class="vd-no">False wake</span>{% endif %}
+                {% if c.label and c.label_source == "ai" %}<span class="vd-badge ai" title="Labelled by AI ({{ c.ai_model }})">AI</span>{% elif not c.label and c.ai_decision == "needs_review" %}<span class="vd-badge you">Needs you</span>{% endif %}
+                {% if c.ai_decision == "error" and not c.label %}<small class="vd-heard">AI review failed, will retry</small>
+                {% elif c.ai_at and c.ai_decision != "error" %}<small class="vd-heard" title="What the AI heard">AI{% if c.label_source != "ai" %} ({% if c.ai_wake %}wake{% else %}no wake{% endif %}){% endif %}, {{ c.ai_pct }}%: “{{ c.ai_heard|default:"" }}”</small>{% endif %}
                 <form method="post" action="{% url 'voice_dataset_label' c.id %}">
                     {% csrf_token %}
                     <input type="hidden" name="filter" value="{{ label }}"><input type="hidden" name="page" value="{{ page }}">
@@ -102,5 +140,34 @@
     <b>likely false</b> when nobody spoke or the assistant ended it as chatter, <b>near miss</b> when the score stayed under the wake threshold.
     The download sorts clips into <code>positive/</code>, <code>negative/</code> and <code>unlabelled/</code> by your label, else the suggestion
     (near misses count as negative, unknown outcomes stay unlabelled), with <code>metadata.jsonl</code>. Up to {{ cfg.collect_max_clips }} clips are kept; the oldest unlabelled ones are deleted first.
+    <b>Review with AI</b> asks an audio model whether each unlabelled clip clearly says “Hey Juniper”. It sets the label only when it is at least 90% sure,
+    the speech was clear and what it heard agrees; silent, garbled, TV-like or uncertain clips are marked <b>Needs you</b>. AI labels carry an <b>AI</b> badge
+    with what it heard, so you can spot-check and change them; <code>metadata.jsonl</code> records each label's <code>label_source</code> (<code>human</code> or <code>ai</code>).
 </div></div>
+
+{% if ai.running %}
+<script>
+    (function () {
+        var url = "{% url 'voice_dataset_ai_review_json' %}";
+        var state = document.getElementById('vd-ai-state');
+        var bar = document.getElementById('vd-ai-bar');
+        var last = document.getElementById('vd-ai-last');
+        function poll() {
+            if (document.hidden) return;
+            fetch(url, {credentials: 'same-origin', cache: 'no-store'})
+                .then(function (r) { return r.json(); })
+                .then(function (s) {
+                    if (!s.running) { window.location.reload(); return; }
+                    var done = s.done || 0, total = s.total || 0;
+                    state.textContent = 'Reviewing… ' + done + ' of ' + total;
+                    if (bar && total) bar.style.width = Math.round(100 * done / total) + '%';
+                    if (last) last.textContent = 'So far: ' + (s.applied || 0) + ' labelled by AI, ' + (s.needs_review || 0)
+                        + ' need you, ' + (s.errors || 0) + ' error' + (s.errors === 1 ? '' : 's');
+                })
+                .catch(function () {});
+        }
+        setInterval(poll, 3000);
+    })();
+</script>
+{% endif %}
 {% endblock %}

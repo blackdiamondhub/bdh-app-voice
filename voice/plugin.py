@@ -2,7 +2,7 @@ from bdh_sdk import PluginSpec, Setting, SettingsPage
 from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, STR
 
 from .config import (DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP,
-                     DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL,
+                     DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL, DEFAULT_REVIEW_MODEL,
                      DEFAULT_TRANSCRIPT_DAYS, DEFAULT_TRANSCRIPT_GUEST_DAYS, DEFAULT_VOICE,
                      MODELS, VOICES)
 from .detector import WAKE_WORDS
@@ -27,9 +27,10 @@ spec = PluginSpec(
         Setting("collect_clips", "Collect wake-word training clips", BOOL, True,
                 help="Stores 3 s of microphone audio ON THE HUB around every wake and near-miss "
                      "(scores at or above the collect threshold), with what was said after a "
-                     "wake, so a custom wake word can be trained on real audio. Never sent "
-                     "anywhere; only admins can listen, label or download them (Settings → "
-                     "Wake-word clips)."),
+                     "wake, so a custom wake word can be trained on real audio. Only admins can "
+                     "listen, label or download them (Settings → Wake-word clips); they leave the "
+                     "hub only if an admin runs Review with AI there, which sends them to the "
+                     "Azure OpenAI resource below."),
         Setting("collect_threshold", "Collect threshold", INT, DEFAULT_COLLECT_THRESHOLD,
                 minimum=1, maximum=99, unit="%",
                 help="Score that stores a 3 s audio clip on the hub. Below the detection "
@@ -50,6 +51,9 @@ spec = PluginSpec(
                 help="https://<resource>.openai.azure.com"),
         Setting("model", "Model", CHOICE, DEFAULT_MODEL, choices=MODELS,
                 help="Realtime deployment to talk to."),
+        Setting("review_model", "Clip review model", CHOICE, DEFAULT_REVIEW_MODEL, choices=MODELS,
+                help="Realtime deployment that listens to wake-word clips for Review with AI "
+                     "(Settings → Wake-word clips)."),
         Setting("voice", "Voice", CHOICE, DEFAULT_VOICE, choices=VOICES),
         Setting("max_seconds", "Longest conversation", INT, DEFAULT_MAX_SECONDS,
                 minimum=10, maximum=600, unit="s"),

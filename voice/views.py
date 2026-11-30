@@ -9,7 +9,7 @@ from django.urls import reverse
 from django.utils import timezone as dj_timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from . import clips, config, conversations, dataset
+from . import ai_review, clips, config, conversations, dataset
 from .assistant import LODGE_UTC_OFFSET
 from .detector import WAKE_WORDS
 from .listen import screens
@@ -95,7 +95,8 @@ def clip(request, name):
 # --- wake-word training clips -------------------------------------------------------
 
 PAGE_SIZE = 100
-FILTERS = (("", "All"), ("unlabelled", "Unlabelled"), ("true", "True wake"), ("false", "False wake"),
+FILTERS = (("", "All"), ("unlabelled", "Unlabelled"), (dataset.AI_NEEDS_REVIEW, "Needs you"),
+           ("true", "True wake"), ("false", "False wake"), ("ai", "Labelled by AI"),
            (dataset.LIKELY_TRUE, "Likely true"), (dataset.LIKELY_FALSE, "Likely false"),
            (dataset.NEAR_MISS, "Near miss"), (dataset.UNKNOWN, "Unknown"))
 AUTO_NAMES = {dataset.LIKELY_TRUE: "Likely true", dataset.LIKELY_FALSE: "Likely false",
@@ -126,6 +127,8 @@ def dataset_page(request):
             row["at_local"] = row.get("at") or ""
         row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
         row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
+        if row.get("ai_confidence") is not None:
+            row["ai_pct"] = round(row["ai_confidence"] * 100)
         items.append(row)
     total = dataset.count(label)
     return render(request, "voice/settings_dataset.html", {
@@ -135,6 +138,7 @@ def dataset_page(request):
         "next_page": page + 1 if page * PAGE_SIZE < total else None,
         "cfg": cfg, "timezone": "Pacific (UTC-7)",
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
+        "ai": ai_review.status(), "ai_result": AI_RESULTS.get(request.GET.get("ai", "")),
     })
 
 
@@ -167,6 +171,29 @@ def dataset_zip(request):
     response = StreamingHttpResponse(dataset.zip_stream(), content_type="application/zip")
     response["Content-Disposition"] = f'attachment; filename="wake-word-clips-{stamp}.zip"'
     return response
+
+
+AI_RESULTS = {
+    "running": "A review is already running.",
+    "nothing": "Every clip is labelled or already reviewed.",
+    "no_key": "Set the Azure OpenAI API key in the Voice settings first.",
+}
+
+
+@require_POST
+def dataset_ai_review(request):
+    """Start reviewing the unlabelled clips with AI (in the background)."""
+    _admin_only(request)
+    result = ai_review.start()
+    back = {k: v for k, v in (("label", request.POST.get("filter", "")),
+                              ("ai", result if result != "started" else "")) if v}
+    return HttpResponseRedirect(reverse("voice_dataset") + ("?" + urlencode(back) if back else ""))
+
+
+@require_GET
+def dataset_ai_review_json(request):
+    _admin_only(request)
+    return JsonResponse(ai_review.status())
 
 
 # --- conversations (the assistant's record) -------------------------------------------

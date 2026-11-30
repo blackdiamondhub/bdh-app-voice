@@ -15,8 +15,9 @@ once that conversation ends, how it went (:func:`outcome`). From that comes
 an automatic label suggestion; an admin can set the real one on the review page.
 
 Everything lives under the app's data directory (``/data/voice/dataset`` in
-the container), never in ``MEDIA_ROOT`` and never sent anywhere: only the
-admin-only review page serves it.
+the container), never in ``MEDIA_ROOT``: only the admin-only review page
+serves it. Clips leave the hub only when an admin runs the AI review
+(:mod:`voice.ai_review`), which sends them to the app's Azure OpenAI resource.
 """
 import io
 import json
@@ -56,10 +57,23 @@ _COLUMNS = (
     ("duration", "REAL"), ("user_turns", "INTEGER"), ("tool_calls", "INTEGER"),
     ("replies", "INTEGER"), ("silent_end", "INTEGER"), ("transcript", "TEXT"),
     ("auto_label", "TEXT"), ("label", "TEXT"), ("labelled_at", "TEXT"),
+    # Who set ``label``: "human" (an admin) or "ai" (voice.ai_review); NULL when unlabelled.
+    ("label_source", "TEXT"),
+    # The AI review's verdict, kept apart from the label (voice.ai_review).
+    ("ai_wake", "INTEGER"), ("ai_confidence", "REAL"), ("ai_heard", "TEXT"),
+    ("ai_intelligible", "INTEGER"), ("ai_model", "TEXT"), ("ai_at", "TEXT"),
+    ("ai_decision", "TEXT"), ("ai_error", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 
+# ai_decision values
+AI_APPLIED = "applied"  # the verdict was confident: it set the label
+AI_NEEDS_REVIEW = "needs_review"  # not sure enough: an admin should listen
+AI_ERROR = "error"  # the review failed; it is retried next time
+AI_SKIPPED = "skipped"  # an admin labelled the clip while it was being reviewed
+
 _db_lock = threading.RLock()
+_migrated = set()  # index paths whose columns are up to date
 
 
 # --- where things live ------------------------------------------------------------
@@ -86,7 +100,26 @@ def _connect():
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE IF NOT EXISTS clips (%s)" % ", ".join(f"{n} {t}" for n, t in _COLUMNS))
     db.execute("CREATE INDEX IF NOT EXISTS clips_at ON clips (at)")
+    # One row: the latest AI review run (voice.ai_review), shared by every web worker.
+    db.execute("CREATE TABLE IF NOT EXISTS ai_review_run (id INTEGER PRIMARY KEY CHECK (id = 1), "
+               "running INTEGER, heartbeat REAL, started_at TEXT, finished_at TEXT, "
+               "total INTEGER, done INTEGER, applied INTEGER, needs_review INTEGER, "
+               "errors INTEGER, last_error TEXT)")
+    if str(path) not in _migrated:
+        _migrate(db)
+        _migrated.add(str(path))
     return db
+
+
+def _migrate(db):
+    """Add columns that are newer than the index (labels set before label_source were human)."""
+    have = {r[1] for r in db.execute("PRAGMA table_info(clips)")}
+    with db:
+        for name, kind in _COLUMNS:
+            if name not in have:
+                db.execute(f"ALTER TABLE clips ADD COLUMN {name} {kind}")
+        if "label_source" not in have:
+            db.execute("UPDATE clips SET label_source = 'human' WHERE label IS NOT NULL")
 
 
 def _query(sql, args=()):
@@ -136,7 +169,11 @@ def folder(row):
 
 
 def set_label(clip_id, label):
-    """Set the human label (``"true"``, ``"false"`` or None to clear); False if no such clip."""
+    """Set the human label (``"true"``, ``"false"`` or None to clear); False if no such clip.
+
+    Clearing a label the AI set sends the clip to "needs review" rather than
+    back to the AI.
+    """
     if label not in ("true", "false", None):
         raise ValueError(f"bad label {label!r}")
     at = datetime.now(timezone.utc).isoformat() if label else None
@@ -144,11 +181,62 @@ def set_label(clip_id, label):
         db = _connect()
         try:
             with db:
-                cur = db.execute("UPDATE clips SET label = ?, labelled_at = ? WHERE id = ?",
-                                 (label, at, clip_id))
+                cur = db.execute(
+                    "UPDATE clips SET label = ?, labelled_at = ?, label_source = ?, "
+                    "ai_decision = CASE WHEN ? IS NULL AND ai_decision = ? THEN ? ELSE ai_decision END "
+                    "WHERE id = ?",
+                    (label, at, "human" if label else None, label, AI_APPLIED, AI_NEEDS_REVIEW, clip_id))
                 return cur.rowcount > 0
         finally:
             db.close()
+
+
+def set_ai_verdict(clip_id, verdict, model, label, decision):
+    """Store an AI review of a clip; ``label`` (or None) is applied only if the clip has none.
+
+    A label an admin set meanwhile is never overwritten (the decision becomes
+    :data:`AI_SKIPPED`). Returns False if there is no such clip.
+    """
+    at = datetime.now(timezone.utc).isoformat()
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                cur = db.execute(
+                    "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
+                    "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, "
+                    "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
+                    "labelled_at = CASE WHEN label IS NULL AND ? IS NOT NULL THEN ? ELSE labelled_at END, "
+                    "label_source = CASE WHEN label IS NULL AND ? IS NOT NULL THEN 'ai' ELSE label_source END, "
+                    "label = CASE WHEN label IS NULL THEN ? ELSE label END "
+                    "WHERE id = ?",
+                    (int(bool(verdict["wake"])), float(verdict["confidence"]), verdict["heard"],
+                     int(bool(verdict["intelligible"])), model, at, decision, AI_SKIPPED,
+                     label, at, label, label, clip_id))
+                return cur.rowcount > 0
+        finally:
+            db.close()
+
+
+def set_ai_error(clip_id, error, model):
+    """The AI review of a clip failed: note why; the clip stays unlabelled and is retried."""
+    at = datetime.now(timezone.utc).isoformat()
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ? "
+                           "WHERE id = ? AND label IS NULL",
+                           (AI_ERROR, str(error)[:300], model, at, clip_id))
+        finally:
+            db.close()
+
+
+def to_review():
+    """Ids of the clips the AI should review: unlabelled and not reviewed yet (or that failed)."""
+    return [r["id"] for r in _query(
+        "SELECT id FROM clips WHERE label IS NULL AND (ai_decision IS NULL OR ai_decision = ?) "
+        "ORDER BY at, id", (AI_ERROR,))]
 
 
 # --- reading --------------------------------------------------------------------------
@@ -158,6 +246,10 @@ def _where(label_filter):
         return "WHERE label = ?", (label_filter,)
     if label_filter == "unlabelled":
         return "WHERE label IS NULL", ()
+    if label_filter == AI_NEEDS_REVIEW:
+        return "WHERE label IS NULL AND ai_decision = ?", (AI_NEEDS_REVIEW,)
+    if label_filter == "ai":
+        return "WHERE label IS NOT NULL AND label_source = 'ai'", ()
     if label_filter in AUTO_LABELS:
         return "WHERE label IS NULL AND auto_label = ?", (label_filter,)
     return "", ()
@@ -181,7 +273,7 @@ def get(clip_id):
 
 
 def counts():
-    """Clips per human label and per suggestion (for unlabelled clips)."""
+    """Clips per human label, per suggestion (for unlabelled clips) and per AI outcome."""
     out = {"all": 0, "true": 0, "false": 0, "unlabelled": 0}
     for r in _query("SELECT label, auto_label, COUNT(*) AS n FROM clips GROUP BY label, auto_label"):
         out["all"] += r["n"]
@@ -190,6 +282,8 @@ def counts():
         else:
             out["unlabelled"] += r["n"]
             out[r["auto_label"] or UNKNOWN] = out.get(r["auto_label"] or UNKNOWN, 0) + r["n"]
+    out[AI_NEEDS_REVIEW] = count(AI_NEEDS_REVIEW)
+    out["ai"] = count("ai")
     return out
 
 
@@ -480,8 +574,10 @@ class _Sink(io.RawIOBase):
 def zip_stream():
     """Yield a zip of every clip: ``positive/``, ``negative/``, ``unlabelled/`` and ``metadata.jsonl``.
 
-    Folders follow the human label, else the suggestion (near-misses are
-    negatives, unknowns stay unlabelled). WAVs are stored, not compressed.
+    Folders follow the label (an admin's or a confident AI review's), else the
+    suggestion (near-misses are negatives, unknowns stay unlabelled). Each
+    metadata line has the clip's whole index row, including ``label_source``
+    (``human`` or ``ai``) and the AI verdict. WAVs are stored, not compressed.
     """
     sink = _Sink()
     lines = []
