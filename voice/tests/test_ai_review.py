@@ -76,6 +76,10 @@ class ParseTests(SimpleTestCase):
         self.assertEqual(v["confidence"], 0.4)
         self.assertFalse(v["intelligible"])  # not said: not trusted
 
+    def test_missing_opening_brace(self):
+        v = ai_review.parse('"wake": false, "confidence": 0.99, "heard": "we can see", "intelligible": true}')
+        self.assertEqual((v["wake"], v["confidence"], v["heard"]), (False, 0.99, "we can see"))
+
     def test_confidence_is_clamped(self):
         self.assertEqual(ai_review.parse('{"wake": false, "confidence": 7, "heard": ""}')["confidence"], 1.0)
 
@@ -160,11 +164,20 @@ class ReviewTests(_DataDir, SimpleTestCase):
         self.assertEqual(dataset.count(dataset.AI_NEEDS_REVIEW), 1)
         self.assertNotIn(CLIP, dataset.to_review())  # waits for a human, not another review
 
+    def test_garbled_answer_is_asked_again(self):
+        connect = FakeConnect(answer({"nothing": "useful"}),
+                              answer({"wake": False, "confidence": 0.97, "heard": "you got this",
+                                      "intelligible": True}))
+        self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", connect), dataset.AI_APPLIED)
+        self.assertEqual(len(connect.calls), 2)
+        self.assertEqual(dataset.get(CLIP)["label"], "false")
+
     def test_errors_leave_the_clip_unlabelled_for_a_retry(self):
-        for ans in ([{"type": "error", "error": {"code": "deployment_not_found", "message": "nope"}}],
-                    answer({"nothing": "useful"}),
-                    OSError("network is unreachable")):
-            self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", FakeConnect(ans)), dataset.AI_ERROR)
+        for answers in ([[{"type": "error", "error": {"code": "deployment_not_found", "message": "nope"}}]],
+                        [answer({"nothing": "useful"})] * 2,
+                        [OSError("network is unreachable")]):
+            self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", FakeConnect(*answers)),
+                             dataset.AI_ERROR)
             row = dataset.get(CLIP)
             self.assertIsNone(row["label"])
             self.assertEqual(row["ai_decision"], "error")
