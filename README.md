@@ -244,6 +244,8 @@ Admins can change these settings:
 - **Azure OpenAI API key** (`api_key`, secret).
 - **Azure OpenAI endpoint** (`endpoint`): `https://bdh-ai-lodge.openai.azure.com` by default.
 - **Model** (`model`): `gpt-realtime-2.1-mini` (default) or `gpt-realtime-2.1`.
+- **Clip review model** (`review_model`): `gpt-realtime-2.1` (default) or
+  `gpt-realtime-2.1-mini`: the deployment that reviews training clips (Review with AI).
 - **Voice** (`voice`): `marin` (default), `cedar`, `alloy`, `ash`, `ballad`,
   `coral`, `echo`, `sage`, `shimmer` or `verse`.
 - **Longest conversation** (`max_seconds`): 90 s by default, from 10 to 600 s.
@@ -287,7 +289,8 @@ app collects clips around every wake and near-miss.
   tool), else `unknown`. Admins set the real label.
 - **Retention.** Up to **Clips to keep** clips; the oldest unlabelled clips are
   deleted first, labelled ones only when they alone exceed the cap.
-- **Privacy.** Clips never leave the hub and audio is never logged. By default
+- **Privacy.** Clips leave the hub only when an admin runs Review with AI
+  (below), and audio is never logged. By default
   nothing is stored while guests are staying (the app asks the hub through the
   `stays.read` permission; if it can't tell, it doesn't record). Only admins
   can reach the review page and the clips.
@@ -298,7 +301,30 @@ label, the transcript and an audio player. Buttons label each clip a true or
 false wake, and the list filters by label. **Download dataset** gives a zip
 with `positive/`, `negative/` and `unlabelled/` folders (the admin's label,
 else the suggestion: `likely_true` is positive, `likely_false` and
-`near_miss` are negative) and a `metadata.jsonl` line per clip.
+`near_miss` are negative) and a `metadata.jsonl` line per clip (its whole
+index row, including `label_source`: `human` or `ai`).
+
+### Review with AI
+
+**Review with AI** on the clips page (admins only) sends each unlabelled clip
+that hasn't been reviewed yet to the Azure OpenAI resource's realtime
+deployment (**Clip review model**), one at a time on a background thread, and
+shows progress. The clip is resampled to 24 kHz and quiet clips are boosted
+(up to 20x). The model is told to report only what it can clearly hear and
+answers `{"wake", "confidence", "heard", "intelligible"}`; the verdict is
+stored in its own columns (`ai_wake`, `ai_confidence`, `ai_heard`,
+`ai_intelligible`, `ai_model`, `ai_at`, `ai_decision`, `ai_error`).
+
+It sets the label (`label_source = ai`) only when the confidence is at least
+0.9, the speech was intelligible, `heard` isn't a "no audio"/silent/quiet
+description, and `heard` agrees with the verdict (mentions "Juniper" for a
+wake, doesn't for a non-wake). Anything else is `needs_review`: no label, and
+the clip shows under **Needs you**. An admin's label is never overwritten; a
+label an admin sets is `label_source = human`, and clearing an AI label moves
+the clip to Needs you. Failures (network, an unreadable answer) leave the clip
+unlabelled with `ai_decision = error`, and it is retried on the next run;
+three errors in a row stop the run. AI-labelled clips show an **AI** badge with
+what the model heard and its confidence, and **Labelled by AI** filters them.
 
 ## Development
 

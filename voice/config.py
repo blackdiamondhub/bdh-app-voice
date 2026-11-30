@@ -26,6 +26,7 @@ DEFAULT_ENDPOINT = "https://bdh-ai-lodge.openai.azure.com"
 MODELS = (("gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini (fast, cheaper)"),
           ("gpt-realtime-2.1", "gpt-realtime-2.1 (smarter)"))
 DEFAULT_MODEL = MODELS[0][0]
+DEFAULT_REVIEW_MODEL = "gpt-realtime-2.1"  # the AI review of training clips (voice.ai_review)
 VOICES = ("marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse")
 DEFAULT_VOICE = "marin"
 DEFAULT_MAX_SECONDS = 90
@@ -53,6 +54,7 @@ class Config:
     max_seconds: float = DEFAULT_MAX_SECONDS
     follow_up_seconds: float = DEFAULT_FOLLOW_UP
     instructions: str = ""
+    review_model: str = DEFAULT_REVIEW_MODEL
     # "<screen ip or name>=<room>; ..." or just "<room>" for every screen.
     screen_rooms: str = ""
     # How long conversation records (Settings → Conversations) are kept.
@@ -113,6 +115,7 @@ def load():
         max_seconds=_int("max_seconds", DEFAULT_MAX_SECONDS, 10, 600),
         follow_up_seconds=_int("follow_up_seconds", DEFAULT_FOLLOW_UP, 2, 60),
         instructions=str(app_setting(APP_ID, "instructions", "") or "").strip(),
+        review_model=_choice("review_model", DEFAULT_REVIEW_MODEL, [m for m, _ in MODELS]),
         screen_rooms=str(app_setting(APP_ID, "screen_rooms", "") or "").strip(),
         transcript_guest_days=_int("transcript_guest_days", DEFAULT_TRANSCRIPT_GUEST_DAYS, 0, 365),
         transcript_days=_int("transcript_days", DEFAULT_TRANSCRIPT_DAYS, 1, 365),
