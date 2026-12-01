@@ -54,7 +54,8 @@ PARTIAL = "partial"
 UNKNOWN = "unknown"
 
 GUEST = "guest"  # a guest is staying
-OWNER = "owner"  # the owners are staying
+ADMIN = "admin"  # an admin stay (e.g. the stays app's owner visits)
+LEGACY_ADMIN = "owner"  # what records from before 0.3.0b9 call an admin stay
 NONE = "none"  # between stays
 STAY_UNKNOWN = "unknown"  # the hub couldn't say: treated like a guest stay
 
@@ -86,7 +87,7 @@ _migrated = set()  # database paths whose tables are up to date
 
 def private(stay):
     """Whether a conversation in ``stay`` (a stay kind) must keep its words out of the log."""
-    return stay not in (OWNER, NONE)
+    return stay not in (ADMIN, LEGACY_ADMIN, NONE)
 
 
 def now_iso(now=None):
@@ -256,7 +257,7 @@ def _delete(ids):
 def expires_at(row, guest_days=DEFAULT_GUEST_DAYS, days=DEFAULT_DAYS):
     """When a conversation's record is deleted.
 
-    During a guest stay: checkout + ``guest_days``. Everything else (owner
+    During a guest stay: checkout + ``guest_days``. Everything else (admin
     stays, between stays, or a guest stay whose checkout isn't known):
     ``days`` after it started.
     """

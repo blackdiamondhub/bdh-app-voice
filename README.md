@@ -39,7 +39,7 @@ little-endian mono PCM, normally 20 ms (640 bytes) each. Any frame size works.
 | `{"type":"ping"}` | Every 15 s (0.2.0b5+). Websocket pings only reach the hub's proxy, so this is how a screen knows the app itself is still there: if nothing arrives for about three intervals, close the socket and reconnect. Ignore it otherwise. |
 | `{"type":"wake","word":"hey_jarvis","score":0.91,"at":"2026-…Z"}` | On each detection. A connection gets at most one wake per 2 s of audio. |
 | `{"type":"config","listen":false}` | When listening is off. The socket is then closed; the screen should retry later. |
-| `{"type":"config","listen":false,"assistant_off":true}` | (0.3.0b3+) The hub's **voice assistant switch** is off (the home screen's "Voice assistant off" button, an owner in Settings → Voice assistant, the stays app, or "turn yourself off"). Sent instead of `hello` when a screen connects, or before closing a live socket within ~10 s of the switch turning off. The screen must not open its microphone for the assistant until the switch is back on; other apps' microphone use is unaffected. |
+| `{"type":"config","listen":false,"assistant_off":true}` | (0.3.0b3+) The hub's **voice assistant switch** is off (the home screen's "Voice assistant off" button, an admin in Settings → Voice assistant, the stays app, or "turn yourself off"). Sent instead of `hello` when a screen connects, or before closing a live socket within ~10 s of the switch turning off. The screen must not open its microphone for the assistant until the switch is back on; other apps' microphone use is unaffected. |
 
 Each connection has its own detector. Inference runs in a small thread pool.
 
@@ -79,8 +79,8 @@ On a wake, the app:
 
 1. opens a tools session with the gateway (`tools.open`, kind `voice`, display
    = the screen's IP, screen = the screen id when the kiosk sent one). The hub
-   picks the mode: owner when a staff user is signed in on that screen (needs a
-   screen id), else guest during a stay and dashboard otherwise. With a screen
+   picks the role: admin when a staff user is signed in on that screen (needs a
+   screen id), else guest. With a screen
    id, a tool's answer may also pop a page up on (`shown`) or open it on
    (`opened`) that screen.
 2. lists the tools and maps each one to a Realtime function tool.
@@ -189,14 +189,14 @@ each conversation's turns and tool calls). Records are kept:
 
 - during a guest stay: until **Keep guest conversations** days (7 by default)
   after the guests check out;
-- otherwise (owner stays, between stays): **Keep other conversations** days (30
+- otherwise (admin stays, between stays): **Keep other conversations** days (30
   by default) after they started.
 
 The hub audits every tool call on its own `assistant/<sid>/…` events.
 
 The app's log (`docker logs bdh-app-voice`) has each final transcript, as
 `screen <ip>: user: …` and `screen <ip>: assistant: …` lines (up to 500
-characters each), only during owner stays and between stays. While guests
+characters each), only during admin stays and between stays. While guests
 are staying, or when the hub can't say who is, the log only has the length
 and the conversation id (`user: (42 chars, conversation 9f…)`); the words are
 only in the record.

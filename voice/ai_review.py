@@ -8,7 +8,7 @@ and :func:`decide` turns it into a label only when it is sure: anything else
 waits for an admin ("Needs you"). A label an admin set is never overwritten.
 
 Only an admin starts a review (Settings → Wake-word clips); clips are
-owner/family audio (none are collected during guest stays by default).
+from admin stays and between stays (none are collected during guest stays by default).
 """
 import asyncio
 import base64

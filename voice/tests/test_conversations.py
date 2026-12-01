@@ -132,7 +132,7 @@ class RetentionTests(_Broker, SimpleTestCase):
         self.assertEqual(conversations.expires_at(row, guest_days=7, days=30), checkout + timedelta(days=7))
 
     def test_other_conversations_are_kept_days_after_they_started(self):
-        for stay in ("owner", "none", "unknown"):
+        for stay in ("admin", "owner", "none", "unknown"):
             row = {"stay": stay, "stay_checkout": "", "started_at": T0.isoformat()}
             self.assertEqual(conversations.expires_at(row, 7, 30), T0 + timedelta(days=30))
         # A guest stay without a known checkout falls back to the same.
@@ -142,14 +142,14 @@ class RetentionTests(_Broker, SimpleTestCase):
     def test_prune_deletes_expired_records_and_their_turns(self):
         checkout = T0 + timedelta(days=2)
         record(self.recorder, "guest", stay="guest", checkout=checkout.isoformat())
-        record(self.recorder, "owner", stay="owner")
+        record(self.recorder, "admin", stay="admin")
         record(self.recorder, "between", stay="none", started=T0 + timedelta(days=20))
         # 8 days after checkout: the guest conversation goes, the others stay.
         self.assertEqual(conversations.prune(checkout + timedelta(days=8), 7, 30), 1)
         self.assertIsNone(conversations.get("guest"))
         self.assertEqual(conversations._query("SELECT COUNT(*) AS n FROM turns "
                                               "WHERE conversation_id = 'guest'")[0]["n"], 0)
-        # 31 days after it started, the owner conversation goes too.
+        # 31 days after it started, the admin-stay conversation goes too.
         self.assertEqual(conversations.prune(T0 + timedelta(days=31), 7, 30), 1)
         self.assertEqual([r["id"] for r in conversations.rows()], ["between"])
 
@@ -195,20 +195,21 @@ class StayInfoTests(SimpleTestCase):
             with patch("bdh_sdk.stays.current", side_effect=error, return_value=current):
                 return stays.info()
 
-        def stay(owner):
+        def stay(admin):
             return SimpleNamespace(key="abc", stay=SimpleNamespace(
-                owner=owner, checkout=datetime(2026, 12, 8, 18, tzinfo=timezone.utc)))
+                admin=admin, checkout=datetime(2026, 12, 8, 18, tzinfo=timezone.utc)))
 
         self.assertEqual(check(None)["stay"], "none")
         self.assertEqual(check(stay(False)), {"stay": "guest", "stay_key": "abc",
                                               "stay_checkout": "2026-12-08T18:00:00+00:00"})
-        self.assertEqual(check(stay(True))["stay"], "owner")
+        self.assertEqual(check(stay(True))["stay"], "admin")
         self.assertEqual(check(error=RuntimeError("down"))["stay"], "unknown")
 
-    def test_private_unless_owners_or_nobody(self):
+    def test_private_unless_an_admin_stay_or_nobody(self):
         self.assertTrue(conversations.private("guest"))
         self.assertTrue(conversations.private("unknown"))
-        self.assertFalse(conversations.private("owner"))
+        self.assertFalse(conversations.private("admin"))
+        self.assertFalse(conversations.private("owner"))  # records from before 0.3.0b9
         self.assertFalse(conversations.private("none"))
 
 

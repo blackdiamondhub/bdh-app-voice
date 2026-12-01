@@ -23,7 +23,7 @@ spec = PluginSpec(
         Setting("save_clips", "Save detection clips", BOOL, True,
                 help="Keep 3 s of audio around each detection (newest 100) for admins. "
                      "Never saved while guests are staying, only between stays and during "
-                     "owner stays."),
+                     "admin stays."),
         Setting("collect_clips", "Collect wake-word training clips", BOOL, True,
                 help="Stores 3 s of microphone audio ON THE HUB around every wake and near-miss "
                      "(scores at or above the collect threshold), with what was said after a "
@@ -38,7 +38,7 @@ spec = PluginSpec(
         Setting("collect_during_stays", "Collect clips during guest stays", BOOL, False,
                 help="Audio around wake words and near-misses is stored on the hub. Off: none "
                      "is stored while guests are staying (for their privacy), only between "
-                     "stays and during owner stays."),
+                     "stays and during admin stays."),
         Setting("collect_max_clips", "Clips to keep", INT, DEFAULT_MAX_CLIPS,
                 minimum=10, maximum=50000,
                 help="Wake-word clips stored on the hub (about 100 KB each). The oldest "
@@ -72,7 +72,7 @@ spec = PluginSpec(
                      "admins only, until this many days after the guests check out."),
         Setting("transcript_days", "Keep other conversations", INT, DEFAULT_TRANSCRIPT_DAYS,
                 minimum=1, maximum=365, unit="days",
-                help="Transcripts of conversations during owner stays and between stays, kept "
+                help="Transcripts of conversations during admin stays and between stays, kept "
                      "this many days for admins only."),
     ),
     # Admins only: connected screens, live levels and recent detections.
@@ -87,8 +87,8 @@ spec = PluginSpec(
                      icon="fas fa-comments"),
     ),
     api_version=2,
-    # tools: the assistant acts through the hub's tools gateway (guest or
-    # dashboard mode, never owner). Events on voice/# need no permission.
+    # tools: the assistant acts through the hub's tools gateway (as guest,
+    # or as admin when staff are signed in on that screen). Events on voice/# need no permission.
     # stays.read: no training clips are collected while guests stay (by default), and
     # transcripts stay out of the log then.
     # events.subscribe:sentinel/sync: the sentinel asks for conversation records it missed.

@@ -237,7 +237,7 @@ class SessionTests(_DataDir, SimpleTestCase):
         dataset.writer.flush()
         self.assertEqual([p for p in Path(self.tmp).rglob("*.wav")], [])
 
-    def test_clip_saved_during_an_owner_stay(self):
+    def test_clip_saved_during_an_admin_stay(self):
         self.stays.guest = False
         s = self.session([5])
         s.process(silence(2).tobytes())
@@ -433,7 +433,7 @@ class ClipTests(_DataDir, SimpleTestCase):
 class StatusPageTests(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
-        self.admin = User.objects.create_user("owner", password="pw", is_staff=True)
+        self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         clips.save_clip("1.wav", silence(0.1))
         clips.record({"id": "1", "at": "2026-01-02T03:04:05+00:00", "screen": "lobby",
                       "word": "hey_jarvis", "score": 0.9, "clip": "1.wav"})
@@ -621,7 +621,7 @@ class DatasetRetentionTests(_DataDir, SimpleTestCase):
 class DatasetPageTests(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
-        self.admin = User.objects.create_user("owner", password="pw", is_staff=True)
+        self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         add_row("20261120T180000-aaaaaaaa", "2026-11-20T18:00:00+00:00", fired=1,
                 end_reason="idle", user_turns=1, replies=1, transcript="What's the snow like?")
         add_row("20261121T180000-bbbbbbbb", "2026-11-21T18:00:00+00:00", fired=1,
