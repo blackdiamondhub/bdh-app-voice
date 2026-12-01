@@ -1,4 +1,4 @@
-"""The kiosk's listen websocket: ``/voice/api/listen?display=<ip>&v=<version>``.
+"""The kiosk's listen websocket: ``/voice/api/listen?display=<ip>&v=<version>&screen=<id>``.
 
 Each screen streams its microphone as binary frames of 16 kHz signed 16-bit
 little-endian mono PCM (20 ms = 640 bytes, but any size is buffered). The app
@@ -22,6 +22,11 @@ conversation on the same socket: it sends ``state``/``transcript``/
 frames (24 kHz int16 mono). Wake detection is paused on a screen while its
 conversation runs. The screen may send ``{"type": "end"}`` to end it.
 
+``screen`` (or a later ``{"type": "screen", "id": ...}`` message, when the hub
+page hands the kiosk a new one) is the id the hub gave the page on this
+screen; the assistant passes it to the hub so what it shows reaches this
+screen and nothing else (``tools.open``). Kiosks before 1.17 don't send one.
+
 There is no sign-in (the kiosk has no cookies, like the cameras talk socket):
 only private (LAN) addresses are accepted, anything else is closed with
 :data:`FORBIDDEN`. Each connection has its own detector; inference runs in a
@@ -34,6 +39,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -52,6 +58,7 @@ log = logging.getLogger(__name__)
 FORBIDDEN = 4403
 DEBOUNCE_SECONDS = 2.0
 PEAK_WINDOW = 10.0  # seconds of scores behind "peak score" on the status page
+SCREEN_ID = re.compile(r"^[A-Za-z0-9_:.-]{1,200}$")
 MAX_BACKLOG_SECONDS = 5.0  # audio waiting for the detector before the oldest is dropped
 LEVEL_FLOOR = -96.0
 PING_SECONDS = 15  # app-level keepalive; screens reconnect after ~3 missed
@@ -66,9 +73,11 @@ _ids = itertools.count(1)
 class Screen:
     """What the status page shows about one connection."""
 
-    def __init__(self, ip, display, version):
+    def __init__(self, ip, display, version, screen_id=""):
         self.id = next(_ids)
         self.ip = ip
+        # The hub's signed id for the page on this screen ("" if the kiosk is too old).
+        self.screen_id = screen_id if SCREEN_ID.match(screen_id or "") else ""
         self.display = display or ip
         self.version = version
         self.since = datetime.now(timezone.utc)
@@ -318,7 +327,7 @@ async def listen(scope, receive, send):
         await _text(send, off_message(cfg))
         await send({"type": "websocket.close", "code": 1000})
         return
-    screen = Screen(ip, query.get("display", "")[:64], query.get("v", "")[:32])
+    screen = Screen(ip, query.get("display", "")[:64], query.get("v", "")[:32], query.get("screen", ""))
     loop = asyncio.get_running_loop()
     session = await loop.run_in_executor(_executor, Session, screen, cfg)
     out = assistant.Out(send)
@@ -377,8 +386,12 @@ async def _control(screen, text):
         msg = json.loads(text)
     except ValueError:
         return
-    if isinstance(msg, dict) and msg.get("type") == "end":
+    if not isinstance(msg, dict):
+        return
+    if msg.get("type") == "end":
         await assistant.end(screen, "ended")
+    elif msg.get("type") == "screen" and isinstance(msg.get("id"), str) and SCREEN_ID.match(msg["id"]):
+        screen.screen_id = msg["id"]
 
 
 async def _work(session, inbox, out):

@@ -14,8 +14,11 @@ exactly.
 ## The listen socket
 
 ```
-ws://<hub>:<voice app port>/voice/api/listen?display=<screen LAN ip>&v=<kiosk version>
+ws://<hub>:<voice app port>/voice/api/listen?display=<screen LAN ip>&v=<kiosk version>&screen=<id>
 ```
+
+`screen` (kiosk 1.17+) is the signed id the hub gave the page on that screen;
+a kiosk sends `{"type": "screen", "id": ...}` when the page gets a new one.
 
 The hub gives each container app its own port (9100 and up). It proxies the
 socket to the app and passes the screen's address in `X-Forwarded-For`. A
@@ -75,8 +78,11 @@ screen speaker ◀─24 kHz PCM── voice app ◀─audio deltas── │
 On a wake, the app:
 
 1. opens a tools session with the gateway (`tools.open`, kind `voice`, display
-   = the screen's IP). The hub picks the mode: guest during a stay, dashboard
-   otherwise, never owner.
+   = the screen's IP, screen = the screen id when the kiosk sent one). The hub
+   picks the mode: owner when a staff user is signed in on that screen (needs a
+   screen id), else guest during a stay and dashboard otherwise. With a screen
+   id, a tool's answer may also pop a page up on (`shown`) or open it on
+   (`opened`) that screen.
 2. lists the tools and maps each one to a Realtime function tool.
 3. connects to `wss://<endpoint>/openai/v1/realtime?model=<model>` with the
    `api-key` header and sends `session.update`. That update sets the
@@ -88,7 +94,8 @@ On a wake, the app:
 
 The model ends turns by itself. Tool calls run through `tools.call` in a
 worker thread, and each result is sent back as a `function_call_output`,
-followed by `response.create`. An expired tools session is reopened once. A
+followed by `response.create`. An expired tools session is reopened once, and
+the session is closed (`tools.close`) when the conversation ends. A
 refusal is passed to the model as an error, so it can say it can't do that
 here.
 
