@@ -106,7 +106,8 @@ answered ok; if it failed, say so briefly.
 - If you can't do something here (no suitable tool, or the tool was refused or unavailable), \
 say you can't do that from this screen. Only do what your tools offer.
 - When a tool's answer has "shown": true, a page popped up on this screen (and "opened": true \
-means the screen went to it): point them to it in a few words ("It's on the screen."). If a tool \
+means the screen went to it): point them to it in a few words ("It's on the screen."). With \
+"shown": false nothing new is on the screen: never say or suggest it is; tell them in words. If a tool \
 says it needs a tap, use the tool that shows the confirmation and ask them to tap Confirm on the \
 screen.
 - Never mention the names of your tools or functions, or how you work inside.
@@ -162,6 +163,14 @@ def realtime_url(endpoint, model):
         path += "/openai/v1/realtime"
     return urllib.parse.urlunsplit((scheme, parts.netloc, path,
                                     urllib.parse.urlencode({"model": model}), ""))
+
+
+def for_model(result):
+    """The tool answer the model sees. A successful answer that put nothing on the screen says
+    so ("shown": false): left out, the model guesses and tells people to look at the screen."""
+    if result.get("ok") and "shown" not in result and "opened" not in result:
+        return {**result, "shown": False}
+    return result
 
 
 def function_tools(listed):
@@ -910,7 +919,7 @@ class Conversation:
             summary["error"] = str(result.get("error") or "")[:200]
         self.turn["tools"].append(summary)
         log.info("screen %s: tool %s -> %s", self.screen.display, name, "ok" if ok else result.get("error"))
-        output = json.dumps(result, default=str)
+        output = json.dumps(for_model(result), default=str)
         if len(output) > MAX_TOOL_OUTPUT:
             output = json.dumps({"ok": ok, "result": output[:MAX_TOOL_OUTPUT], "truncated": True})
         await ws.send(json.dumps({"type": "conversation.item.create", "item": {

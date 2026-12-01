@@ -992,6 +992,16 @@ class HelperTests(SimpleTestCase):
                                          "confirm": True}])
         self.assertEqual(t["description"], "Unlock: Unlock the door. (confirm first)")
 
+    def test_model_hears_when_nothing_was_shown(self):
+        # A tool that put nothing on the screen must say so, or the model claims "it's on the screen".
+        self.assertEqual(assistant.for_model({"ok": True, "result": {"items": 3}}),
+                         {"ok": True, "result": {"items": 3}, "shown": False})
+        for page in ({"shown": True}, {"shown": False}, {"opened": True}):
+            answer = {"ok": True, "result": "x", **page}
+            self.assertEqual(assistant.for_model(answer), answer)
+        self.assertEqual(assistant.for_model({"ok": False, "error": "e"}), {"ok": False, "error": "e"})
+        self.assertIn('"shown": false nothing new is on the screen', assistant.instructions(config.Config()))
+
 
 @unittest.skipUnless(os.environ.get("VOICE_LIVE_TEST") and os.environ.get("BDH_VOICE_API_KEY"),
                      "set VOICE_LIVE_TEST=1 and BDH_VOICE_API_KEY to talk to Azure")
