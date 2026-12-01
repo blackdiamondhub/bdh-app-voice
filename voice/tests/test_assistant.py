@@ -290,7 +290,7 @@ class ConversationTests(_Assistant, SimpleTestCase):
         self.assertEqual(len(self.broker.tool_calls), 1)
         self.assertEqual(self.broker.tool_calls[0]["args"], {"level": 3})
         self.assertEqual(list(self.broker.sessions.values())[0]["display"], "192.168.10.50")
-        self.assertEqual(self.tool_output, {"ok": True, "result": {"level": 3, "on": True}})
+        self.assertEqual(self.tool_output, {"ok": True, "result": {"level": 3, "on": True}, "shown": False})
         self.assertEqual(rt.events("conversation.item.create")[0]["item"]["call_id"], "c1")
 
         # Reply audio reached the screen, framed, and stopped at the barge-in.
