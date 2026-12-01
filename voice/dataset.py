@@ -352,7 +352,7 @@ def prune(max_clips=DEFAULT_MAX_CLIPS):
 # --- guest stays --------------------------------------------------------------------
 
 class StayCheck:
-    """Is a guest (not an owner) staying? Asked of the hub at most every :data:`STAY_TTL` s.
+    """Is a guest staying (a stay that isn't an admin stay)? Asked of the hub at most every :data:`STAY_TTL` s.
 
     When the hub can't say (no ``stays.read`` grant, broker down) it keeps the
     last answer; with no answer yet it assumes a guest, so nothing is recorded.
@@ -374,7 +374,7 @@ class StayCheck:
 
                 current = stays.current()
                 self._current = current
-                self._guest = bool(current and not current.stay.owner)
+                self._guest = bool(current and not current.stay.admin)
                 self._warned = False
             except Exception as exc:
                 if not self._warned:
@@ -386,7 +386,7 @@ class StayCheck:
         return True if self._guest is None else self._guest
 
     def info(self):
-        """``{"stay", "stay_key", "stay_checkout"}``; ``stay`` is guest, owner, none or unknown."""
+        """``{"stay", "stay_key", "stay_checkout"}``; ``stay`` is guest, admin, none or unknown."""
         self._refresh()
         if self._guest is None:
             return {"stay": "unknown", "stay_key": "", "stay_checkout": ""}
@@ -394,7 +394,7 @@ class StayCheck:
         if current is None:
             return {"stay": "none", "stay_key": "", "stay_checkout": ""}
         checkout = current.stay.checkout
-        return {"stay": "owner" if current.stay.owner else "guest", "stay_key": current.key or "",
+        return {"stay": "admin" if current.stay.admin else "guest", "stay_key": current.key or "",
                 "stay_checkout": checkout.isoformat() if checkout else ""}
 
 

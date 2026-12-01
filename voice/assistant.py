@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 
 import websockets
 from bdh_sdk import rpc, tools
+from bdh_sdk.plugins import normalize_mode
 
 from . import config, dataset
 from . import conversations as records
@@ -66,7 +67,7 @@ OFF_TOOL_DEF = {"type": "function", "name": OFF_TOOL,
                                "You can't be turned back on by voice.",
                 "parameters": {"type": "object", "properties": {}}}
 OFF_REASON = "asked by voice"
-# The hub lists these only to owner conversations while Preferences is on. Such a
+# The hub lists these only to admin conversations while Preferences is on. Such a
 # conversation keeps preference text and app results out of its record and the log,
 # and ends (rather than reopening) when the hub drops its session.
 PREF_TOOLS = frozenset({"hub__preferences", "hub__remember_preference", "hub__forget_preference"})
@@ -512,7 +513,7 @@ class Conversation:
         def go():
             res = self._open_session()
             token = res["token"]
-            return token, res.get("sid", ""), res.get("mode", ""), tools.list_tools(token)
+            return token, res.get("sid", ""), normalize_mode(res.get("mode", "")), tools.list_tools(token)
         try:
             self.token, self.sid, self.mode, self.tools = await asyncio.to_thread(go)
         except Exception as exc:
@@ -889,7 +890,7 @@ class Conversation:
         self.switched_off = True
         config.note_switch(state)
         log.info("screen %s: the assistant was asked to turn itself off", self.screen.display)
-        return {"ok": True, "result": "off; only a tap on the screen or an owner turns it back on"}
+        return {"ok": True, "result": "off; only a tap on the screen or an admin turns it back on"}
 
     def _call(self, name, args):
         """Run a tool through the gateway (in a thread). Reopens an expired session once."""

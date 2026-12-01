@@ -199,7 +199,8 @@ def dataset_ai_review_json(request):
 # --- conversations (the assistant's record) -------------------------------------------
 
 CONVERSATIONS_PAGE = 50
-STAY_NAMES = {"guest": "Guest stay", "owner": "Owner stay", "none": "Between stays",
+STAY_NAMES = {"guest": "Guest stay", "admin": "Admin stay", "owner": "Admin stay",
+              "none": "Between stays",
               "unknown": "Stay unknown"}
 
 

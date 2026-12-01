@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 from bdh_sdk import rpc
-from bdh_sdk.plugins import DASHBOARD, GUEST
+from bdh_sdk.plugins import GUEST
 from bdh_sdk.testing import FakeBroker
 from bdh_sdk.tools import Tool, ToolError
 from django.test import SimpleTestCase
@@ -157,7 +157,7 @@ def fireplace_tool(**kw):
                 params={"type": "object",
                         "properties": {"level": {"type": "integer", "minimum": 1, "maximum": 5}},
                         "required": ["level"]},
-                modes=frozenset({GUEST, DASHBOARD}), **kw)
+                modes=frozenset({GUEST}), **kw)
 
 
 def fc_item(call_id="c1", name="fireplace_on", arguments='{"level": 3}'):
@@ -336,7 +336,7 @@ class ConversationTests(_Assistant, SimpleTestCase):
         self.assertEqual(final["conversation_id"], turns[0]["conversation_id"])
         self.assertEqual((final["completeness"], final["end_reason"], final["turn_count"],
                           final["tool_calls"], final["stay"], final["mode"]),
-                         ("complete", "idle", 1, 1, "none", "dashboard"))
+                         ("complete", "idle", 1, 1, "none", "guest"))
         self.assertEqual([t["seq"] for t in final["turns"]], [1])
         self.assertEqual(conversations.get(final["conversation_id"])["turns"][0]["user"],
                          "Turn on the fireplace")
@@ -594,14 +594,14 @@ class RecordTests(_Assistant, SimpleTestCase):
         [final] = self.published("final")
         self.assertEqual(final["stay"], "unknown")
 
-    def test_owner_stay_logs_the_words(self):
-        owners = {"stay": "owner", "stay_key": "s1", "stay_checkout": ""}
-        with patch("voice.conversations.stay_info", return_value=owners):
+    def test_admin_stay_logs_the_words(self):
+        admins = {"stay": "admin", "stay_key": "s1", "stay_checkout": ""}
+        with patch("voice.conversations.stay_info", return_value=admins):
             out = self.talk()
         self.assertIn(f"user: {self.SAID}", out)
         self.assertIn(f"assistant: {self.REPLY}", out)
         [final] = self.published("final")
-        self.assertEqual((final["stay"], final["stay_key"]), ("owner", "s1"))
+        self.assertEqual((final["stay"], final["stay_key"]), ("admin", "s1"))
 
     def test_between_stays_logs_the_words(self):
         out = self.talk()
@@ -857,29 +857,29 @@ class GatewayRefusedTests(_Assistant, SimpleTestCase):
 
 
 class PreferencesTests(_Assistant, SimpleTestCase):
-    """An owner conversation the hub gave the household's preferences to keeps them out of
+    """An admin conversation the hub gave the household's preferences to keeps them out of
     the record and the log, and ends (never reopens) when the hub drops its session."""
 
-    SCREEN = "scr:owner"
+    SCREEN = "scr:admin"
 
     def setUp(self):
         super().setUp()
-        from bdh_sdk.plugins import OWNER
-        owner = frozenset({OWNER})
+        from bdh_sdk.plugins import ADMIN
+        admin = frozenset({ADMIN})
         self.broker.staff_screens.add(self.SCREEN)
         self.broker.add_tool(Tool("preferences", "Preferences", "The household's preferences.",
-                                  readonly=True, modes=owner),
+                                  readonly=True, modes=admin),
                              lambda args: [{"id": 1, "kind": "diet", "text": "Nut allergy (Ana)"}],
                              name="hub__preferences")
         self.broker.add_tool(Tool("remember", "Remember", "Remember a preference.",
                                   params={"type": "object", "properties": {
                                       "text": {"type": "string"}, "kind": {"type": "string"}},
-                                      "required": ["text"]}, modes=owner),
+                                      "required": ["text"]}, modes=admin),
                              lambda args: {"id": 2, "text": args["text"]},
                              name="hub__remember_preference")
-        self.broker.add_tool(Tool("order", "Order", "Start an order.", modes=owner),
+        self.broker.add_tool(Tool("order", "Order", "Start an order.", modes=admin),
                              lambda args: {"note": "skipping nuts for Ana"}, name="menu__order")
-        self.broker.add_tool(Tool("lights", "Lights", "Lights.", readonly=True, modes=owner),
+        self.broker.add_tool(Tool("lights", "Lights", "Lights.", readonly=True, modes=admin),
                              lambda args: {"on": True}, name="hub__lights")
 
     def converse(self, script, screen=SCREEN):
@@ -892,8 +892,8 @@ class PreferencesTests(_Assistant, SimpleTestCase):
                     await until(lambda: rt.closed, what="realtime socket closed")
                     return rt, end
 
-        owners = {"stay": "owner", "stay_key": "s1", "stay_checkout": ""}
-        with patch("voice.conversations.stay_info", return_value=owners), \
+        admins = {"stay": "admin", "stay_key": "s1", "stay_checkout": ""}
+        with patch("voice.conversations.stay_info", return_value=admins), \
                 self.assertLogs("voice", "INFO") as logs:
             rt, end = asyncio.run(go())
         return rt, end, "\n".join(logs.output)
@@ -907,7 +907,7 @@ class PreferencesTests(_Assistant, SimpleTestCase):
 
         _rt, end, out = self.converse(script)
         self.assertEqual(end["reason"], "idle")
-        self.assertNotIn("Turn on the fireplace", out)  # an owner stay, but preferences were in it
+        self.assertNotIn("Turn on the fireplace", out)  # an admin stay, but preferences were in it
         self.assertNotIn("Nut allergy", out)
         [final] = self.published("final")
         calls = {c["name"]: c for t in final["turns"] for c in t["tools"]}

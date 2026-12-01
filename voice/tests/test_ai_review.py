@@ -260,7 +260,7 @@ class MigrationTests(_DataDir, SimpleTestCase):
 class AiReviewPageTests(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
-        self.admin = User.objects.create_user("owner", password="pw", is_staff=True)
+        self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         add_row("20261127T224449-67a682f5", "2026-11-27T22:44:49+00:00", fired=1)
         add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00", fired=1)
         add_row("20261129T072241-e0249937", "2026-11-29T07:22:41+00:00")
@@ -269,7 +269,7 @@ class AiReviewPageTests(_DataDir, TestCase):
                                {"wake": False, "confidence": 0.4, "heard": "garbled movie audio",
                                 "intelligible": False}, "gpt-realtime-2.1", None, "needs_review")
 
-    def test_owner_only(self):
+    def test_admin_only(self):
         self.client.force_login(User.objects.create_user("dash", password="pw"))
         with patch.object(ai_review, "start") as start:
             self.assertEqual(self.client.post(reverse("voice_dataset_ai_review")).status_code, 404)
@@ -278,7 +278,7 @@ class AiReviewPageTests(_DataDir, TestCase):
             self.assertIn(self.client.post(reverse("voice_dataset_ai_review")).status_code, (403, 404))
         start.assert_not_called()
 
-    def test_owner_starts_a_review(self):
+    def test_admin_starts_a_review(self):
         self.client.force_login(self.admin)
         self.assertEqual(self.client.get(reverse("voice_dataset_ai_review")).status_code, 405)
         with patch.object(ai_review, "start", return_value="started") as start:
