@@ -856,6 +856,111 @@ class GatewayRefusedTests(_Assistant, SimpleTestCase):
         self.assertEqual(self.broker.tool_calls, [])
 
 
+class PreferencesTests(_Assistant, SimpleTestCase):
+    """An owner conversation the hub gave the household's preferences to keeps them out of
+    the record and the log, and ends (never reopens) when the hub drops its session."""
+
+    SCREEN = "scr:owner"
+
+    def setUp(self):
+        super().setUp()
+        from bdh_sdk.plugins import OWNER
+        owner = frozenset({OWNER})
+        self.broker.staff_screens.add(self.SCREEN)
+        self.broker.add_tool(Tool("preferences", "Preferences", "The household's preferences.",
+                                  readonly=True, modes=owner),
+                             lambda args: [{"id": 1, "kind": "diet", "text": "Nut allergy (Ana)"}],
+                             name="hub__preferences")
+        self.broker.add_tool(Tool("remember", "Remember", "Remember a preference.",
+                                  params={"type": "object", "properties": {
+                                      "text": {"type": "string"}, "kind": {"type": "string"}},
+                                      "required": ["text"]}, modes=owner),
+                             lambda args: {"id": 2, "text": args["text"]},
+                             name="hub__remember_preference")
+        self.broker.add_tool(Tool("order", "Order", "Start an order.", modes=owner),
+                             lambda args: {"note": "skipping nuts for Ana"}, name="menu__order")
+        self.broker.add_tool(Tool("lights", "Lights", "Lights.", readonly=True, modes=owner),
+                             lambda args: {"on": True}, name="hub__lights")
+
+    def converse(self, script, screen=SCREEN):
+        async def go():
+            async with FakeRealtime(script) as rt:
+                self.use(rt)
+                async with Kiosk(screen=screen) as kiosk:
+                    kiosk.push(tone(0.5))
+                    end = await kiosk.wait_for("conversation_end")
+                    await until(lambda: rt.closed, what="realtime socket closed")
+                    return rt, end
+
+        owners = {"stay": "owner", "stay_key": "s1", "stay_checkout": ""}
+        with patch("voice.conversations.stay_info", return_value=owners), \
+                self.assertLogs("voice", "INFO") as logs:
+            rt, end = asyncio.run(go())
+        return rt, end, "\n".join(logs.output)
+
+    def test_record_and_log_keep_preferences_out(self):
+        async def script(rt, ws):
+            await ask_tool(rt, ws, fc_item("c1", "hub__remember_preference",
+                                           '{"text": "Nut allergy (Ana)", "kind": "diet"}'), 1)
+            await ask_tool(rt, ws, fc_item("c2", "menu__order", "{}"), 2)
+            await ask_tool(rt, ws, fc_item("c3", "hub__lights", "{}"), 3)
+
+        _rt, end, out = self.converse(script)
+        self.assertEqual(end["reason"], "idle")
+        self.assertNotIn("Turn on the fireplace", out)  # an owner stay, but preferences were in it
+        self.assertNotIn("Nut allergy", out)
+        [final] = self.published("final")
+        calls = {c["name"]: c for t in final["turns"] for c in t["tools"]}
+        self.assertEqual(calls["hub__remember_preference"]["args"], {"kind": "diet"})
+        self.assertEqual(calls["hub__remember_preference"]["result"], assistant.WITHHELD)
+        self.assertEqual(calls["menu__order"]["result"], assistant.WITHHELD)
+        self.assertIn('"on": true', calls["hub__lights"]["result"])  # the hub's own tools stay
+        published = json.dumps([self.published("turn"), final])
+        self.assertNotIn("Nut allergy", published)
+        self.assertNotIn("nuts", published)
+
+    def test_without_preferences_results_are_recorded(self):
+        async def script(rt, ws):
+            await ask_tool(rt, ws, fc_item("c1", "menu__order", "{}"))
+
+        self.broker.assistant_tools.pop("hub__preferences")
+        self.broker.assistant_tools.pop("hub__remember_preference")
+        self.converse(script)
+        [final] = self.published("final")
+        self.assertIn("skipping nuts", final["turns"][0]["tools"][0]["result"])
+
+    def test_dropped_session_ends_the_conversation(self):
+        async def script(rt, ws):
+            self.first = await ask_tool(rt, ws, fc_item("c1", "hub__preferences", "{}"))
+            # The admin signs out on that screen: the hub closes the session.
+            for session in self.broker.sessions.values():
+                session["closed"] = True
+            item = fc_item("c2", "menu__order", "{}")
+            await rt.send(ws, "response.created", response={"id": "r2"})
+            await rt.send(ws, "response.output_item.done", response_id="r2", item=item)
+            await rt.send(ws, "response.done", response={"id": "r2", "status": "completed",
+                                                          "output": [item]})
+
+        rt, end, _out = self.converse(script)
+        self.assertTrue(self.first["ok"])
+        self.assertEqual(end["reason"], assistant.SESSION_ENDED)
+        # No new session in the same model context, and no reply after the refusal.
+        self.assertEqual(len(self.broker.sessions), 1)
+        self.assertEqual(len(rt.events("response.create")), 1)
+        self.assertEqual(rt.connections, 1)
+
+    def test_guest_session_still_reopens_an_expired_session(self):
+        async def script(rt, ws):
+            for session in self.broker.sessions.values():
+                session["closed"] = True
+            self.tool_output = await ask_tool(rt, ws, fc_item())
+
+        _rt, end, _out = self.converse(script, screen="scr:guest")
+        self.assertTrue(self.tool_output["ok"])
+        self.assertEqual(end["reason"], "idle")
+        self.assertEqual(len(self.broker.sessions), 2)
+
+
 class ScreenTests(_Assistant, SimpleTestCase):
     """The hub's screen id travels from the kiosk to ``tools.open``; the session closes after."""
 
