@@ -104,7 +104,11 @@ details, or offer more help ("anything else?").
 - Use your tools to look things up and to act. Only say something was done when the tool \
 answered ok; if it failed, say so briefly.
 - If you can't do something here (no suitable tool, or the tool was refused or unavailable), \
-say you can't do that from this screen. Never attempt owner or admin actions.
+say you can't do that from this screen. Only do what your tools offer.
+- When a tool's answer has "shown": true, a page popped up on this screen (and "opened": true \
+means the screen went to it): point them to it in a few words ("It's on the screen."). If a tool \
+says it needs a tap, use the tool that shows the confirmation and ask them to tap Confirm on the \
+screen.
 - Never mention the names of your tools or functions, or how you work inside.
 - Before using a tool marked "confirm first", ask the guest to confirm and wait for a yes.
 - People describe things loosely ("the main fireplace", "the one in here"): match their words \
@@ -434,6 +438,7 @@ class Conversation:
     async def _finish(self, message):
         for t in list(self.tool_tasks.values()):
             t.cancel()
+        await self._close_tools()
         if self._grace:
             self._grace.cancel()
         if self.speaking and self.reason not in ("idle", "done", "switched_off"):
@@ -465,10 +470,28 @@ class Conversation:
             self.state = state
             await self.out.text({"type": "state", "state": state})
 
+    def _open_session(self):
+        """``tools.open`` for this screen: bound to it (by the hub's screen id) so
+        pages the tools show reach it; a hub too old for ``screen`` ignores it."""
+        payload = {"kind": tools.VOICE, "display": self.screen.ip}
+        if self.screen.screen_id:
+            payload["screen"] = self.screen.screen_id
+        return rpc.client().call("tools.open", payload)
+
+    async def _close_tools(self):
+        """End the gateway session: nothing more reaches the screen for it."""
+        token, self.token = self.token, None
+        if not token:
+            return
+        try:
+            await asyncio.to_thread(rpc.client().call, "tools.close", {"token": token})
+        except Exception as exc:  # a hub before tools.close: the token just expires
+            log.info("screen %s: couldn't close the tools session: %s", self.screen.display, exc)
+
     async def _open_tools(self):
         """Open a gateway session and list its tools; no tools if refused."""
         def go():
-            res = rpc.client().call("tools.open", {"kind": tools.VOICE, "display": self.screen.ip})
+            res = self._open_session()
             token = res["token"]
             return token, res.get("sid", ""), res.get("mode", ""), tools.list_tools(token)
         try:
@@ -856,7 +879,7 @@ class Conversation:
             except rpc.BrokerError as exc:
                 if exc.code == tools.BAD_SESSION and attempt == 1:
                     try:
-                        self.token = tools.open_session(tools.VOICE, display=self.screen.ip)
+                        self.token = self._open_session()["token"]
                         continue
                     except Exception:
                         pass

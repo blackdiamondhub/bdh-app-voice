@@ -107,8 +107,9 @@ class FakeRealtime:
 class Kiosk:
     """A screen on the listen socket, driven like an ASGI server would."""
 
-    def __init__(self, ip="192.168.10.50"):
+    def __init__(self, ip="192.168.10.50", screen=""):
         self.ip = ip
+        self.screen = screen
         self.sent = []
         self.incoming = asyncio.Queue()
 
@@ -122,6 +123,8 @@ class Kiosk:
             self.sent.append(message)
 
         query = f"display={self.ip}&v=1.13".encode()
+        if self.screen:
+            query += f"&screen={self.screen}".encode()
         self.task = asyncio.ensure_future(listen.listen(scope(ip=self.ip, query=query), receive, send))
         await until(lambda: self.texts(), what="hello")
         return self
@@ -851,6 +854,48 @@ class GatewayRefusedTests(_Assistant, SimpleTestCase):
         self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant"])
         self.assertFalse(self.tool_output["ok"])
         self.assertEqual(self.broker.tool_calls, [])
+
+
+class ScreenTests(_Assistant, SimpleTestCase):
+    """The hub's screen id travels from the kiosk to ``tools.open``; the session closes after."""
+
+    def converse(self, screen="", update=None):
+        async def script(rt, ws):
+            self.tool_output = await ask_tool(rt, ws, fc_item())
+
+        async def go():
+            async with FakeRealtime(script) as rt:
+                self.use(rt)
+                async with Kiosk(screen=screen) as kiosk:
+                    if update is not None:
+                        kiosk.say({"type": "screen", "id": update})
+                        await asyncio.sleep(0.05)
+                    kiosk.push(tone(0.5))
+                    await kiosk.wait_for("conversation_end")
+
+        asyncio.run(go())
+        self.assertTrue(self.tool_output["ok"])
+        [session] = self.broker.sessions.values()
+        return session
+
+    def test_screen_id_from_the_listen_url_binds_the_session(self):
+        session = self.converse(screen="scr:abc.DEF-1_2")
+        self.assertEqual((session["display"], session["screen"]), ("192.168.10.50", "scr:abc.DEF-1_2"))
+        self.assertTrue(session["closed"])
+
+    def test_screen_message_replaces_the_id(self):
+        session = self.converse(screen="old", update="new:1")
+        self.assertEqual(session["screen"], "new:1")
+
+    def test_bad_screen_ids_are_dropped(self):
+        session = self.converse(screen="bad%20id", update="x" * 201)
+        self.assertIsNone(session["screen"])
+        self.assertTrue(session["closed"])
+
+    def test_old_kiosk_opens_by_address_only(self):
+        session = self.converse()
+        self.assertIsNone(session["screen"])
+        self.assertTrue(session["closed"])
 
 
 class NotConfiguredTests(_Assistant, SimpleTestCase):
