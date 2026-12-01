@@ -66,6 +66,14 @@ OFF_TOOL_DEF = {"type": "function", "name": OFF_TOOL,
                                "You can't be turned back on by voice.",
                 "parameters": {"type": "object", "properties": {}}}
 OFF_REASON = "asked by voice"
+# The hub lists these only to owner conversations while Preferences is on. Such a
+# conversation keeps preference text and app results out of its record and the log,
+# and ends (rather than reopening) when the hub drops its session.
+PREF_TOOLS = frozenset({"hub__preferences", "hub__remember_preference", "hub__forget_preference"})
+PREF_ARGS = ("id", "kind")  # what the record keeps of a preference tool's arguments
+HUB_PREFIX = "hub__"
+WITHHELD = "(withheld: preferences)"
+SESSION_ENDED = "session_ended"
 LOG_TEXT = 500  # transcript characters kept per log line
 NOT_CONFIGURED = "The assistant isn't set up yet."
 BUSY = "The assistant is busy, try again in a moment."
@@ -309,6 +317,8 @@ class Conversation:
         self.mode = ""
         self.token = None
         self.tools = []
+        self.prefs = False  # the household's preferences were released to this conversation
+        self.session_lost = False  # the hub ended such a session: end now, never reopen
         self.ws = None
         self._resample = Resampler()
         self._pending = []  # resampled audio before the realtime session is ready
@@ -508,6 +518,7 @@ class Conversation:
         except Exception as exc:
             log.warning("screen %s: tools gateway unavailable: %s", self.screen.display, exc)
             self.token, self.tools = None, []
+        self.prefs = any(t.get("name") in PREF_TOOLS for t in self.tools)
         log.info("screen %s: conversation %s (%s) with %d tools", self.screen.display,
                  self.sid or "-", self.mode or "no gateway", len(self.tools))
 
@@ -538,6 +549,8 @@ class Conversation:
                     exc = t.exception()
                     if exc:
                         raise exc
+                if self.session_lost:
+                    return SESSION_ENDED
                 if reader in done:
                     raise RealtimeError("the realtime socket closed")
                 if self.switched_off:
@@ -567,6 +580,8 @@ class Conversation:
     async def _watch_idle(self):
         while True:
             await asyncio.sleep(0.2)
+            if self.session_lost:
+                return
             now = time.monotonic()
             busy = (self.user_speaking or self.response_id or self.tool_tasks or self.followups
                     or self._recovery_pending)
@@ -886,6 +901,14 @@ class Conversation:
             try:
                 return tools.call_tool(self.token, name, args)
             except rpc.BrokerError as exc:
+                if exc.code == tools.BAD_SESSION and self.prefs:
+                    # The hub ended a session that had the household's preferences (an
+                    # admin signed out, or Preferences was turned off): the model's context
+                    # holds them, so end the conversation; the next wake starts afresh.
+                    self.session_lost = True
+                    log.info("screen %s: the hub ended the session; ending the conversation",
+                             self.screen.display)
+                    return {"ok": False, "error": "this conversation has ended"}
                 if exc.code == tools.BAD_SESSION and attempt == 1:
                     try:
                         self.token = self._open_session()["token"]
@@ -913,7 +936,11 @@ class Conversation:
             result = await asyncio.to_thread(self._call, name, args)
         ok = bool(result.get("ok"))
         summary = {"name": name, "args": args, "ok": ok}
-        if ok:
+        if self.prefs and name in PREF_TOOLS and isinstance(args, dict):
+            summary["args"] = {k: args[k] for k in PREF_ARGS if k in args}
+        if ok and self._withheld(name):
+            summary["result"] = WITHHELD
+        elif ok:
             summary["result"] = json.dumps(result, default=str)[:records.RESULT_CHARS]
         else:
             summary["error"] = str(result.get("error") or "")[:200]
@@ -927,13 +954,18 @@ class Conversation:
         self.last_activity = time.monotonic()
         return result
 
+    def _withheld(self, name):
+        """Whether the record leaves out a tool's result: with the household's preferences
+        in the conversation, those of the preference tools and of apps (which get them)."""
+        return self.prefs and (name in PREF_TOOLS or not name.startswith(HUB_PREFIX))
+
     async def _continue_after(self, ws, call_ids):
         try:
             tasks = [self.tool_tasks[c] for c in call_ids if c in self.tool_tasks]
             await asyncio.gather(*tasks, return_exceptions=True)
             for c in call_ids:
                 self.tool_tasks.pop(c, None)
-            if not self.reason:
+            if not self.reason and not self.session_lost:
                 await ws.send(json.dumps({"type": "response.create"}))
         except Exception:
             log.exception("screen %s: could not continue after tools", self.screen.display)
@@ -947,8 +979,9 @@ class Conversation:
         return {"user": "", "assistant": "", "tools": [], "issues": []}
 
     def _loggable(self, text):
-        """What the log may say: the words, or only their length while guests may be staying."""
-        if self.private:
+        """What the log may say: the words, or only their length while guests may be
+        staying or the household's preferences are in the conversation."""
+        if self.private or self.prefs:
             return f"({len(text)} chars, conversation {self.conversation_id})"
         return text[:LOG_TEXT]
 
