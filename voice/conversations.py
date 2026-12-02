@@ -55,7 +55,6 @@ UNKNOWN = "unknown"
 
 GUEST = "guest"  # a guest is staying
 ADMIN = "admin"  # an admin stay (e.g. the stays app's owner visits)
-LEGACY_ADMIN = "owner"  # what records from before 0.3.0b9 call an admin stay
 NONE = "none"  # between stays
 STAY_UNKNOWN = "unknown"  # the hub couldn't say: treated like a guest stay
 
@@ -87,7 +86,7 @@ _migrated = set()  # database paths whose tables are up to date
 
 def private(stay):
     """Whether a conversation in ``stay`` (a stay kind) must keep its words out of the log."""
-    return stay not in (ADMIN, LEGACY_ADMIN, NONE)
+    return stay not in (ADMIN, NONE)
 
 
 def now_iso(now=None):
@@ -145,6 +144,11 @@ def _connect():
     if str(p) not in _migrated:
         if "issues" not in {r[1] for r in db.execute("PRAGMA table_info(turns)")}:
             db.execute("ALTER TABLE turns ADD COLUMN issues TEXT")  # databases from before 0.3.0b2
+        # Records from before 0.3.0b9 use the old names of the admin stay and the roles.
+        with db:
+            db.execute("UPDATE conversations SET stay = 'admin' WHERE stay = 'owner'")
+            db.execute("UPDATE conversations SET mode = 'admin' WHERE mode = 'owner'")
+            db.execute("UPDATE conversations SET mode = 'guest' WHERE mode = 'dashboard'")
         _migrated.add(str(p))
     return db
 

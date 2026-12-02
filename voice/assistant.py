@@ -33,7 +33,6 @@ from datetime import datetime, timedelta, timezone
 
 import websockets
 from bdh_sdk import rpc, tools
-from bdh_sdk.plugins import normalize_mode
 
 from . import config, dataset
 from . import conversations as records
@@ -513,7 +512,7 @@ class Conversation:
         def go():
             res = self._open_session()
             token = res["token"]
-            return token, res.get("sid", ""), normalize_mode(res.get("mode", "")), tools.list_tools(token)
+            return token, res.get("sid", ""), res.get("mode", ""), tools.list_tools(token)
         try:
             self.token, self.sid, self.mode, self.tools = await asyncio.to_thread(go)
         except Exception as exc:

@@ -132,7 +132,7 @@ class RetentionTests(_Broker, SimpleTestCase):
         self.assertEqual(conversations.expires_at(row, guest_days=7, days=30), checkout + timedelta(days=7))
 
     def test_other_conversations_are_kept_days_after_they_started(self):
-        for stay in ("admin", "owner", "none", "unknown"):
+        for stay in ("admin", "none", "unknown"):
             row = {"stay": stay, "stay_checkout": "", "started_at": T0.isoformat()}
             self.assertEqual(conversations.expires_at(row, 7, 30), T0 + timedelta(days=30))
         # A guest stay without a known checkout falls back to the same.
@@ -152,6 +152,15 @@ class RetentionTests(_Broker, SimpleTestCase):
         # 31 days after it started, the admin-stay conversation goes too.
         self.assertEqual(conversations.prune(T0 + timedelta(days=31), 7, 30), 1)
         self.assertEqual([r["id"] for r in conversations.rows()], ["between"])
+
+    def test_old_records_get_the_admin_and_guest_names(self):
+        record(self.recorder, "a", stay="owner")
+        record(self.recorder, "b", stay="guest")
+        conversations._execute("UPDATE conversations SET mode = 'owner' WHERE id = 'a'")
+        conversations._execute("UPDATE conversations SET mode = 'dashboard' WHERE id = 'b'")
+        conversations._migrated.clear()  # as after an upgrade: the next connection migrates
+        got = {r["id"]: (r["stay"], r["mode"]) for r in conversations._query("SELECT id, stay, mode FROM conversations")}
+        self.assertEqual(got, {"a": ("admin", "admin"), "b": ("guest", "guest")})
 
     def test_the_recorder_prunes_with_the_settings(self):
         record(self.recorder, "old", started=datetime.now(timezone.utc) - timedelta(days=3))
@@ -209,7 +218,6 @@ class StayInfoTests(SimpleTestCase):
         self.assertTrue(conversations.private("guest"))
         self.assertTrue(conversations.private("unknown"))
         self.assertFalse(conversations.private("admin"))
-        self.assertFalse(conversations.private("owner"))  # records from before 0.3.0b9
         self.assertFalse(conversations.private("none"))
 
 
