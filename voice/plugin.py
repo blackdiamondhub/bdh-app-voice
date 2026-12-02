@@ -1,7 +1,7 @@
 from bdh_sdk import PluginSpec, Setting, SettingsPage
 from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, STR
 
-from .config import (DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP,
+from .config import (DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP, DEFAULT_MEMORY_MINUTES,
                      DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL, DEFAULT_REVIEW_MODEL,
                      DEFAULT_TRANSCRIPT_DAYS, DEFAULT_TRANSCRIPT_GUEST_DAYS, DEFAULT_VOICE,
                      MODELS, VOICES)
@@ -60,6 +60,11 @@ spec = PluginSpec(
         Setting("follow_up_seconds", "Wait for a follow-up", INT, DEFAULT_FOLLOW_UP,
                 minimum=2, maximum=60, unit="s",
                 help="How long to keep listening after a reply before the conversation ends."),
+        Setting("memory_minutes", "Remember the last conversation", INT, DEFAULT_MEMORY_MINUTES,
+                minimum=0, maximum=60, unit="min",
+                help="A new conversation on the same screen carries on from the last one if it "
+                     "ended this recently, during the same stay and in the same guest or admin "
+                     "mode. 0: always start fresh."),
         Setting("instructions", "Extra instructions", STR, "",
                 help="Added to the assistant's instructions, e.g. house rules or local tips."),
         Setting("screen_rooms", "Where the screens are", STR, "",

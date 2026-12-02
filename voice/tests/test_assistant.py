@@ -209,6 +209,8 @@ class _Assistant(_DataDir):
         self.broker.secrets[("voice", "api_key")] = KEY
         self.broker.add_tool(fireplace_tool(), lambda args: self.tool_fn(args))
         self.addCleanup(assistant._active.clear)
+        assistant._memory.clear()
+        self.addCleanup(assistant._memory.clear)
 
     def broker_kwargs(self):
         return {}
@@ -623,6 +625,122 @@ class RecordTests(_Assistant, SimpleTestCase):
         self.assertIn("write_failed", final["missing"])
         # The turn still reached the bus.
         self.assertEqual(self.published()[0]["seq"], 1)
+
+
+class MemoryTests(_Assistant, SimpleTestCase):
+    """A conversation soon after the last one on the same screen carries on from it."""
+
+    def converse(self, said, reply_text, ip="192.168.10.50", **cfg):
+        """One conversation on ``ip`` with one exchange; returns the items sent before it."""
+        async def script(rt, ws):
+            await rt.send(ws, "conversation.item.input_audio_transcription.completed", item_id="u1",
+                          content_index=0, transcript=said)
+            await reply(rt, ws, "r1", "a1", reply_text, b"\x01\x00" * 480)
+
+        async def go():
+            async with FakeRealtime(script) as rt:
+                self.use(rt, **cfg)
+                config.forget()  # a new fake server each time
+                async with Kiosk(ip) as kiosk:
+                    kiosk.push(tone(0.5))
+                    await kiosk.wait_for("conversation_end")
+                return [e["item"] for e in rt.events("conversation.item.create")
+                        if e["item"].get("type") == "message"]
+
+        return asyncio.run(go())
+
+    def test_a_follow_up_on_the_same_screen_carries_on(self):
+        self.assertEqual(self.converse("How deep is the snow?", "180 centimetres."), [])
+        items = self.converse("And in inches?", "About 71 inches.")
+        self.assertEqual(items, [
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "How deep is the snow?"}]},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "180 centimetres."}]}])
+        # A third carries on from both.
+        items = self.converse("Thanks", "You're welcome.")
+        self.assertEqual([i["content"][0]["text"] for i in items],
+                         ["How deep is the snow?", "180 centimetres.", "And in inches?",
+                          "About 71 inches."])
+
+    def test_another_screen_starts_fresh(self):
+        self.converse("How deep is the snow?", "180 centimetres.")
+        self.assertEqual(self.converse("And in inches?", "In what?", ip="192.168.10.51"), [])
+
+    def test_a_new_stay_starts_fresh(self):
+        self.converse("How deep is the snow?", "180 centimetres.")
+        self.stays.guest = True
+        self.assertEqual(self.converse("And in inches?", "In what?"), [])
+        # ...and the earlier conversation is forgotten, not just skipped.
+        self.stays.guest = False
+        self.assertEqual(self.converse("And in feet?", "In what?"), [])
+
+    def test_off_starts_fresh(self):
+        self.converse("How deep is the snow?", "180 centimetres.", memory_minutes=0)
+        self.assertEqual(assistant._memory, {})
+
+
+class RecallTests(SimpleTestCase):
+    """Which earlier conversation a new one may carry on from (:func:`assistant.recall`)."""
+
+    GUESTS = {"stay": "guest", "stay_key": "s1", "stay_checkout": ""}
+    TURNS = [("Is the hot tub on?", "Yes, it's at 39 degrees.")]
+
+    def setUp(self):
+        assistant._memory.clear()
+        self.addCleanup(assistant._memory.clear)
+
+    def conv(self, screen="scr1", stay=None, mode="guest", prefs=False, minutes=10, said=None):
+        from types import SimpleNamespace
+        return SimpleNamespace(screen=SimpleNamespace(ip=screen), cfg=config.Config(memory_minutes=minutes),
+                               stay=dict(stay or self.GUESTS), mode=mode, prefs=prefs, earlier=[],
+                               said=list(said or []))
+
+    def recall_after(self, earlier, later, ago=60):
+        assistant.remember(earlier)
+        assistant._memory[earlier.screen.ip]["ended"] -= ago
+        return assistant.recall(later)
+
+    def test_same_screen_stay_and_mode_within_the_window(self):
+        self.assertEqual(self.recall_after(self.conv(said=self.TURNS), self.conv(), ago=599), self.TURNS)
+
+    def test_excluded(self):
+        other_stay = {"stay": "guest", "stay_key": "s2", "stay_checkout": ""}
+        admins = {"stay": "admin", "stay_key": "a1", "stay_checkout": ""}
+        unknown = {"stay": conversations.STAY_UNKNOWN, "stay_key": "", "stay_checkout": ""}
+        cases = {
+            "other screen": (self.conv(said=self.TURNS), self.conv(screen="scr2")),
+            "too long ago": (self.conv(said=self.TURNS), self.conv(), 601),
+            "another stay": (self.conv(said=self.TURNS), self.conv(stay=other_stay)),
+            "guest to admin mode": (self.conv(said=self.TURNS), self.conv(mode="admin")),
+            "admin to guest mode": (self.conv(mode="admin", said=self.TURNS), self.conv()),
+            "guest stay to admin stay": (self.conv(said=self.TURNS), self.conv(stay=admins)),
+            "stay unknown": (self.conv(stay=unknown, said=self.TURNS), self.conv(stay=unknown)),
+            "preferences into a conversation without them": (
+                self.conv(mode="admin", prefs=True, said=self.TURNS), self.conv(mode="admin")),
+            "turned off": (self.conv(said=self.TURNS), self.conv(minutes=0)),
+        }
+        for name, (earlier, later, *ago) in cases.items():
+            with self.subTest(name):
+                assistant._memory.clear()
+                self.assertEqual(self.recall_after(earlier, later, *ago), [])
+                # Forgotten when it was the same screen; another screen's is left alone.
+                self.assertEqual(list(assistant._memory),
+                                 [] if earlier.screen.ip == later.screen.ip else [earlier.screen.ip])
+
+    def test_preferences_carry_into_a_conversation_with_them(self):
+        earlier = self.conv(mode="admin", prefs=True, said=self.TURNS)
+        self.assertEqual(self.recall_after(earlier, self.conv(mode="admin", prefs=True)), self.TURNS)
+
+    def test_only_the_most_recent_turns(self):
+        said = [(f"q{i}", f"a{i}") for i in range(assistant.MEMORY_TURNS + 5)]
+        self.assertEqual(self.recall_after(self.conv(said=said), self.conv()), said[-assistant.MEMORY_TURNS:])
+
+    def test_a_conversation_where_nothing_was_said_keeps_the_last_one(self):
+        # e.g. the realtime API was unreachable, so it never got as far as recall().
+        assistant.remember(self.conv(said=self.TURNS))
+        assistant.remember(self.conv())
+        self.assertEqual(assistant.recall(self.conv()), self.TURNS)
 
 
 async def user_turn(rt, ws, n=1, heard=None):

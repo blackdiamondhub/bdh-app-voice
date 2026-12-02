@@ -18,7 +18,9 @@ The server's semantic VAD ends the user's turns and starts replies. The
 conversation ends after ``follow_up_seconds`` without speech once the last
 reply has played, once the goodbye has played after the model calls the
 built-in :data:`END_TOOL`, after ``max_seconds``, on a realtime error, or when the
-screen goes away. Each conversation is recorded (:mod:`voice.conversations`):
+screen goes away. A conversation that starts on a screen within ``memory_minutes``
+of the last one ending there carries on from what was said in it (same stay, same
+guest/admin mode only; kept in memory, never across a restart). Each conversation is recorded (:mod:`voice.conversations`):
 every finished turn and the final record are stored on the hub, then published
 as hub events on ``voice/conversation`` for the sentinel. While a guest may be
 staying, the log only says how long what was said was, never the words.
@@ -75,6 +77,9 @@ HUB_PREFIX = "hub__"
 WITHHELD = "(withheld: preferences)"
 SESSION_ENDED = "session_ended"
 LOG_TEXT = 500  # transcript characters kept per log line
+# The last conversation on each screen, for one that starts soon after (cfg.memory_minutes).
+MEMORY_TURNS = 12  # most recent turns carried over
+MEMORY_TEXT = 600  # characters of each side of a turn carried over
 NOT_CONFIGURED = "The assistant isn't set up yet."
 BUSY = "The assistant is busy, try again in a moment."
 # When the model drops a turn (content filter, failure) the user still hears something:
@@ -301,6 +306,56 @@ async def end(screen, reason):
         await conv.stop(reason)
 
 
+# --- memory between conversations --------------------------------------------------
+
+_memory = {}  # screen IP (stable across reconnects) -> its last conversation; RAM only
+
+
+def remember(conv):
+    """Keep what was said in ``conv`` for the screen's next conversation."""
+    turns = (conv.earlier + conv.said)[-MEMORY_TURNS:]
+    if conv.cfg.memory_minutes <= 0:
+        _memory.pop(conv.screen.ip, None)
+        return
+    if not turns:  # e.g. it never connected: leave the last one for recall() to judge
+        return
+    _memory[conv.screen.ip] = {"ended": time.monotonic(), "stay": conv.stay.get("stay"),
+                               "stay_key": conv.stay.get("stay_key", ""), "mode": conv.mode,
+                               "prefs": conv.prefs, "turns": turns}
+
+
+def recall(conv):
+    """The turns of the screen's last conversation ``conv`` may carry on from: only if it
+    ended within ``memory_minutes``, during the same stay, in the same guest/admin mode,
+    and (if the household's preferences were in it) only into one that has them too.
+    Anything else is forgotten, so it can't surface later either."""
+    mem = _memory.get(conv.screen.ip)
+    if not mem:
+        return []
+    stay = conv.stay.get("stay")
+    same = (stay != records.STAY_UNKNOWN and mem["stay"] == stay
+            and mem["stay_key"] == conv.stay.get("stay_key", "") and mem["mode"] == conv.mode
+            and (conv.prefs or not mem["prefs"]))
+    fresh = time.monotonic() - mem["ended"] <= conv.cfg.memory_minutes * 60
+    if not (same and fresh):
+        del _memory[conv.screen.ip]
+        return []
+    return list(mem["turns"])
+
+
+def memory_items(turns):
+    """Earlier turns as realtime conversation items (text; the model replies in audio)."""
+    items = []
+    for user, said in turns:
+        if user:
+            items.append({"type": "message", "role": "user",
+                          "content": [{"type": "input_text", "text": user}]})
+        if said:
+            items.append({"type": "message", "role": "assistant",
+                          "content": [{"type": "output_text", "text": said}]})
+    return items
+
+
 # --- one conversation --------------------------------------------------------------
 
 class Conversation:
@@ -343,6 +398,8 @@ class Conversation:
         # The turn being recorded for the event
         self.turn = self._new_turn()
         self.turns = 0
+        self.earlier = []  # (user, assistant) turns carried over from the screen's last conversation
+        self.said = []  # (user, assistant) turns of this one, for the next
         self._partial = {}  # item id -> text so far
         self._heard = {}  # user item id -> partial transcript (kept if the final never comes)
         self._taken = {}  # user item id -> its partial text, already put in a turn
@@ -464,6 +521,10 @@ class Conversation:
             await self.out.text({"type": "speak_stop"})
         self.speaking = False
         self._publish_turn()
+        try:
+            remember(self)
+        except Exception:
+            log.exception("could not remember the conversation")
         await self._set_state("idle")
         end = {"type": "conversation_end", "reason": self.reason}
         if message:
@@ -576,6 +637,12 @@ class Conversation:
         await ws.send(json.dumps(session_update(self.cfg, function_tools(self.tools), room=room)))
         while (await next_event()).get("type") != "session.updated":
             pass
+        self.earlier = recall(self)
+        for item in memory_items(self.earlier):
+            await ws.send(json.dumps({"type": "conversation.item.create", "item": item}))
+        if self.earlier:
+            log.info("screen %s: carrying on from the last conversation (%d turns)",
+                     self.screen.display, len(self.earlier))
 
     async def _watch_idle(self):
         while True:
@@ -1014,6 +1081,8 @@ class Conversation:
         turn, self.turn = self.turn, self._new_turn()
         if not (turn["user"] or turn["assistant"] or turn["tools"] or turn["issues"]):
             return
+        if turn["user"] or turn["assistant"]:
+            self.said.append((turn["user"][:MEMORY_TEXT], turn["assistant"][:MEMORY_TEXT]))
         if self.seq >= records.MAX_TURNS:
             self.missing.add("too_many_turns")
             return

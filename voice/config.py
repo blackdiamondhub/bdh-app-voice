@@ -31,6 +31,7 @@ VOICES = ("marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "
 DEFAULT_VOICE = "marin"
 DEFAULT_MAX_SECONDS = 90
 DEFAULT_FOLLOW_UP = 5
+DEFAULT_MEMORY_MINUTES = 10
 DEFAULT_TRANSCRIPT_GUEST_DAYS = 7
 DEFAULT_TRANSCRIPT_DAYS = 30
 
@@ -53,6 +54,9 @@ class Config:
     voice: str = DEFAULT_VOICE
     max_seconds: float = DEFAULT_MAX_SECONDS
     follow_up_seconds: float = DEFAULT_FOLLOW_UP
+    # A new conversation on a screen picks up the last one if it ended this recently
+    # (same stay, same guest/admin mode). 0: every conversation starts fresh.
+    memory_minutes: int = DEFAULT_MEMORY_MINUTES
     instructions: str = ""
     review_model: str = DEFAULT_REVIEW_MODEL
     # "<screen ip or name>=<room>; ..." or just "<room>" for every screen.
@@ -114,6 +118,7 @@ def load():
         voice=_choice("voice", DEFAULT_VOICE, VOICES),
         max_seconds=_int("max_seconds", DEFAULT_MAX_SECONDS, 10, 600),
         follow_up_seconds=_int("follow_up_seconds", DEFAULT_FOLLOW_UP, 2, 60),
+        memory_minutes=_int("memory_minutes", DEFAULT_MEMORY_MINUTES, 0, 60),
         instructions=str(app_setting(APP_ID, "instructions", "") or "").strip(),
         review_model=_choice("review_model", DEFAULT_REVIEW_MODEL, [m for m, _ in MODELS]),
         screen_rooms=str(app_setting(APP_ID, "screen_rooms", "") or "").strip(),

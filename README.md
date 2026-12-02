@@ -257,6 +257,12 @@ Admins can change these settings:
   `coral`, `echo`, `sage`, `shimmer` or `verse`.
 - **Longest conversation** (`max_seconds`): 90 s by default, from 10 to 600 s.
 - **Wait for a follow-up** (`follow_up_seconds`): 5 s by default, from 2 to 60 s.
+- **Remember the last conversation** (`memory_minutes`): 10 min by default, up to
+  60; 0 turns it off. A conversation that starts on a screen within that time of
+  the last one ending there carries on from it (what was said, not tool results),
+  but only during the same stay and in the same guest or admin mode: it never
+  crosses from a guest to an admin conversation or back, nor between stays. It's
+  kept in memory only, so a restart of the app forgets it.
 - **Extra instructions** (`instructions`): text added to the assistant's
   instructions, such as house rules or local tips.
 - **Where the screens are** (`screen_rooms`): the room each screen is in, so
