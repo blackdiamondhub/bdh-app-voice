@@ -17,7 +17,7 @@ an automatic label suggestion; an admin can set the real one on the review page.
 Everything lives under the app's data directory (``/data/voice/dataset`` in
 the container), never in ``MEDIA_ROOT``: only the admin-only review page
 serves it. Clips leave the hub only when an admin runs the AI review
-(:mod:`voice.ai_review`), which sends them to the app's Azure OpenAI resource.
+(:mod:`voice.ai_review`), which sends them to the app's Azure Speech resource.
 """
 import io
 import json
@@ -63,6 +63,12 @@ _COLUMNS = (
     ("ai_wake", "INTEGER"), ("ai_confidence", "REAL"), ("ai_heard", "TEXT"),
     ("ai_intelligible", "INTEGER"), ("ai_model", "TEXT"), ("ai_at", "TEXT"),
     ("ai_decision", "TEXT"), ("ai_error", "TEXT"),
+    # Why a verdict needs a human (an AI_REASONS value), and the review logic that made it
+    # (AI_VERSION; only ever set together with a final decision, never on an error).
+    ("ai_reason", "TEXT"), ("ai_version", "INTEGER"),
+    # 1: an older version's AI verdict was dropped (see _drop_stale_ai) and no current one
+    # has replaced it yet; such a clip stays out of the export's positive/negative folders.
+    ("ai_reset", "INTEGER"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 
@@ -71,6 +77,17 @@ AI_APPLIED = "applied"  # the verdict was confident: it set the label
 AI_NEEDS_REVIEW = "needs_review"  # not sure enough: an admin should listen
 AI_ERROR = "error"  # the review failed; it is retried next time
 AI_SKIPPED = "skipped"  # an admin labelled the clip while it was being reviewed
+
+# The review logic's version. AI labels and verdicts made by an older one are dropped when a
+# process first opens the index (human labels stay), so the next Review with AI redoes them.
+# 1 (0.3.0b11 and before): one realtime-model ask per clip; it trusted "no audio" on clips
+# with sound and labelled near misses such as "Hey Jennifer" false wakes.
+# 2 (unreleased): several realtime-model asks per clip with a vote.
+# 3: one speech-to-text transcription per clip (voice.ai_review).
+AI_VERSION = 3
+
+# ai_reason values: why the AI left a clip for a human (voice.ai_review.decide).
+AI_REASONS = ("close", "detector", "quiet", "no_words")
 
 _db_lock = threading.RLock()
 _migrated = set()  # index paths whose columns are up to date
@@ -112,14 +129,52 @@ def _connect():
 
 
 def _migrate(db):
-    """Add columns that are newer than the index (labels set before label_source were human)."""
-    have = {r[1] for r in db.execute("PRAGMA table_info(clips)")}
-    with db:
-        for name, kind in _COLUMNS:
-            if name not in have:
-                db.execute(f"ALTER TABLE clips ADD COLUMN {name} {kind}")
-        if "label_source" not in have:
-            db.execute("UPDATE clips SET label_source = 'human' WHERE label IS NOT NULL")
+    """Bring the index up to date, in one transaction that holds the write lock throughout.
+
+    Adds columns newer than the index (labels set before label_source were
+    human) and drops AI verdicts older than :data:`AI_VERSION`. It runs the
+    first time each process opens the index, so a verdict written by an older
+    release after a rollback is dropped again on the next upgrade.
+    """
+    saved = db.isolation_level
+    db.isolation_level = None  # explicit BEGIN/COMMIT, for this transaction only
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            have = {r[1] for r in db.execute("PRAGMA table_info(clips)")}
+            for name, kind in _COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE clips ADD COLUMN {name} {kind}")
+            if "label_source" not in have:
+                db.execute("UPDATE clips SET label_source = 'human' WHERE label IS NOT NULL")
+            _drop_stale_ai(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.isolation_level = saved
+
+
+# Every AI verdict field: cleared together when a verdict is dropped.
+_AI_CLEAR = ("ai_wake = NULL, ai_confidence = NULL, ai_heard = NULL, ai_intelligible = NULL, "
+             "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, "
+             "ai_reason = NULL, ai_version = NULL, ai_reset = 1")
+
+
+def _drop_stale_ai(db):
+    """Forget AI labels and verdicts from before :data:`AI_VERSION`; human labels stay.
+
+    Those clips go back to "not reviewed yet" (and out of the export's
+    positive/negative folders) until a current review or an admin labels
+    them. A clip an admin labelled keeps its label and its old verdict.
+    Failed reviews (``error``) are retried anyway and are left as they are.
+    """
+    db.execute(
+        "UPDATE clips SET label = NULL, labelled_at = NULL, label_source = NULL, " + _AI_CLEAR +
+        " WHERE ai_decision IN (?, ?, ?) AND COALESCE(ai_version, 0) < ? "
+        "AND COALESCE(label_source, '') <> 'human'",
+        (AI_APPLIED, AI_NEEDS_REVIEW, AI_SKIPPED, AI_VERSION))
 
 
 def _query(sql, args=()):
@@ -156,14 +211,18 @@ def auto_label(row):
 
 
 def folder(row):
-    """``positive``, ``negative`` or ``unlabelled``: the human label, else the suggestion.
+    """``positive``, ``negative`` or ``unlabelled``: the label, else the suggestion.
 
-    Near-misses count as negatives; clips whose outcome is unknown stay unlabelled.
+    Near-misses count as negatives; clips whose outcome is unknown stay
+    unlabelled, and so do clips the AI left for a human ("Needs you") or
+    whose old AI verdict was dropped, until they are labelled.
     """
     if row.get("label") == "true":
         return "positive"
     if row.get("label") == "false":
         return "negative"
+    if row.get("ai_decision") == AI_NEEDS_REVIEW or row.get("ai_reset"):
+        return "unlabelled"
     return {LIKELY_TRUE: "positive", LIKELY_FALSE: "negative",
             NEAR_MISS: "negative"}.get(row.get("auto_label"), "unlabelled")
 
@@ -172,7 +231,9 @@ def set_label(clip_id, label):
     """Set the human label (``"true"``, ``"false"`` or None to clear); False if no such clip.
 
     Clearing a label the AI set sends the clip to "needs review" rather than
-    back to the AI.
+    back to the AI. Clearing a label over an AI verdict that can't be trusted
+    (an older version's, or one made while the admin was labelling) drops
+    that verdict, so the clip goes back to the AI instead of being stranded.
     """
     if label not in ("true", "false", None):
         raise ValueError(f"bad label {label!r}")
@@ -181,21 +242,35 @@ def set_label(clip_id, label):
         db = _connect()
         try:
             with db:
-                cur = db.execute(
-                    "UPDATE clips SET label = ?, labelled_at = ?, label_source = ?, "
-                    "ai_decision = CASE WHEN ? IS NULL AND ai_decision = ? THEN ? ELSE ai_decision END "
-                    "WHERE id = ?",
-                    (label, at, "human" if label else None, label, AI_APPLIED, AI_NEEDS_REVIEW, clip_id))
-                return cur.rowcount > 0
+                # The write lock first: an AI review in another worker can't land between reading
+                # the clip's decision and writing the label (_db_lock only covers this process).
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT ai_decision, ai_version FROM clips WHERE id = ?",
+                                 (clip_id,)).fetchone()
+                if row is None:
+                    return False
+                extra, args = "", ()
+                decision = row["ai_decision"]
+                if label is None and decision in (AI_APPLIED, AI_NEEDS_REVIEW, AI_SKIPPED):
+                    if decision == AI_SKIPPED or (row["ai_version"] or 0) < AI_VERSION:
+                        extra = ", " + _AI_CLEAR
+                    elif decision == AI_APPLIED:
+                        extra, args = ", ai_decision = ?", (AI_NEEDS_REVIEW,)
+                db.execute(f"UPDATE clips SET label = ?, labelled_at = ?, label_source = ?{extra} "
+                           "WHERE id = ?", (label, at, "human" if label else None, *args, clip_id))
+                return True
         finally:
             db.close()
 
 
-def set_ai_verdict(clip_id, verdict, model, label, decision):
+def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
     """Store an AI review of a clip; ``label`` (or None) is applied only if the clip has none.
 
     A label an admin set meanwhile is never overwritten (the decision becomes
-    :data:`AI_SKIPPED`). Returns False if there is no such clip.
+    :data:`AI_SKIPPED`). ``reason`` (an :data:`AI_REASONS` value) says why a
+    verdict needs a human. The verdict is stamped :data:`AI_VERSION`, and a
+    current verdict on an unlabelled clip ends its ``ai_reset`` quarantine.
+    Returns False if there is no such clip.
     """
     at = datetime.now(timezone.utc).isoformat()
     with _db_lock:
@@ -205,28 +280,37 @@ def set_ai_verdict(clip_id, verdict, model, label, decision):
                 cur = db.execute(
                     "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
                     "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, "
+                    "ai_reason = ?, ai_version = ?, "
+                    "ai_reset = CASE WHEN label IS NULL THEN NULL ELSE ai_reset END, "
                     "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
                     "labelled_at = CASE WHEN label IS NULL AND ? IS NOT NULL THEN ? ELSE labelled_at END, "
                     "label_source = CASE WHEN label IS NULL AND ? IS NOT NULL THEN 'ai' ELSE label_source END, "
                     "label = CASE WHEN label IS NULL THEN ? ELSE label END "
                     "WHERE id = ?",
-                    (int(bool(verdict["wake"])), float(verdict["confidence"]), verdict["heard"],
-                     int(bool(verdict["intelligible"])), model, at, decision, AI_SKIPPED,
-                     label, at, label, label, clip_id))
+                    (int(bool(verdict["wake"])),
+                     None if verdict.get("confidence") is None else float(verdict["confidence"]),
+                     verdict["heard"],
+                     int(bool(verdict["intelligible"])), model, at, reason, AI_VERSION,
+                     decision, AI_SKIPPED, label, at, label, label, clip_id))
                 return cur.rowcount > 0
         finally:
             db.close()
 
 
 def set_ai_error(clip_id, error, model):
-    """The AI review of a clip failed: note why; the clip stays unlabelled and is retried."""
+    """The AI review of a clip failed: note why; the clip stays unlabelled and is retried.
+
+    It carries no :data:`AI_VERSION` (an older release may review the clip
+    after a rollback, and its verdict must not pass for a current one) and
+    keeps any ``ai_reset`` quarantine.
+    """
     at = datetime.now(timezone.utc).isoformat()
     with _db_lock:
         db = _connect()
         try:
             with db:
-                db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ? "
-                           "WHERE id = ? AND label IS NULL",
+                db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ?, "
+                           "ai_reason = NULL, ai_version = NULL WHERE id = ? AND label IS NULL",
                            (AI_ERROR, str(error)[:300], model, at, clip_id))
         finally:
             db.close()
@@ -575,7 +659,9 @@ def zip_stream():
     """Yield a zip of every clip: ``positive/``, ``negative/``, ``unlabelled/`` and ``metadata.jsonl``.
 
     Folders follow the label (an admin's or a confident AI review's), else the
-    suggestion (near-misses are negatives, unknowns stay unlabelled). Each
+    suggestion (near-misses are negatives, unknowns stay unlabelled); clips
+    left for a human or whose old AI verdict was dropped stay unlabelled (see
+    :func:`folder`). Each
     metadata line has the clip's whole index row, including ``label_source``
     (``human`` or ``ai``) and the AI verdict. WAVs are stored, not compressed.
     """

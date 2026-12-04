@@ -242,6 +242,19 @@ class PageTests(_DataDir, TestCase):
         self.assertContains(detail, reverse("voice_conversations"))  # back
         self.assertEqual(self.client.get(reverse("voice_conversation", args=["nope"])).status_code, 404)
 
+    def test_times_in_the_hubs_zone(self):
+        from voice.tests.test_voice import hub_zone
+
+        hub_zone(self, "America/Los_Angeles")
+        self.client.force_login(User.objects.create_user("admin", password="x", is_staff=True))
+        page = self.client.get(reverse("voice_conversations"))
+        self.assertContains(page, "Times are PST (UTC-8).")
+        self.assertContains(page, ">Dec 1, 10:00:00 AM</a>")  # T0 is 18:00 UTC
+        detail = self.client.get(reverse("voice_conversation", args=["c1"]))
+        self.assertContains(detail, "Dec 1, 10:00:00 AM PST · Between stays")  # no page note: each says
+        self.assertContains(detail, "#2 · Dec 1, 10:00:02 AM PST")
+        self.assertNotContains(detail, "Pacific")
+
     def test_others_get_nothing(self):
         for user in (None, User.objects.create_user("guest", password="x")):
             if user:

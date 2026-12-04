@@ -5,6 +5,7 @@ re-reads them at most every :data:`TTL` seconds rather than per frame. The
 assistant's API key is a secret and is read separately (:func:`api_key`).
 """
 import logging
+import re
 import time
 from dataclasses import dataclass, replace
 
@@ -26,7 +27,7 @@ DEFAULT_ENDPOINT = "https://bdh-ai-lodge.openai.azure.com"
 MODELS = (("gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini (fast, cheaper)"),
           ("gpt-realtime-2.1", "gpt-realtime-2.1 (smarter)"))
 DEFAULT_MODEL = MODELS[0][0]
-DEFAULT_REVIEW_MODEL = "gpt-realtime-2.1"  # the AI review of training clips (voice.ai_review)
+DEFAULT_SPEECH_REGION = "westus3"  # Azure Speech, for the AI review of training clips (voice.ai_review)
 VOICES = ("marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse")
 DEFAULT_VOICE = "marin"
 DEFAULT_MAX_SECONDS = 90
@@ -58,7 +59,7 @@ class Config:
     # (same stay, same guest/admin mode). 0: every conversation starts fresh.
     memory_minutes: int = DEFAULT_MEMORY_MINUTES
     instructions: str = ""
-    review_model: str = DEFAULT_REVIEW_MODEL
+    speech_region: str = DEFAULT_SPEECH_REGION
     # "<screen ip or name>=<room>; ..." or just "<room>" for every screen.
     screen_rooms: str = ""
     # How long conversation records (Settings → Conversations) are kept.
@@ -101,6 +102,12 @@ def _choice(key, default, allowed):
     return value if value in allowed else default
 
 
+def _region():
+    """The Azure Speech region ("westus3"): letters and digits only, it goes into a host name."""
+    value = str(app_setting(APP_ID, "speech_region", DEFAULT_SPEECH_REGION) or "").strip().lower()
+    return value if re.fullmatch(r"[a-z0-9]+", value) else DEFAULT_SPEECH_REGION
+
+
 def load():
     pct = _int("threshold", DEFAULT_THRESHOLD, 1, 99)
     return Config(
@@ -120,7 +127,7 @@ def load():
         follow_up_seconds=_int("follow_up_seconds", DEFAULT_FOLLOW_UP, 2, 60),
         memory_minutes=_int("memory_minutes", DEFAULT_MEMORY_MINUTES, 0, 60),
         instructions=str(app_setting(APP_ID, "instructions", "") or "").strip(),
-        review_model=_choice("review_model", DEFAULT_REVIEW_MODEL, [m for m, _ in MODELS]),
+        speech_region=_region(),
         screen_rooms=str(app_setting(APP_ID, "screen_rooms", "") or "").strip(),
         transcript_guest_days=_int("transcript_guest_days", DEFAULT_TRANSCRIPT_GUEST_DAYS, 0, 365),
         transcript_days=_int("transcript_days", DEFAULT_TRANSCRIPT_DAYS, 1, 365),
@@ -182,6 +189,14 @@ def api_key():
     try:
         return secrets.get("api_key", "", app=APP_ID) or ""
     except Exception:  # the broker is unreachable: treat as unset, the wake still chimes
+        return ""
+
+
+def speech_key():
+    """The Azure Speech key for Review with AI (Settings → Voice), or "" if unset."""
+    try:
+        return secrets.get("speech_key", "", app=APP_ID) or ""
+    except Exception:  # the broker is unreachable: treat as unset
         return ""
 
 

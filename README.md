@@ -251,8 +251,9 @@ Admins can change these settings:
 - **Azure OpenAI API key** (`api_key`, secret).
 - **Azure OpenAI endpoint** (`endpoint`): `https://bdh-ai-lodge.openai.azure.com` by default.
 - **Model** (`model`): `gpt-realtime-2.1-mini` (default) or `gpt-realtime-2.1`.
-- **Clip review model** (`review_model`): `gpt-realtime-2.1` (default) or
-  `gpt-realtime-2.1-mini`: the deployment that reviews training clips (Review with AI).
+- **Azure Speech key** (`speech_key`, secret): the Speech resource's key, for
+  Review with AI (e.g. `bdh-speech-lodge`, key1).
+- **Azure Speech region** (`speech_region`): `westus3` by default.
 - **Voice** (`voice`): `marin` (default), `cedar`, `alloy`, `ash`, `ballad`,
   `coral`, `echo`, `sage`, `shimmer` or `verse`.
 - **Longest conversation** (`max_seconds`): 90 s by default, from 10 to 600 s.
@@ -309,7 +310,8 @@ app collects clips around every wake and near-miss.
   can reach the review page and the clips.
 
 **Settings → Wake-word clips** (`/voice/dataset/`, admins only) lists the clips
-newest first in lodge time (UTC−7), with score, whether it woke, the suggested
+newest first in the hub's time zone (Settings → Location; the page says which,
+and a clip from the other side of a daylight-saving change carries its own zone), with score, whether it woke, the suggested
 label, the transcript and an audio player. Buttons label each clip a true or
 false wake, and the list filters by label. **Download dataset** gives a zip
 with `positive/`, `negative/` and `unlabelled/` folders (the admin's label,
@@ -320,24 +322,81 @@ index row, including `label_source`: `human` or `ai`).
 ### Review with AI
 
 **Review with AI** on the clips page (admins only) sends each unlabelled clip
-that hasn't been reviewed yet to the Azure OpenAI resource's realtime
-deployment (**Clip review model**), one at a time on a background thread, and
-shows progress. The clip is resampled to 24 kHz and quiet clips are boosted
-(up to 20x). The model is told to report only what it can clearly hear and
-answers `{"wake", "confidence", "heard", "intelligible"}`; the verdict is
-stored in its own columns (`ai_wake`, `ai_confidence`, `ai_heard`,
-`ai_intelligible`, `ai_model`, `ai_at`, `ai_decision`, `ai_error`).
+that hasn't been reviewed yet to Azure Speech (speech to text; **Azure Speech
+key** and **Azure Speech region** in the Voice settings), one at a time on a
+background thread, and shows progress. Each clip is transcribed **once**, with
+the clip's wake phrase as a hint (a phrase list: "Hey Juniper", "Juniper").
+A call is repeated only when it failed (twice more, after 2 s and 5 s, or as
+long as an HTTP 429's `Retry-After` asks, in seconds or as an HTTP date),
+never to get another answer. A call gets 20 s, connect to close; one that
+runs out has its socket dropped within 1 s more, without waiting for a close
+handshake. A clip gets 3 × 21 s plus the waits (70 s) in all. If Azure asks
+to wait longer than that, or asks to wait at all on the clip's last try, or
+sends a `Retry-After` the app can't read (or more than one), the run stops there and the rest
+wait for the next press. The result is stored in its own
+columns (`ai_wake`, `ai_heard`: the transcript, `ai_confidence`: Speech's,
+not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
+`ai_at`, `ai_decision`, `ai_reason`, `ai_error`).
 
-It sets the label (`label_source = ai`) only when the confidence is at least
-0.9, the speech was intelligible, `heard` isn't a "no audio"/silent/quiet
-description, and `heard` agrees with the verdict (mentions "Juniper" for a
-wake, doesn't for a non-wake). Anything else is `needs_review`: no label, and
-the clip shows under **Needs you**. An admin's label is never overwritten; a
-label an admin sets is `label_source = human`, and clearing an AI label moves
-the clip to Needs you. Failures (network, an unreadable answer) leave the clip
-unlabelled with `ai_decision = error`, and it is retried on the next run;
-three errors in a row stop the run. AI-labelled clips show an **AI** badge with
-what the model heard and its confidence, and **Labelled by AI** filters them.
+**The protocol is not a public API.** To stay light in the app's 256 MB, the
+app speaks the Speech service's websocket protocol itself: the one the Speech
+SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
+messages; `speech.phrase` and `turn.end` back), which Microsoft does not
+document. If Microsoft changes it, the client fails closed. A result is
+"no words" only if its status is `NoMatch` or `InitialSilenceTimeout`, or
+`Success`, and no transcript field in it (`DisplayText`; `Display`,
+`Lexical`, `ITN`, `MaskedITN` of every `NBest` entry) has a letter or
+digit. A `Success` with words needs words in all of those fields (the
+service sends `MaskedITN` empty, so that one may be). Anything else is an
+error for that clip, never an empty transcript: words under a no-speech
+status, fields that disagree, a missing or wrong-typed field, an unknown
+status, a turn with no result or an unreadable message. The clip stays unlabelled with
+`ai_decision = error`, three failed clips in a row stop the run with the
+error on the page, and nothing is labelled until the client is fixed. The
+fallback is the Speech SDK (a heavier image) or Speech's REST API for short
+audio; they are documented, but no client is proof against every change on
+the service's side.
+
+`ai_review.decide` labels the clip from the transcript, its level and the
+detector:
+
+- The wake phrase's words, in order: a **true wake**, unless the clip's
+  loudest 100 ms stays under −40 dBFS (`quiet`).
+- A word close to the wake word's name ("Hey Jennifer", "Hey Jupiter"), or a
+  greeting and a word that starts like it ("Hey Junebug", "Hi Juno"), both
+  judged against the wake phrase the clip was recorded for: `close`. Those are likely real wakes, and a negative label would teach the
+  model to miss them.
+- No wake phrase, but the clip woke the assistant and someone spoke after, or
+  the detector scored it 90 % or more: `detector`.
+- No words at all in a clip with sound (−40 dBFS or louder): `no_words`,
+  unless the detector scored it under 50 %, it didn't wake the assistant and
+  nobody spoke; then it is a **false wake**. An empty transcript alone is
+  never taken as proof of a false wake.
+- Otherwise (other words, or near silence): a **false wake**.
+
+The reasons put the clip under **Needs you**, with the reason under the
+badge. An admin's label is never overwritten; a label an admin sets is
+`label_source = human`, and clearing an AI label moves the clip to Needs you.
+Failures (network, rate limits, a wrong key) leave the clip unlabelled with
+`ai_decision = error`, and it is retried on the next run; three failed clips
+in a row stop the run. AI-labelled clips show an **AI** badge with what Speech
+heard, and **Labelled by AI** filters them. Needs-you clips go to
+`unlabelled/` in the download until an admin labels them.
+
+Speech's free tier (F0) covers 5 audio hours a month, about 6,000 clips; above
+that, standard is about $1 per audio hour.
+
+Verdicts carry the review logic's version (`ai_version`). When the app starts
+on an index with older AI verdicts (0.3.0b11 and before asked a realtime model
+once and trusted "no audio" and near misses), it drops them: AI labels,
+Needs-you marks and what the model heard are cleared, and Review with AI does
+those clips again. Human labels are never touched. Until a clip is reviewed
+again or labelled (`ai_reset`), the download keeps it in `unlabelled/`.
+
+Rolling back to 0.3.0b11 after this migration is safe for the index (the
+next upgrade drops whatever 0.3.0b11 wrote), but 0.3.0b11 doesn't know
+`ai_reset`: don't train on a download made by 0.3.0b11 from a migrated
+index.
 
 ## Development
 
