@@ -80,6 +80,13 @@ SHAPELESS = [
     {"RecognitionStatus": "Success", "DisplayText": "", "NBest": [{"Display": "Hey Juniper", "Confidence": 0.8}]},
     {"RecognitionStatus": "Success", "DisplayText": "", "NBest": [{"Display": "", "Lexical": "hey juniper"}]},
     {"RecognitionStatus": "Success", "NBest": [{"Display": " ", "ITN": "hey juniper"}]},
+    # Words the labeller would miss if only some fields were checked.
+    {"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "...", "Confidence": 0.5}]},
+    {"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey juniper"}]},
+    {"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "Hey Juniper"}]},
+    {"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": "Hey Juniper", "Lexical": 7}]},
 ]
 # Explicit "no words" results.
 EMPTY = [
@@ -89,6 +96,44 @@ EMPTY = [
     {"RecognitionStatus": "NoMatch"},
     {"RecognitionStatus": "NoMatch", "DisplayText": "", "NBest": []},
     {"RecognitionStatus": "InitialSilenceTimeout"},
+    {"RecognitionStatus": "Success", "DisplayText": "...",  # punctuation only, in every field
+     "NBest": [{"Display": "...", "Lexical": "", "ITN": "", "MaskedITN": "", "Confidence": 0.1}]},
+    {"RecognitionStatus": "NoMatch", "DisplayText": " - ", "NBest": [{"Display": "?", "Lexical": ""}]},
+]
+# The total rule, field by field: (body, what _phrase gives: a (text, confidence) or None for an error).
+RULE_TABLE = [
+    # no words: an explicit no-speech status, or Success with no letter/digit in any field
+    ({"RecognitionStatus": "NoMatch"}, ("", None)),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "DisplayText": "",
+      "NBest": [{"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""}]}, ("", None)),
+    ({"RecognitionStatus": "Success", "DisplayText": "",
+      "NBest": [{"Display": "", "Lexical": "", "ITN": "", "MaskedITN": ""}]}, ("", None)),
+    ({"RecognitionStatus": "Success", "DisplayText": "…", "NBest": [{"Display": "…"}]}, ("", None)),
+    # words: every field has some (MaskedITN may be empty, as the live service sends it)
+    ({"RecognitionStatus": "Success", "DisplayText": "Hey, Jarvis.", "NBest": [
+        {"Confidence": 0.87, "Lexical": "hey jarvis", "ITN": "hey jarvis", "MaskedITN": "",
+         "Display": "Hey, Jarvis."}]}, ("Hey, Jarvis.", 0.87)),
+    ({"RecognitionStatus": "Success", "DisplayText": "7.", "NBest": [{"Display": "7.", "Lexical": "seven"}]},
+     ("7.", None)),
+    ({"RecognitionStatus": "Success", "DisplayText": "Jünípér", "NBest": [{"Display": "Jünípér"}]},
+     ("Jünípér", None)),  # letters in any script are words
+    # errors: words under a no-speech status, anywhere
+    ({"RecognitionStatus": "NoMatch", "DisplayText": "hey"}, None),
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey"}]}, None),
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "ITN": "7"}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey"}]}, None),
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "hey"}]}, None),
+    # errors: fields that disagree
+    ({"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "..."}]}, None),
+    ({"RecognitionStatus": "Success", "DisplayText": "...", "NBest": [{"Display": "Hey Juniper"}]}, None),
+    ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "Lexical": ""}]}, None),
+    ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "ITN": "-"}]}, None),
+    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi"}, {"Display": ""}]}, None),
+    ({"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hi"}]}, None),
+    # errors: a field of the wrong type, or no transcript
+    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi", "MaskedITN": None}]}, None),
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Lexical": 0}]}, None),
+    ({"RecognitionStatus": "Success"}, None),
 ]
 
 
@@ -202,9 +247,11 @@ class FakeSpeech:
 
 
 def http_error(code, retry_after=None):
+    """An HTTP error; ``retry_after`` a value, or a list of them for a repeated header."""
     headers = websockets.datastructures.Headers()
-    if retry_after is not None:
-        headers["Retry-After"] = str(retry_after)
+    for value in (retry_after if isinstance(retry_after, list) else [retry_after]):
+        if value is not None:
+            headers["Retry-After"] = str(value)  # Headers adds: a second one repeats the header
     return websockets.exceptions.InvalidStatus(websockets.http11.Response(code, "Nope", headers))
 
 
@@ -499,7 +546,8 @@ class ProtocolTests(SimpleTestCase):
     def test_a_rate_limit_keeps_its_retry_after(self):
         wav = clips.wav_bytes(LOUD)
         for header, want in (("30", 30.0), ("0", 0.0), (None, None), ("Wed, 21 Oct 2026 07:28:00 GMT", 0.0),
-                             ("-1", math.inf), ("soon", math.inf), ("nan", math.inf)):
+                             ("-1", math.inf), ("soon", math.inf), ("nan", math.inf),
+                             (["30", "30"], math.inf), (["5", "600"], math.inf)):  # repeated: ambiguous
             with self.assertRaises(ai_review.ReviewError) as caught:
                 ai_review._call(wav, "k", "westus3", (), FakeSpeech(http_error(429, header)))
             self.assertEqual(caught.exception.retry_after, want, header)
@@ -507,6 +555,31 @@ class ProtocolTests(SimpleTestCase):
         with self.assertRaises(ai_review.ReviewError) as caught:
             ai_review._call(wav, "k", "westus3", (), FakeSpeech(http_error(429, future)))
         self.assertGreater(caught.exception.retry_after, 365 * 86400)
+
+    def test_an_odd_retry_after_never_raises(self):
+        class Odd:
+            def get_all(self, name):
+                raise RuntimeError("odd headers")
+
+        class Response:
+            headers = Odd()
+
+        class Err(Exception):
+            response = Response()
+
+        self.assertEqual(ai_review._retry_after(Err()), math.inf)
+        self.assertIsNone(ai_review._retry_after(OSError("no response")))
+
+    def test_the_no_words_rule(self):
+        for body, want in RULE_TABLE:
+            with self.subTest(body=body):
+                if want is None:
+                    with self.assertRaises(ai_review.ReviewError):
+                        ai_review._phrase(json.dumps(body))
+                else:
+                    self.assertEqual(ai_review._phrase(json.dumps(body)), want)
+                    # and the labeller agrees: "no words" exactly when the transcript has none
+                    self.assertEqual(bool(ai_review.words(want[0])), bool(want[0]))
 
     def test_parse(self):
         self.assertEqual(ai_review._parse("X-RequestId: 1\r\npath:Speech.Phrase\r\n\r\n{\"a\": 1}"),
@@ -672,7 +745,7 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         """Told to wait on its last allowed try, a clip stops the run: the next clip is not sent."""
         ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
         for header, shown in (("600", "asked to wait 600 s"), ("Fri, 01 Jan 2100 00:00:00 GMT", "asked to wait"),
-                              ("garbage", "asked to wait;")):
+                              ("garbage", "asked to wait;"), (["30", "30"], "asked to wait;")):
             with self.subTest(header):
                 speech = FakeSpeech(OSError("reset"), OSError("reset"), http_error(429, header), "Hey Juniper")
                 tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
@@ -684,6 +757,21 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
                 self.assertIn(shown, status["last_error"])
                 self.assertIn("press Review with AI again later", status["last_error"])
                 self.assertEqual([self.row(i)[0] for i in ids], [None, None])
+
+    def test_a_repeated_retry_after_stops_the_run_without_a_crash(self):
+        """Two Retry-After headers (websockets raises on .get()): this clip is a retryable error, the next not sent."""
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
+        speech = FakeSpeech(http_error(429, ["30", "600"]), "Hey Juniper")
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual((len(speech.calls), self.clock.sleeps), (1, []))
+        self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+        r = dataset.get(ids[0])
+        self.assertEqual((r["label"], r["ai_decision"]), (None, "error"))
+        self.assertIn("asked to wait", r["ai_error"])
+        self.assertEqual(set(ids) & set(dataset.to_review()), set(ids))  # both waiting for the next press
+        status = ai_review.status()
+        self.assertFalse(status["running"])
+        self.assertNotIn("Error", status["last_error"].split(":")[0])  # a reason, not a crash's type name
 
     def test_a_short_retry_after_on_the_last_try_still_stops_the_run(self):
         ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(2)]

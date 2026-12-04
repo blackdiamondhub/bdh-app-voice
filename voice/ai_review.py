@@ -94,8 +94,12 @@ clock = Clock()
 # --- the transcript ---------------------------------------------------------------------
 
 def normalize(text):
-    """Lower case, punctuation turned into spaces, spaces collapsed."""
-    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower().replace("'", "")).split())
+    """Lower case, anything but letters and digits (any script) turned into spaces, spaces collapsed.
+
+    A text has words exactly when it has a letter or a digit: the result check and the
+    labeller agree on that."""
+    text = (text or "").lower().replace("'", "")
+    return " ".join(re.sub(r"[\W_]+", " ", text).split())
 
 
 def words(text):
@@ -208,6 +212,7 @@ def _parse(message):
 # status, or a turn that ends without one of these, is a failed call.
 RESULT_STATUSES = frozenset({"Success", "NoMatch", "InitialSilenceTimeout"})
 END_MARKER = "EndOfDictation"
+TRANSCRIPT_FIELDS = ("Display", "Lexical", "ITN", "MaskedITN")  # an NBest entry's forms of the transcript
 
 
 def _unreadable(why):
@@ -218,10 +223,14 @@ def _phrase(body):
     """``(text, confidence)`` of a speech.phrase body, or None for the end-of-audio marker;
     ReviewError unless it is a well-formed result.
 
-    A result is words (``Success`` with a transcript, which may be "") or an explicit
-    "no words" (``NoMatch``, ``InitialSilenceTimeout``). A missing or wrong-typed field is
-    never read as an empty transcript: with this undocumented protocol, an answer the
-    client doesn't understand must fail the call, not become a label.
+    The rule is total. A result is "no words" ("", None) only if its status is ``NoMatch``
+    or ``InitialSilenceTimeout``, or ``Success``, and no transcript field anywhere in it
+    (``DisplayText``, and each NBest entry's ``Display``, ``Lexical``, ``ITN``, ``MaskedITN``)
+    has a letter or digit. A ``Success`` with words needs every one of those fields to have
+    words too (``MaskedITN`` excepted: the service sends it empty). Anything else (words
+    under a no-match status, fields that disagree, a missing or wrong-typed field) is an
+    error: with this undocumented protocol, an answer the client doesn't fully understand
+    must fail the call, not become a label.
     """
     try:
         result = json.loads(body)
@@ -237,35 +246,35 @@ def _phrase(body):
     nbest = result.get("NBest", [])
     if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
         raise _unreadable("NBest")
-    display = result.get("DisplayText", "")
-    if not isinstance(display, str):
-        raise _unreadable("DisplayText")
+    fields = []  # (name, text) of every transcript field present
+    if "DisplayText" in result:
+        fields.append(("DisplayText", result["DisplayText"]))
     for n in nbest:
-        if not isinstance(n.get("Display", ""), str):
-            raise _unreadable("Display")
+        fields += [(k, n[k]) for k in TRANSCRIPT_FIELDS if k in n]
         c = n.get("Confidence")
         if c is not None and (isinstance(c, bool) or not isinstance(c, (int, float))):
             raise _unreadable("Confidence")
+    for name, value in fields:
+        if not isinstance(value, str):
+            raise _unreadable(name)
+    heard = {name: bool(words(value)) for name, value in fields}
     if status != "Success":
-        if display.strip() or any((n.get("Display") or "").strip() for n in nbest):
+        if any(heard.values()):
             raise _unreadable(f"{status} with words")
         return "", None
     if nbest:
         if "Display" not in nbest[0]:
             raise _unreadable("no Display")
         text, confidence = nbest[0]["Display"], nbest[0].get("Confidence")
-        # Every form of the best result must agree on whether words were heard: a transcript
-        # in one field and "" in another is not an explicit "no words".
-        forms = [text] + [nbest[0].get(k) for k in ("Lexical", "ITN")] + (
-            [display] if "DisplayText" in result else [])
-        if len({bool(f.strip()) for f in forms if isinstance(f, str)}) > 1:
-            raise _unreadable("its transcript fields disagree")
     elif "DisplayText" in result:
-        text, confidence = display, None
+        text, confidence = result["DisplayText"], None
     else:
         raise _unreadable("no transcript")
-    text = text.strip()
-    return text, (float(confidence) if text and confidence is not None else None)
+    if not any(bool(words(value)) for _, value in fields):
+        return "", None
+    if not all(bool(words(value)) for name, value in fields if name != "MaskedITN"):
+        raise _unreadable("its transcript fields disagree")
+    return text.strip(), (float(confidence) if confidence is not None else None)
 
 
 async def transcribe(wav, key, region, hints=(), connect=None, held=None):
@@ -324,17 +333,25 @@ def _retry_after(exc):
     """The seconds an HTTP error's ``Retry-After`` asks us to wait, or None without one.
 
     Both forms count: a number of seconds, or an HTTP date (0 once it has passed).
-    A header we can't read is taken as "a long time" (``inf``): waiting too long
+    A header we can't read, or more than one, is taken as "a long time" (``inf``): waiting too long
     costs a press of the button, retrying too early can get the key throttled.
     """
     headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        return None
     try:
-        value = headers.get("Retry-After")
-    except AttributeError:
-        return None
-    if value is None:
-        return None
-    value = str(value).strip()
+        values = (headers.get_all("Retry-After") if hasattr(headers, "get_all")
+                  else [v for k, v in headers.items() if k.lower() == "retry-after"])
+        if not values:
+            return None
+        if len(values) > 1:  # two answers to "how long": neither is trusted
+            return math.inf
+        return _seconds(str(values[0]).strip())
+    except Exception:  # whatever the header holds, it must not crash the run
+        return math.inf
+
+
+def _seconds(value):
     try:
         seconds = float(value)
     except ValueError:

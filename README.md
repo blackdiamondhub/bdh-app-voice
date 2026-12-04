@@ -332,7 +332,7 @@ never to get another answer. A call gets 20 s, connect to close; one that
 runs out has its socket dropped within 1 s more, without waiting for a close
 handshake. A clip gets 3 × 21 s plus the waits (70 s) in all. If Azure asks
 to wait longer than that, or asks to wait at all on the clip's last try, or
-sends a `Retry-After` the app can't read, the run stops there and the rest
+sends a `Retry-After` the app can't read (or more than one), the run stops there and the rest
 wait for the next press. The result is stored in its own
 columns (`ai_wake`, `ai_heard`: the transcript, `ai_confidence`: Speech's,
 not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
@@ -342,13 +342,15 @@ not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
 app speaks the Speech service's websocket protocol itself: the one the Speech
 SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
 messages; `speech.phrase` and `turn.end` back), which Microsoft does not
-document. If Microsoft changes it, the client fails closed: only a
-well-formed `speech.phrase` result counts (a transcript, which may be empty,
-or an explicit `NoMatch` / `InitialSilenceTimeout`); a turn with no result,
-an unknown status, a missing or wrong-typed field, transcript fields that
-disagree (words in `DisplayText` but an empty `Display`, or the other way
-round) or an unreadable message is an error for that clip, never an empty
-transcript. The clip stays unlabelled with
+document. If Microsoft changes it, the client fails closed. A result is
+"no words" only if its status is `NoMatch` or `InitialSilenceTimeout`, or
+`Success`, and no transcript field in it (`DisplayText`; `Display`,
+`Lexical`, `ITN`, `MaskedITN` of every `NBest` entry) has a letter or
+digit. A `Success` with words needs words in all of those fields (the
+service sends `MaskedITN` empty, so that one may be). Anything else is an
+error for that clip, never an empty transcript: words under a no-speech
+status, fields that disagree, a missing or wrong-typed field, an unknown
+status, a turn with no result or an unreadable message. The clip stays unlabelled with
 `ai_decision = error`, three failed clips in a row stop the run with the
 error on the page, and nothing is labelled until the client is fixed. The
 fallback is the Speech SDK (a heavier image) or Speech's REST API for short
