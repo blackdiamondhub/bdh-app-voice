@@ -1,4 +1,5 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -10,7 +11,6 @@ from django.utils import timezone as dj_timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from . import ai_review, clips, config, conversations, dataset
-from .assistant import LODGE_UTC_OFFSET
 from .detector import WAKE_WORDS
 from .listen import screens
 
@@ -20,14 +20,19 @@ def _admin_only(request):
         raise Http404
 
 
+def _now():
+    return datetime.now(timezone.utc)
+
+
 def _tz():
+    """The hub's time zone (Settings → Location), else the site's default; UTC only if neither is set."""
     try:
         from bdh_sdk.location import tzinfo
 
         tz = tzinfo()
     except Exception:
-        tz = timezone.utc
-    if tz is timezone.utc:
+        tz = None
+    if tz is None or tz is timezone.utc or str(tz) in ("UTC", "Etc/UTC"):
         tz = dj_timezone.get_default_timezone()
     return tz
 
@@ -37,14 +42,52 @@ def _fmt(when):
     return f"{when:%b} {when.day}, {hour}:{when:%M:%S} {'AM' if when.hour < 12 else 'PM'}"
 
 
+def _offset(when):
+    """``UTC-8``, ``UTC+5:30`` or ``UTC``: an aware datetime's offset from UTC."""
+    minutes = round(when.utcoffset().total_seconds() / 60)
+    if not minutes:
+        return "UTC"
+    sign, minutes = ("-" if minutes < 0 else "+"), abs(minutes)
+    return f"UTC{sign}{minutes // 60}" + (f":{minutes % 60:02d}" if minutes % 60 else "")
+
+
+def _zone(when):
+    """The zone's short name at ``when`` ("PST", "MST"), or its offset when it has none ("-03")."""
+    name = when.tzname() or ""
+    return name if re.search(r"[A-Za-z]", name) else _offset(when)
+
+
+def tz_note(tz, at=None):
+    """"Times are PST (UTC-8).": the zone the page's times are in, as of ``at`` (now)."""
+    when = (at or _now()).astimezone(tz)
+    zone, offset = _zone(when), _offset(when)
+    if offset == "UTC" or zone == offset:
+        return f"Times are {offset}."
+    return f"Times are {zone} ({offset})."
+
+
+def _local(iso, tz, header=None, always=False, default=""):
+    """``iso`` in ``tz`` ("Dec 1, 7:20:28 PM"), with the zone when it differs from the page's
+    (``header``: a summer clip on a winter page) or ``always``."""
+    try:
+        when = datetime.fromisoformat(iso).astimezone(tz)
+    except (TypeError, ValueError):
+        return default
+    zone = _zone(when)
+    text = _fmt(when)
+    return f"{text} {zone}" if always or zone != header else text
+
+
+def _header_zone(tz):
+    return _zone(_now().astimezone(tz))
+
+
 def status_data():
     tz = _tz()
+    header = _header_zone(tz)
 
     def local(iso):
-        try:
-            return _fmt(datetime.fromisoformat(iso).astimezone(tz))
-        except (TypeError, ValueError):
-            return ""
+        return _local(iso, tz, header)
 
     cfg = config.current()
     live = screens()
@@ -65,6 +108,7 @@ def status_data():
         "threshold": cfg.threshold,
         "save_clips": cfg.save_clips,
         "timezone": str(tz),
+        "tz_note": tz_note(tz),
         "screens": live,
         "detections": found,
     }
@@ -103,6 +147,23 @@ AUTO_NAMES = {dataset.LIKELY_TRUE: "Likely true", dataset.LIKELY_FALSE: "Likely 
               dataset.NEAR_MISS: "Near miss", dataset.UNKNOWN: "Unknown"}
 
 
+def reason_text(row):
+    """Why the AI left an unlabelled clip for an admin (shown under "Needs you"), or ""."""
+    if row.get("label") or row.get("ai_decision") != dataset.AI_NEEDS_REVIEW:
+        return ""
+    reason = row.get("ai_reason")
+    if reason == "close":
+        return f"Close to “{row.get('word_label') or 'the wake word'}” – listen to check."
+    if reason == "detector":
+        return ("AI heard no wake word, but a conversation followed."
+                if row.get("fired") and (row.get("user_turns") or 0) >= 1
+                else "AI heard no wake word, but the score was high.")
+    return {
+        "no_words": "AI heard no words, but the clip has sound.",
+        "quiet": "AI heard the wake word, but the clip is very quiet.",
+    }.get(reason, "")
+
+
 def _page(request):
     try:
         return max(1, int(request.GET.get("page") or 1))
@@ -117,18 +178,15 @@ def dataset_page(request):
     if label not in dict(FILTERS):
         label = ""
     page = _page(request)
-    tz = timezone(LODGE_UTC_OFFSET, "PT")  # the lodge's clock, like the assistant's
+    tz = _tz()
+    header = _header_zone(tz)
     cfg = config.current()
     items = []
     for row in dataset.rows(label, PAGE_SIZE, (page - 1) * PAGE_SIZE):
-        try:
-            row["at_local"] = _fmt(datetime.fromisoformat(row["at"]).astimezone(tz))
-        except (TypeError, ValueError):
-            row["at_local"] = row.get("at") or ""
+        row["at_local"] = _local(row["at"], tz, header, default=row.get("at") or "")
         row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
         row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
-        if row.get("ai_confidence") is not None:
-            row["ai_pct"] = round(row["ai_confidence"] * 100)
+        row["reason_text"] = reason_text(row)
         items.append(row)
     total = dataset.count(label)
     return render(request, "voice/settings_dataset.html", {
@@ -136,9 +194,11 @@ def dataset_page(request):
         "counts": dataset.counts(), "total": total, "page": page,
         "prev_page": page - 1 if page > 1 else None,
         "next_page": page + 1 if page * PAGE_SIZE < total else None,
-        "cfg": cfg, "timezone": "Pacific (UTC-7)",
+        "cfg": cfg, "tz_note": tz_note(tz),
+        "word_label": WAKE_WORDS.get(cfg.word, ("", ai_review.WAKE_PHRASE))[1],
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
         "ai": ai_review.status(), "ai_result": AI_RESULTS.get(request.GET.get("ai", "")),
+        "speech_key_set": bool(config.speech_key()),
     })
 
 
@@ -176,7 +236,7 @@ def dataset_zip(request):
 AI_RESULTS = {
     "running": "A review is already running.",
     "nothing": "Every clip is labelled or already reviewed.",
-    "no_key": "Set the Azure OpenAI API key in the Voice settings first.",
+    "no_key": "Set the Azure Speech key in the Voice settings first.",
 }
 
 
@@ -203,19 +263,12 @@ STAY_NAMES = {"guest": "Guest stay", "admin": "Admin stay", "none": "Between sta
               "unknown": "Stay unknown"}
 
 
-def _lodge_time(iso):
-    try:
-        return _fmt(datetime.fromisoformat(iso).astimezone(timezone(LODGE_UTC_OFFSET, "PT")))
-    except (TypeError, ValueError):
-        return iso or ""
-
-
-def _conversation_row(row):
-    row["started_local"] = _lodge_time(row.get("started_at"))
+def _conversation_row(row, tz, header=None, always=False):
+    row["started_local"] = _local(row.get("started_at"), tz, header, always, row.get("started_at") or "")
     row["stay_name"] = STAY_NAMES.get(row.get("stay"), row.get("stay") or "")
     cfg = config.current()
-    row["expires_local"] = _lodge_time(conversations.expires_at(
-        row, cfg.transcript_guest_days, cfg.transcript_days).isoformat())
+    expires = conversations.expires_at(row, cfg.transcript_guest_days, cfg.transcript_days).isoformat()
+    row["expires_local"] = _local(expires, tz, header, always, expires)
     return row
 
 
@@ -223,15 +276,17 @@ def _conversation_row(row):
 def conversations_page(request):
     _admin_only(request)
     page = _page(request)
-    items = [_conversation_row(r) for r in conversations.rows(CONVERSATIONS_PAGE,
-                                                               (page - 1) * CONVERSATIONS_PAGE)]
+    tz = _tz()
+    header = _header_zone(tz)
+    items = [_conversation_row(r, tz, header)
+             for r in conversations.rows(CONVERSATIONS_PAGE, (page - 1) * CONVERSATIONS_PAGE)]
     total = conversations.count()
     cfg = config.current()
     return render(request, "voice/settings_conversations.html", {
         "active": "voice", "items": items, "total": total, "page": page,
         "prev_page": page - 1 if page > 1 else None,
         "next_page": page + 1 if page * CONVERSATIONS_PAGE < total else None,
-        "cfg": cfg, "timezone": "Pacific (UTC-7)",
+        "cfg": cfg, "tz_note": tz_note(tz),
     })
 
 
@@ -241,8 +296,9 @@ def conversation_page(request, conversation_id):
     rec = conversations.get(conversation_id)
     if rec is None:
         raise Http404
-    rec = _conversation_row(rec)
+    tz = _tz()
+    # One conversation, no page-wide note: every time carries its zone.
+    rec = _conversation_row(rec, tz, always=True)
     for turn in rec["turns"]:
-        turn["at_local"] = _lodge_time(turn.get("at"))
-    return render(request, "voice/settings_conversation.html", {
-        "active": "voice", "c": rec, "timezone": "Pacific (UTC-7)"})
+        turn["at_local"] = _local(turn.get("at"), tz, always=True, default=turn.get("at") or "")
+    return render(request, "voice/settings_conversation.html", {"active": "voice", "c": rec})

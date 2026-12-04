@@ -60,7 +60,7 @@
             return;
         }
         el.textContent = 'Listening for “' + d.word_label + '” at ' + Math.round(d.threshold * 100) +
-            '%. Clips are ' + (d.save_clips ? 'saved' : 'not saved') + '. Times are ' + d.timezone + '.';
+            '%. Clips are ' + (d.save_clips ? 'saved' : 'not saved') + '. ' + d.tz_note;
     }
 
     function screens(d) {

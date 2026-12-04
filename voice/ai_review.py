@@ -1,238 +1,302 @@
-"""Review with AI: an audio-native realtime model labels wake-word training clips.
+"""Review with AI: speech to text labels wake-word training clips.
 
-Each unlabelled clip is sent, one at a time, to the app's Azure OpenAI
-resource (the realtime deployment in the "Clip review model" setting), which
-answers ``{"wake", "confidence", "heard", "intelligible"}``. The verdict is
-stored next to the clip, apart from its label (:func:`dataset.set_ai_verdict`),
-and :func:`decide` turns it into a label only when it is sure: anything else
-waits for an admin ("Needs you"). A label an admin set is never overwritten.
+Each unlabelled clip is sent once to Azure Speech (the "Azure Speech key"
+and region in the Voice settings), which transcribes it with the wake
+phrase as a hint (a phrase list). Speech to text gives the same transcript
+for the same clip every time, so one call settles a clip; a call is repeated
+only when it failed (a rate limit, the network), never to get another
+answer. :func:`decide` turns the transcript, the clip's level and the
+detector's view into a label, or leaves the clip for an admin ("Needs you")
+with a reason (:data:`dataset.AI_REASONS`):
 
-Only an admin starts a review (Settings → Wake-word clips); clips are
-from admin stays and between stays (none are collected during guest stays by default).
+- the wake phrase, word for word: a true wake (Needs you if the clip is very quiet);
+- a word close to the wake word ("Hey Jennifer", "Hey Jupiter"): Needs you;
+- no wake phrase, but the detector was sure or a conversation followed: Needs you;
+- no words at all in a clip with sound: Needs you;
+- otherwise: a false wake.
+
+A label an admin set is never overwritten. Only an admin starts a review
+(Settings → Wake-word clips); clips are from admin stays and between stays
+(none are collected during guest stays by default).
 """
 import asyncio
-import base64
 import json
 import logging
 import re
 import threading
 import time
+import uuid
+import wave
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 
 import numpy as np
 import websockets
+import websockets.exceptions  # submodules aren't attributes until imported
 
 from . import config, dataset
-from .assistant import realtime_url
-from .audio import MODEL_RATE, Resampler
-from .detector import SAMPLE_RATE, read_wav
+from .detector import SAMPLE_RATE, WAKE_WORDS, read_wav
 
 log = logging.getLogger(__name__)
 
-WAKE_PHRASE = "Hey Juniper"
-CONFIDENT = 0.9  # a verdict at least this sure (and clear) labels the clip
-MAX_GAIN = 20.0
-TARGET_PEAK = 30000
-TIMEOUT = 60.0  # seconds for one clip, connect to answer
-ATTEMPTS = 2  # asks per clip when the answer has no verdict in it
-PAUSE = 1.0  # seconds between clips
-MAX_ERRORS_IN_A_ROW = 3  # then the run stops (a bad key, the resource is down...)
+WAKE_PHRASE = "Hey Juniper"  # when neither the clip nor the settings name a known wake word
+MODEL = "azure-speech en-US"  # stored as the verdict's ai_model
+SPEECH_URL = ("wss://{region}.stt.speech.microsoft.com/speech/recognition/conversation/"
+              "cognitiveservices/v1?language=en-US&format=detailed&profanity=raw")
+HIGH_SCORE = 0.9  # no wake phrase in a clip the detector scored this high: a human decides
+LOUD_DBFS = -40.0  # a clip whose loudest 100 ms reaches this has sound in it
+LOUD_WINDOW = SAMPLE_RATE // 10  # 100 ms
+CLOSE_RATIO = 0.6  # a word this similar to the wake word's name is a near miss
+GREETINGS = frozenset({"hey", "hi", "hay", "ok", "okay", "hello"})
+CALL_TIMEOUT = 20.0  # seconds for one transcription, connect to the last result
+RETRY_WAITS = (2.0, 5.0)  # after a failed call (Speech's free tier turns calls away now and then)
+CHUNK = 3200  # bytes of WAV per audio message (100 ms)
+PAUSE = 0.0  # extra seconds between clips
+MAX_ERRORS_IN_A_ROW = 3  # then the run stops (a bad key, the service is down...)
 STALE = 120.0  # a run whose heartbeat is older than this died with its process
 
-INSTRUCTIONS = f"""You label short audio clips for training a wake-word detector. Each clip is \
-about 3 seconds from a microphone on a wall screen in a ski lodge. The wake phrase is \
-"{WAKE_PHRASE}". Report only what is actually audible in the clip: never fill in words you can't \
-clearly make out, and don't assume the wake phrase is there because you were asked about it. \
-Many clips do not contain it.
-
-- wake: true ONLY if a person clearly and intelligibly says the phrase "{WAKE_PHRASE}" (a quiet \
-voice or an accent is fine if the words are clear).
-- If the speech is garbled, muffled, cut off or unintelligible, sounds like TV, movie, radio or \
-music audio, is a different or similar-sounding phrase, or you are unsure at all: wake false, a \
-low confidence, and describe what you heard.
-- If the clip is silent, or too quiet to make out any speech: wake false, and heard "no audio".
-- heard: a short literal transcript of what you could make out, or a short description such as \
-"TV dialogue, unintelligible", "music", "no audio".
-- intelligible: true only if the speech is clear enough to transcribe with confidence.
-- confidence: 0 to 1, how sure you are of the wake verdict.
-
-Reply with one JSON object and nothing else:
-{{"wake": true or false, "confidence": 0.0 to 1.0, "heard": "...", "intelligible": true or false}}"""
-
-# "heard" descriptions of a clip with nothing to hear: never labelled without a human.
-NO_AUDIO = re.compile(r"no (audio|speech|sound|voice)|nothing (audible|heard)|silen|quiet|"
-                      r"inaudible|blank|empty", re.I)
+# ai_reason values (dataset.AI_REASONS)
+CLOSE, DETECTOR, QUIET, NO_WORDS = dataset.AI_REASONS
 
 
 class ReviewError(Exception):
-    """The model couldn't be asked, or its answer couldn't be read."""
+    """The clip couldn't be transcribed."""
 
 
-# --- the verdict ---------------------------------------------------------------------
+class Clock:
+    """Sleep (replaced in tests)."""
 
-def _bool(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
-        return value.strip().lower() == "true"
-    raise ReviewError(f"not a boolean: {value!r}")
+    sleep = staticmethod(time.sleep)
 
 
-def parse(text):
-    """The verdict in the model's answer: the first JSON object in it (stray text around is ignored)."""
-    text = text or ""
-    decoder = json.JSONDecoder()
-    obj = None
-    for m in re.finditer(r"\{", text):
-        try:
-            found, _ = decoder.raw_decode(text, m.start())
-        except ValueError:
-            continue
-        if isinstance(found, dict) and "wake" in found:
-            obj = found
-            break
-    if obj is None:
-        # The model sometimes drops the opening brace: '"wake": false, ...}'.
-        m = re.search(r'"wake"\s*:', text)
-        if m:
-            try:
-                found, _ = decoder.raw_decode("{" + text[m.start():])
-            except ValueError:
-                found = None
-            if isinstance(found, dict):
-                obj = found
-    if obj is None:
-        raise ReviewError(f"no verdict in the answer: {text[:120]!r}")
-    try:
-        confidence = float(obj.get("confidence"))
-    except (TypeError, ValueError):
-        raise ReviewError(f"bad confidence: {obj.get('confidence')!r}") from None
-    if confidence != confidence:  # NaN
-        raise ReviewError("bad confidence: NaN")
-    intelligible = obj.get("intelligible")
-    return {
-        "wake": _bool(obj["wake"]),
-        "confidence": min(max(confidence, 0.0), 1.0),
-        "heard": str(obj.get("heard") or "").strip()[:300],
-        # Not said: not sure it was clear.
-        "intelligible": _bool(intelligible) if intelligible is not None else False,
-    }
+clock = Clock()
 
 
-def decide(verdict):
-    """``(label, decision)``: a label only for a confident, clear, consistent verdict.
+# --- the transcript ---------------------------------------------------------------------
 
-    Anything else is :data:`dataset.AI_NEEDS_REVIEW` with no label: low
-    confidence, unintelligible speech, a clip described as silent or quiet,
-    "not a wake" while what it heard mentions Juniper, or "a wake" while what
-    it heard doesn't.
+def normalize(text):
+    """Lower case, punctuation turned into spaces, spaces collapsed."""
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower().replace("'", "")).split())
+
+
+def words(text):
+    return normalize(text).split()
+
+
+def says(heard, phrase):
+    """Are the wake phrase's words in ``heard``, in order and together?"""
+    want, got = words(phrase), words(heard)
+    return bool(want) and any(got[i:i + len(want)] == want for i in range(len(got) - len(want) + 1))
+
+
+def sounds_close(heard, phrase):
+    """Does ``heard`` have a word like the wake word's name ("Hey Jennifer", "hey jupiter")?"""
+    names = [w for w in words(phrase) if w not in GREETINGS] or words(phrase)
+    for w in words(heard):
+        if len(w) >= 3 and any(SequenceMatcher(None, w, n).ratio() >= CLOSE_RATIO for n in names):
+            return True
+    return False
+
+
+def decide(heard, *, phrase, loud, fired=False, score=None, user_turns=None):
+    """A clip's transcript: ``(label, None)`` to label it, or ``(None, reason)`` for an admin.
+
+    ``loud``: the clip's loudest 100 ms reaches :data:`LOUD_DBFS`. ``fired``:
+    it woke the assistant, ``user_turns``: what was said after, ``score``: the
+    detector's peak score.
     """
-    heard = verdict["heard"]
-    mentions = "juniper" in heard.lower()
-    sure = (verdict["confidence"] >= CONFIDENT and verdict["intelligible"]
-            and heard and not NO_AUDIO.search(heard)
-            and (mentions if verdict["wake"] else not mentions))
-    if not sure:
-        return None, dataset.AI_NEEDS_REVIEW
-    return ("true" if verdict["wake"] else "false"), dataset.AI_APPLIED
+    if says(heard, phrase):
+        return ("true", None) if loud else (None, QUIET)
+    if sounds_close(heard, phrase):
+        return None, CLOSE  # "Hey Jennifer" is probably a real wake misheard
+    if (fired and (user_turns or 0) >= 1) or (score is not None and score >= HIGH_SCORE):
+        return None, DETECTOR
+    if loud and not words(heard):
+        return None, NO_WORDS  # sound but no words: never taken as proof of a false wake
+    return "false", None
 
 
-# --- asking the model ------------------------------------------------------------------
-
-def pcm24k(path):
-    """A 16 kHz clip as 24 kHz mono pcm16 bytes, quiet clips boosted (up to :data:`MAX_GAIN`)."""
-    samples = Resampler(SAMPLE_RATE, MODEL_RATE)(read_wav(path)).astype(np.float32)
-    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
-    if peak > 0:
-        gain = min(MAX_GAIN, TARGET_PEAK / peak)
-        if gain > 1:
-            samples *= gain
-    return np.clip(np.rint(samples), -32768, 32767).astype("<i2").tobytes()
+def phrases(phrase):
+    """The phrase list sent with the audio: the wake phrase and its name ("Hey Juniper", "Juniper")."""
+    names = [w for w in phrase.split() if w.lower() not in GREETINGS]
+    return [phrase] + ([" ".join(names)] if names and " ".join(names) != phrase else [])
 
 
-def _messages(pcm):
-    return [
-        {"type": "session.update", "session": {
-            "type": "realtime", "output_modalities": ["text"], "instructions": INSTRUCTIONS,
-            "audio": {"input": {"format": {"type": "audio/pcm", "rate": MODEL_RATE},
-                                "turn_detection": None}}}},
-        {"type": "conversation.item.create", "item": {
-            "type": "message", "role": "user",
-            "content": [{"type": "input_audio", "audio": base64.b64encode(pcm).decode("ascii")}]}},
-        {"type": "response.create"},
-    ]
+# --- the audio --------------------------------------------------------------------------
+
+def loudness_dbfs(samples):
+    """The RMS of the loudest 100 ms of int16 ``samples`` (the whole clip when shorter), in dBFS.
+
+    Silence (or no samples) is ``-inf``.
+    """
+    x = np.asarray(samples, dtype=np.float64)
+    if not len(x):
+        return float("-inf")
+    n = min(LOUD_WINDOW, len(x))
+    sums = np.concatenate(([0.0], np.cumsum(x * x)))
+    mean_sq = float(np.max(sums[n:] - sums[:-n])) / n
+    if mean_sq <= 0:
+        return float("-inf")
+    return 20 * np.log10(np.sqrt(mean_sq) / 32768)
 
 
-def _done_text(response):
-    """The text in a ``response.done`` (when no deltas came)."""
-    parts = []
-    for item in (response or {}).get("output") or ():
-        for c in item.get("content") or ():
-            parts.append(c.get("text") or c.get("transcript") or "")
-    return "".join(parts)
+# --- Azure Speech -----------------------------------------------------------------------
+# The Speech service's websocket protocol (what its SDKs speak): text messages are headers,
+# a blank line and a JSON body; audio messages are a 2-byte header length, the headers and
+# the audio. The phrase list goes in speech.context; an empty audio message ends the audio.
+
+def _stamp():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-async def ask(url, key, pcm, connect=None):
-    """Send one clip to the realtime model; its answer text."""
+def _text(path, request_id, body):
+    return (f"Path: {path}\r\nX-RequestId: {request_id}\r\nX-Timestamp: {_stamp()}\r\n"
+            f"Content-Type: application/json\r\n\r\n{json.dumps(body)}")
+
+
+def _audio(request_id, data):
+    head = (f"Path: audio\r\nX-RequestId: {request_id}\r\nX-Timestamp: {_stamp()}\r\n"
+            "Content-Type: audio/x-wav").encode()
+    return len(head).to_bytes(2, "big") + head + data
+
+
+def _parse(message):
+    """``(path, body)`` of a text message from the service."""
+    head, _, body = message.partition("\r\n\r\n")
+    path = ""
+    for line in head.split("\r\n"):
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "path":
+            path = value.strip().lower()
+    return path, body
+
+
+# speech.phrase statuses that mean "no (more) speech", not a failure
+QUIET_STATUSES = frozenset({"Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "EndOfDictation"})
+
+
+async def transcribe(wav, key, region, hints=(), connect=None):
+    """One transcription of a 16 kHz mono WAV (bytes): ``(text, confidence)``.
+
+    ``text`` is "" when no words were recognized; ``confidence`` is the
+    lowest of the recognized phrases', or None.
+    """
     connect = connect or websockets.connect
-    async with connect(url, additional_headers={"api-key": key}, open_timeout=20,
-                       max_size=16 * 2 ** 20) as ws:
-        for message in _messages(pcm):
-            await ws.send(json.dumps(message))
-        text = []
+    request_id = uuid.uuid4().hex.upper()
+    url = SPEECH_URL.format(region=region)
+    headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": uuid.uuid4().hex.upper()}
+    async with connect(url, additional_headers=headers, open_timeout=CALL_TIMEOUT) as ws:
+        await ws.send(_text("speech.config", request_id, {"context": {
+            "system": {"name": "bdh-app-voice", "version": "1"},
+            "os": {"platform": "Linux", "name": "bdh", "version": "1"},
+            "audio": {"source": {"type": "File"}}}}))
+        if hints:
+            await ws.send(_text("speech.context", request_id, {"dgi": {"Groups": [
+                {"Type": "Generic", "Items": [{"Text": h} for h in hints]}]}}))
+        for i in range(0, len(wav), CHUNK):
+            await ws.send(_audio(request_id, wav[i:i + CHUNK]))
+        await ws.send(_audio(request_id, b""))
+        texts, confidences = [], []
         while True:
-            ev = json.loads(await ws.recv())
-            kind = ev.get("type")
-            if kind == "error":
-                err = ev.get("error") or {}
-                raise ReviewError(f"{err.get('code') or err.get('type') or 'error'}: "
-                                  f"{err.get('message') or ''}".strip())
-            if kind == "response.output_text.delta":
-                text.append(ev.get("delta") or "")
-            elif kind == "response.done":
-                response = ev.get("response") or {}
-                if response.get("status") == "failed":
-                    detail = (response.get("status_details") or {}).get("error") or {}
-                    raise ReviewError(f"response failed: {detail.get('message') or detail}")
-                return "".join(text) or _done_text(response)
+            message = await ws.recv()
+            if isinstance(message, bytes):
+                continue
+            path, body = _parse(message)
+            if path == "speech.phrase":
+                result = json.loads(body or "{}")
+                status = result.get("RecognitionStatus")
+                if status not in QUIET_STATUSES:
+                    raise ReviewError(f"Azure Speech: {status}")
+                best = (result.get("NBest") or [{}])[0]
+                text = (best.get("Display") or result.get("DisplayText") or "").strip()
+                if status == "Success" and text:
+                    texts.append(text)
+                    if best.get("Confidence") is not None:
+                        confidences.append(float(best["Confidence"]))
+            elif path == "turn.end":
+                return " ".join(texts)[:300], (min(confidences) if confidences else None)
 
 
-def review(path, cfg, key, connect=None):
-    """The model's verdict on the clip at ``path`` (see :func:`parse`)."""
-    url = realtime_url(cfg.endpoint, cfg.review_model)
-    pcm = pcm24k(path)
+def _status_code(exc):
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None)
 
-    async def go():
-        return await asyncio.wait_for(ask(url, key, pcm, connect), TIMEOUT)
 
-    for attempt in range(ATTEMPTS):
+def _call(wav, key, region, hints, connect):
+    """One transcription; :class:`ReviewError` if it failed."""
+    try:
+        return asyncio.run(asyncio.wait_for(transcribe(wav, key, region, hints, connect), CALL_TIMEOUT))
+    except ReviewError:
+        raise
+    except (OSError, asyncio.TimeoutError, ValueError, websockets.exceptions.WebSocketException) as exc:
+        code = _status_code(exc)
+        if code == 401:
+            raise ReviewError("Azure Speech turned the key away (HTTP 401): check the Azure Speech "
+                              "key and region, or the free tier is busy") from exc
+        if code == 429:
+            raise ReviewError("Azure Speech rate limit (HTTP 429)") from exc
+        raise ReviewError(f"{type(exc).__name__}: {exc}"[:300]) from exc
+
+
+def phrase_of(row, cfg=None):
+    """The wake phrase a clip was collected for ("Hey Juniper")."""
+    for word in ((row or {}).get("word"), getattr(cfg, "word", None)):
+        if word in WAKE_WORDS:
+            return WAKE_WORDS[word][1]
+    return WAKE_PHRASE
+
+
+def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
+    """Transcribe the clip at ``path`` once and decide: ``(label, decision, reason, verdict)``.
+
+    A failed call is tried again (:data:`RETRY_WAITS`); a transcript, even an
+    empty one, is final. Raises :class:`ReviewError` if every try failed.
+    """
+    stats = stats if stats is not None else {}
+    beat = beat or (lambda: None)
+    row = row or {}
+    try:
+        samples = read_wav(path)
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"not a WAV file: {exc}") from exc  # ValueError too: not 16 kHz mono
+    wav = path.read_bytes()
+    loud = loudness_dbfs(samples) >= LOUD_DBFS
+    phrase = phrase_of(row, cfg)
+    problem = None
+    for wait in (0.0,) + RETRY_WAITS:
+        if wait:
+            clock.sleep(wait)
+            beat()
+        stats["calls"] = stats.get("calls", 0) + 1
         try:
-            text = asyncio.run(go())
-        except ReviewError:
-            raise
-        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
-            raise ReviewError(f"{type(exc).__name__}: {exc}") from exc
-        try:
-            return parse(text)
-        except ReviewError:
-            # A garbled answer is usually a one-off; ask again before giving up.
-            if attempt + 1 == ATTEMPTS:
-                raise
+            heard, confidence = _call(wav, key, cfg.speech_region, phrases(phrase), connect)
+        except ReviewError as exc:
+            stats["failed"] = stats.get("failed", 0) + 1
+            problem = exc
+            continue
+        label, reason = decide(heard, phrase=phrase, loud=loud, fired=bool(row.get("fired")),
+                               score=row.get("score"), user_turns=row.get("user_turns"))
+        verdict = {"wake": says(heard, phrase), "confidence": confidence, "heard": heard,
+                   "intelligible": bool(words(heard))}
+        decision = dataset.AI_APPLIED if label else dataset.AI_NEEDS_REVIEW
+        return label, decision, reason, verdict
+    raise ReviewError(str(problem))
 
 
-def review_clip(clip_id, cfg, key, connect=None):
-    """Review one clip and store the verdict; its decision (an ``AI_*`` value)."""
+def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
+    """Review one clip and store the outcome; its decision (an ``AI_*`` value)."""
     path = dataset.wav_path(clip_id)
+    stats = stats if stats is not None else {}
     try:
         if path is None or not path.is_file():
             raise ReviewError("the clip's audio is missing")
-        verdict = review(path, cfg, key, connect)
+        label, decision, reason, verdict = review(path, cfg, key, connect, row=dataset.get(clip_id),
+                                                  stats=stats, beat=beat)
     except (ReviewError, ValueError) as exc:  # ValueError: not a 16 kHz mono WAV
         log.warning("AI review of clip %s failed: %s", clip_id, exc)
-        dataset.set_ai_error(clip_id, exc, cfg.review_model)
+        dataset.set_ai_error(clip_id, exc, MODEL)
         return dataset.AI_ERROR
-    label, decision = decide(verdict)
-    dataset.set_ai_verdict(clip_id, verdict, cfg.review_model, label, decision)
+    dataset.set_ai_verdict(clip_id, verdict, MODEL, label, decision, reason)
     return (dataset.get(clip_id) or {}).get("ai_decision") or decision
 
 
@@ -299,10 +363,10 @@ def start(cfg=None, key=None, connect=None, pause=PAUSE):
     """Review every unlabelled, unreviewed clip on a background thread.
 
     Returns ``"started"``, ``"running"`` (a run is under way), ``"nothing"``
-    (no clips to review) or ``"no_key"`` (no API key set).
+    (no clips to review) or ``"no_key"`` (no Azure Speech key set).
     """
     cfg = cfg or config.current()
-    key = key if key is not None else config.api_key()
+    key = key if key is not None else config.speech_key()
     if not key:
         return "no_key"
     ids = dataset.to_review()
@@ -316,19 +380,24 @@ def start(cfg=None, key=None, connect=None, pause=PAUSE):
     return "started"
 
 
-def run(ids, cfg, key, connect=None, pause=PAUSE):
-    """Review ``ids`` in order, recording progress; stops after repeated errors."""
+def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
+    """Review ``ids`` in order, recording progress.
+
+    Stops after :data:`MAX_ERRORS_IN_A_ROW` failed clips; the clips not
+    reached stay waiting for the next run.
+    """
     tally = {"done": 0, "applied": 0, "needs_review": 0, "errors": 0}
+    stats = stats if stats is not None else {}
     in_a_row = 0
     last_error = None
-    log.info("AI review of %d clip(s) with %s", len(ids), cfg.review_model)
+    log.info("AI review of %d clip(s) with %s (%s)", len(ids), MODEL, cfg.speech_region)
     try:
         for i, clip_id in enumerate(ids):
             row = dataset.get(clip_id)
             if row is not None and row.get("label") is None:
                 if i and pause:
-                    time.sleep(pause)
-                decision = review_clip(clip_id, cfg, key, connect)
+                    clock.sleep(pause)
+                decision = review_clip(clip_id, cfg, key, connect, beat=_update, stats=stats)
                 if decision == dataset.AI_ERROR:
                     tally["errors"] += 1
                     in_a_row += 1
@@ -343,6 +412,7 @@ def run(ids, cfg, key, connect=None, pause=PAUSE):
             _update(last_error=last_error, **tally)
             if in_a_row >= MAX_ERRORS_IN_A_ROW:
                 log.warning("AI review stopped after %d errors in a row", in_a_row)
+                last_error = f"{last_error}; stopped, press Review with AI again later"
                 break
     except Exception as exc:
         log.exception("AI review crashed")

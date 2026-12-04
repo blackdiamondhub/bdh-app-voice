@@ -491,6 +491,25 @@ def add_row(clip_id, at, label=None, **fields):
         dataset.set_label(clip_id, label)
 
 
+def hub_zone(test, name, now="2026-12-04T19:35:00+00:00"):
+    """Make the hub's time zone (Settings → Location) ``name`` (None: not set) and pin "now"."""
+    from datetime import datetime
+
+    from voice import views
+
+    value = {"timezone": name} if name else None
+    p = patch("bdh_sdk.location.app_setting",
+              side_effect=lambda app, key, default=None: value if (app, key) == ("hub", "location") else default)
+    p.start()
+    test.addCleanup(p.stop)
+    p = patch("bdh_sdk.location._legacy", return_value=None)  # no settings.HUB_LOCATION either
+    p.start()
+    test.addCleanup(p.stop)
+    p = patch.object(views, "_now", return_value=datetime.fromisoformat(now))
+    p.start()
+    test.addCleanup(p.stop)
+
+
 class DatasetCollectTests(_DataDir, SimpleTestCase):
     def session(self, scores, **cfg):
         self.cfg = config.Config(**cfg)
@@ -639,13 +658,15 @@ class DatasetPageTests(_DataDir, TestCase):
         self.assertIsNone(dataset.get("20261120T180000-aaaaaaaa")["label"])
 
     def test_admin_reviews_and_labels(self):
+        hub_zone(self, "America/Los_Angeles")
         self.client.force_login(self.admin)
         page = self.client.get(reverse("voice_dataset"))
         self.assertEqual(page.status_code, 200)
         body = page.content.decode()
         self.assertContains(page, "What&#x27;s the snow like?")
         self.assertContains(page, reverse("voice_dataset_clip", args=("20261122T180000-cccccccc",)))
-        self.assertContains(page, "Nov 20, 11:00:00 AM")  # lodge time (UTC-7)
+        self.assertContains(page, "Nov 20, 10:00:00 AM<")  # the hub's zone (PST), no suffix
+        self.assertContains(page, "Times are PST (UTC-8).")
         self.assertContains(page, f'href="{reverse("voice_status")}" aria-label="Back to Voice"')
         self.assertLess(body.index("cccccccc"), body.index("aaaaaaaa"))  # newest first
         self.assertEqual(self.client.get(

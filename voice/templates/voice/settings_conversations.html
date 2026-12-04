@@ -25,7 +25,7 @@
         <h2>Conversations</h2>
         <p>
             What was said to the assistant and what it did, for admins only. Kept until {{ cfg.transcript_guest_days }} day{{ cfg.transcript_guest_days|pluralize }}
-            after a guest stay's checkout, otherwise {{ cfg.transcript_days }} day{{ cfg.transcript_days|pluralize }}. Times are {{ timezone }}.
+            after a guest stay's checkout, otherwise {{ cfg.transcript_days }} day{{ cfg.transcript_days|pluralize }}. {{ tz_note }}
         </p>
     </div>
 </div>

@@ -1,245 +1,466 @@
 import asyncio
+import io
 import json
 import sqlite3
+import threading
+import zipfile
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
+import websockets.datastructures
+import websockets.exceptions
+import websockets.http11
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
+from django.utils.html import escape
 
-from voice import ai_review, clips, config, dataset
-from voice.tests.test_voice import _DataDir, add_row
+from voice import ai_review, clips, config, dataset, views
+from voice.detector import SAMPLE_RATE
+from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
 CLIP = "20261128T154407-9fa5e636"
-SURE_WAKE = {"wake": True, "confidence": 0.97, "heard": "Hey Juniper, what's the weather?",
-             "intelligible": True}
+# Verdicts as review() stores them (the migration and page tests write them directly).
+SURE_WAKE = {"wake": True, "confidence": 0.71, "heard": "Hey Juniper, what's the weather?", "intelligible": True}
+SURE_NOT = {"wake": False, "confidence": 0.62, "heard": "Can you pass the salt?", "intelligible": True}
 
 
-def answer(verdict, prefix=""):
-    """Realtime events for an answer streamed as text deltas."""
-    text = prefix + json.dumps(verdict)
-    return [{"type": "session.updated"}, {"type": "response.created"},
-            {"type": "response.output_text.delta", "delta": text[:10]},
-            {"type": "response.output_text.delta", "delta": text[10:]},
-            {"type": "response.done", "response": {"status": "completed"}}]
+def tone(amplitude, seconds=3.0):
+    """A 440 Hz tone: 3000 is a clip with sound (about -24 dBFS), 60 a very quiet one (-55 dBFS)."""
+    t = np.arange(int(SAMPLE_RATE * seconds)) / SAMPLE_RATE
+    return (amplitude * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+
+
+LOUD, QUIET, SILENT = tone(3000), tone(60), tone(0)
+
+
+# --- a stub Azure Speech -----------------------------------------------------------------
+
+def phrase_msg(body):
+    return ("X-RequestId: 1\r\nContent-Type: application/json; charset=utf-8\r\nPath: speech.phrase\r\n\r\n"
+            + json.dumps(body))
+
+
+def answers(script):
+    """The service's messages for one call: ``script`` is a transcript, a list of them, or a raw status dict."""
+    msgs = ["X-RequestId: 1\r\nPath: turn.start\r\n\r\n{}",
+            "X-RequestId: 1\r\nPath: speech.startDetected\r\n\r\n{}", b"\x00\x00"]
+    if isinstance(script, dict):
+        msgs.append(phrase_msg(script))
+    else:
+        for i, text in enumerate([script] if isinstance(script, str) else script):
+            if text:
+                msgs.append(phrase_msg({"RecognitionStatus": "Success", "DisplayText": text,
+                                        "NBest": [{"Confidence": 0.7 - i / 10, "Display": text}]}))
+            else:
+                msgs.append(phrase_msg({"RecognitionStatus": "InitialSilenceTimeout"}))
+    msgs.append("X-RequestId: 1\r\nPath: turn.end\r\n\r\n{}")
+    return msgs
 
 
 class FakeSocket:
-    def __init__(self, events):
-        self.events = list(events)
-        self.sent = []
-
-    async def send(self, message):
-        self.sent.append(json.loads(message))
-
-    async def recv(self):
-        if not self.events:
-            await asyncio.sleep(3600)
-        return json.dumps(self.events.pop(0))
+    def __init__(self, script, during=None):
+        self.script, self.during, self.sent = script, during, []
 
     async def __aenter__(self):
+        if isinstance(self.script, BaseException):
+            raise self.script
+        self.inbox = answers(self.script)
         return self
 
     async def __aexit__(self, *exc):
         return False
 
+    async def send(self, message):
+        self.sent.append(message)
 
-class FakeConnect:
-    """Stands in for ``websockets.connect``: one answer (events or an exception) per call."""
-
-    def __init__(self, *answers):
-        self.answers = list(answers)
-        self.calls = []
-        self.sockets = []
-
-    def __call__(self, url, **kwargs):
-        self.calls.append((url, kwargs))
-        ans = self.answers.pop(0)
-        if isinstance(ans, Exception):
-            raise ans
-        ws = FakeSocket(ans)
-        self.sockets.append(ws)
-        return ws
+    async def recv(self):
+        if self.during:  # something else happens while the clip is being transcribed
+            self.during()
+            self.during = None
+        return self.inbox.pop(0)
 
 
-class ParseTests(SimpleTestCase):
-    def test_stray_prefix_and_suffix(self):
-        v = ai_review.parse('`{"wake": true, "confidence": 0.93, "heard": "Hey Juniper", '
-                            '"intelligible": true} done')
-        self.assertEqual(v, {"wake": True, "confidence": 0.93, "heard": "Hey Juniper",
-                             "intelligible": True})
+class FakeSpeech:
+    """Each call (one websocket) gets the next script: a transcript or an exception to fail with."""
 
-    def test_skips_braces_that_are_not_the_verdict(self):
-        v = ai_review.parse('{oops} {"note": 1} {"wake": "false", "confidence": "0.4", "heard": "music"}')
-        self.assertFalse(v["wake"])
-        self.assertEqual(v["confidence"], 0.4)
-        self.assertFalse(v["intelligible"])  # not said: not trusted
+    def __init__(self, *scripts, during=None):
+        self.scripts, self.during, self.calls = list(scripts), during, []
 
-    def test_missing_opening_brace(self):
-        v = ai_review.parse('"wake": false, "confidence": 0.99, "heard": "we can see", "intelligible": true}')
-        self.assertEqual((v["wake"], v["confidence"], v["heard"]), (False, 0.99, "we can see"))
+    def __call__(self, url, additional_headers=None, open_timeout=None):
+        sock = FakeSocket(self.scripts.pop(0) if self.scripts else "", self.during)
+        self.during = None
+        self.calls.append({"url": url, "headers": additional_headers, "sock": sock})
+        return sock
 
-    def test_confidence_is_clamped(self):
-        self.assertEqual(ai_review.parse('{"wake": false, "confidence": 7, "heard": ""}')["confidence"], 1.0)
 
-    def test_unreadable_answers(self):
-        for text in ("", "I heard Hey Juniper", '{"wake": maybe}', '{"wake": "yes", "confidence": 1}',
-                     '{"wake": true, "confidence": "high"}'):
-            with self.assertRaises(ai_review.ReviewError, msg=text):
-                ai_review.parse(text)
+def http_error(code):
+    return websockets.exceptions.InvalidStatus(
+        websockets.http11.Response(code, "Nope", websockets.datastructures.Headers()))
+
+
+class FakeClock:
+    def __init__(self):
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+
+
+class _Fast:
+    def setUp(self):
+        super().setUp()
+        self.clock = FakeClock()
+        p = patch.object(ai_review, "clock", self.clock)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+def index_path():
+    return dataset.root() / "index.sqlite3"
+
+
+def raw(sql, args=()):
+    """Write to the index behind dataset's back (as another process or an older release would)."""
+    db = sqlite3.connect(str(index_path()))
+    try:
+        with db:
+            db.execute(sql, args)
+    finally:
+        db.close()
+
+
+def reopen():
+    """The next process to open the index (it migrates again)."""
+    dataset._migrated.clear()
+
+
+def v1_verdict(clip_id, label, decision=dataset.AI_APPLIED, heard="Hey Jennifer", wake=0,
+               source="ai"):
+    """An AI verdict as 0.3.0b11 left it (no ai_version)."""
+    raw("UPDATE clips SET label = ?, label_source = ?, labelled_at = CASE WHEN ? IS NULL THEN NULL "
+        "ELSE '2026-12-01T00:00:00+00:00' END, ai_wake = ?, ai_confidence = 0.97, ai_heard = ?, "
+        "ai_intelligible = 1, ai_model = 'gpt-realtime-2.1', ai_at = '2026-12-01T00:00:00+00:00', "
+        "ai_decision = ?, ai_version = NULL WHERE id = ?",
+        (label, source if label else None, label, wake, heard, decision, clip_id))
+
+
+# The 0.3.0b11 writers, verbatim: an older release after a rollback.
+B11_SET_AI_VERDICT = (
+    "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
+    "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, "
+    "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
+    "labelled_at = CASE WHEN label IS NULL AND ? IS NOT NULL THEN ? ELSE labelled_at END, "
+    "label_source = CASE WHEN label IS NULL AND ? IS NOT NULL THEN 'ai' ELSE label_source END, "
+    "label = CASE WHEN label IS NULL THEN ? ELSE label END "
+    "WHERE id = ?")
+B11_SET_AI_ERROR = ("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ? "
+                    "WHERE id = ? AND label IS NULL")
+
+
+def b11_verdict(clip_id, label="false", decision="applied"):
+    at = "2026-12-05T00:00:00+00:00"
+    raw(B11_SET_AI_VERDICT, (0, 0.97, "Hey Jennifer", 1, "gpt-realtime-2.1", at, decision, "skipped",
+                             label, at, label, label, clip_id))
+
+
+def b11_error(clip_id):
+    raw(B11_SET_AI_ERROR, ("error", "boom", "gpt-realtime-2.1", "2026-12-05T00:00:00+00:00", clip_id))
 
 
 class DecideTests(SimpleTestCase):
-    def decide(self, **kw):
-        return ai_review.decide(dict(SURE_WAKE, **kw))
+    def decide(self, heard, loud=True, **kw):
+        return ai_review.decide(heard, phrase="Hey Juniper", loud=loud, **kw)
 
-    def test_confident_verdicts_are_applied(self):
-        self.assertEqual(self.decide(), ("true", dataset.AI_APPLIED))
-        self.assertEqual(self.decide(wake=False, confidence=0.9, heard="Can you pass the salt?"),
-                         ("false", dataset.AI_APPLIED))
+    def test_the_wake_phrase(self):
+        for heard in ("Hey, Juniper.", "hey juniper what's the weather", "Okay. Hey Juniper!"):
+            self.assertEqual(self.decide(heard), ("true", None), heard)
+        self.assertEqual(self.decide("Hey, Juniper.", loud=False), (None, ai_review.QUIET))
 
-    def test_everything_else_needs_review(self):
-        for kw in (
-            {"confidence": 0.89},  # not sure enough
-            {"intelligible": False},
-            {"wake": False, "heard": "no audio"},
-            {"wake": False, "heard": "Silence, maybe a fan"},
-            {"wake": False, "heard": "very quiet murmur"},
-            {"wake": False, "heard": "You are Juniper, get up now."},  # the movie-clip lesson
-            {"wake": False, "heard": "TV dialogue, unintelligible", "intelligible": False},
-            {"wake": True, "heard": "Hey Jupiter"},  # a wake that it didn't hear
-            {"wake": False, "heard": ""},
-        ):
-            self.assertEqual(self.decide(**kw), (None, dataset.AI_NEEDS_REVIEW), kw)
+    def test_near_misses_go_to_an_admin(self):
+        """The class of bug: "Hey Jennifer" became a negative label and taught the model to miss real wakes."""
+        for heard in ("Hey, Jennifer.", "Hey, Jupiter.", "Juniper", "hey junipers", "Hey Jenny, Piper."):
+            for loud in (True, False):
+                self.assertEqual(self.decide(heard, loud=loud, score=0.4), (None, ai_review.CLOSE), heard)
+
+    def test_a_clip_with_sound_and_no_words_is_never_a_false_wake(self):
+        """The class of bug: "no audio" about a clip with clear speech was trusted and labelled false."""
+        for heard in ("", " ", "...", "?"):
+            for fired, score, turns in ((False, 0.3, None), (True, 0.6, 0), (False, None, None)):
+                label, reason = self.decide(heard, fired=fired, score=score, user_turns=turns)
+                self.assertIsNone(label, (heard, fired, score))
+                self.assertEqual(reason, ai_review.NO_WORDS)
+
+    def test_the_detector(self):
+        self.assertEqual(self.decide("", score=0.97), (None, ai_review.DETECTOR))
+        self.assertEqual(self.decide("Thirty outside.", score=0.95), (None, ai_review.DETECTOR))
+        self.assertEqual(self.decide("Thirty outside.", fired=True, user_turns=2), (None, ai_review.DETECTOR))
+        self.assertEqual(self.decide("", loud=False, fired=True, user_turns=1), (None, ai_review.DETECTOR))
+
+    def test_false_wakes(self):
+        self.assertEqual(self.decide("30 outside.", score=0.6), ("false", None))
+        self.assertEqual(self.decide("Can you pass the salt?", fired=True, user_turns=0), ("false", None))
+        self.assertEqual(self.decide("", loud=False, score=0.5), ("false", None))  # near silence
+
+    def test_other_wake_words(self):
+        self.assertEqual(ai_review.decide("Hey Jarvis.", phrase="Hey Jarvis", loud=True), ("true", None))
+        self.assertEqual(ai_review.decide("Hey, Juniper.", phrase="Hey Jarvis", loud=True, score=0.5),
+                         ("false", None))
+        self.assertEqual(ai_review.decide("Alexis", phrase="Alexa", loud=True), (None, ai_review.CLOSE))
+
+    def test_phrase_list(self):
+        self.assertEqual(ai_review.phrases("Hey Juniper"), ["Hey Juniper", "Juniper"])
+        self.assertEqual(ai_review.phrases("Alexa"), ["Alexa"])
 
 
-class ReviewTests(_DataDir, SimpleTestCase):
+class LoudnessTests(SimpleTestCase):
+    def test_levels(self):
+        self.assertEqual(ai_review.loudness_dbfs(SILENT), float("-inf"))
+        self.assertEqual(ai_review.loudness_dbfs([]), float("-inf"))
+        self.assertGreater(ai_review.loudness_dbfs(LOUD), ai_review.LOUD_DBFS)
+        self.assertLess(ai_review.loudness_dbfs(QUIET), ai_review.LOUD_DBFS)
+        # A short loud word in a quiet clip counts: the loudest 100 ms.
+        word = SILENT.copy()
+        word[8000:9600] = LOUD[:1600]
+        self.assertGreater(ai_review.loudness_dbfs(word), ai_review.LOUD_DBFS)
+
+
+class ProtocolTests(SimpleTestCase):
+    def call(self, script, hints=("Hey Juniper", "Juniper"), wav=None):
+        speech = FakeSpeech(script)
+        wav = wav or clips.wav_bytes(LOUD)
+        out = asyncio.run(ai_review.transcribe(wav, "s3cret", "westus3", hints, speech))
+        return out, speech.calls[0]
+
+    def test_what_is_sent(self):
+        wav = clips.wav_bytes(LOUD)
+        _, call = self.call("Hey, Juniper.", wav=wav)
+        self.assertTrue(call["url"].startswith("wss://westus3.stt.speech.microsoft.com/"))
+        self.assertIn("language=en-US", call["url"])
+        self.assertEqual(call["headers"]["Ocp-Apim-Subscription-Key"], "s3cret")
+        sent = call["sock"].sent
+        texts = [m for m in sent if isinstance(m, str)]
+        self.assertEqual([ai_review._parse(m)[0] for m in texts], ["speech.config", "speech.context"])
+        context = json.loads(ai_review._parse(texts[1])[1])
+        self.assertEqual([i["Text"] for i in context["dgi"]["Groups"][0]["Items"]], ["Hey Juniper", "Juniper"])
+        audio = [m for m in sent if isinstance(m, bytes)]
+        bodies = []
+        for m in audio:
+            n = int.from_bytes(m[:2], "big")
+            self.assertIn(b"Path: audio", m[2:2 + n])
+            bodies.append(m[2 + n:])
+        self.assertEqual(b"".join(bodies), wav)  # the whole WAV, header first
+        self.assertTrue(bodies[0].startswith(b"RIFF"))
+        self.assertEqual(bodies[-1], b"")  # the end of the audio
+
+    def test_no_hints_no_context(self):
+        _, call = self.call("hello", hints=())
+        self.assertEqual([ai_review._parse(m)[0] for m in call["sock"].sent if isinstance(m, str)],
+                         ["speech.config"])
+
+    def test_results(self):
+        self.assertEqual(self.call("Hey, Juniper.")[0], ("Hey, Juniper.", 0.7))
+        self.assertEqual(self.call(["Hey, Juniper.", "What's the weather?"])[0],
+                         ("Hey, Juniper. What's the weather?", 0.6))
+        self.assertEqual(self.call("")[0], ("", None))
+        self.assertEqual(self.call({"RecognitionStatus": "NoMatch"})[0], ("", None))
+
+    def test_a_failed_recognition_is_an_error_not_silence(self):
+        with self.assertRaisesRegex(ai_review.ReviewError, "BadRequest"):
+            self.call({"RecognitionStatus": "BadRequest"})
+
+    def test_parse(self):
+        self.assertEqual(ai_review._parse("X-RequestId: 1\r\npath:Speech.Phrase\r\n\r\n{\"a\": 1}"),
+                         ("speech.phrase", '{"a": 1}'))
+
+
+class RegionTests(SimpleTestCase):
+    def test_region_goes_into_a_host_name(self):
+        for value, want in (("westus3", "westus3"), (" EastUS ", "eastus"), ("", "westus3"),
+                            ("evil.com/x", "westus3"), ("west us", "westus3"), (None, "westus3")):
+            with patch.object(config, "app_setting", return_value=value):
+                self.assertEqual(config._region(), want, value)
+
+
+class ReviewTests(_Fast, _DataDir, SimpleTestCase):
     def setUp(self):
         super().setUp()
-        self.cfg = config.Config(endpoint="https://lodge.openai.azure.com")
-        add_row(CLIP, "2026-11-28T15:44:07+00:00", fired=1)
-        # A quiet clip: peak 1000 of 32767.
-        tone = (1000 * np.sin(np.arange(16000) / 5)).astype(np.int16)
-        dataset.wav_path(CLIP).write_bytes(clips.wav_bytes(tone))
+        self.cfg = config.Config(speech_region="westus3")
 
-    def test_audio_is_24k_and_quiet_clips_are_boosted(self):
-        pcm = np.frombuffer(ai_review.pcm24k(dataset.wav_path(CLIP)), dtype="<i2")
-        self.assertAlmostEqual(len(pcm), 24000, delta=2)
-        self.assertGreater(np.abs(pcm).max(), 19000)  # gain 20, not 30x
-        self.assertLessEqual(np.abs(pcm).max(), 20000)
-        dataset.wav_path(CLIP).write_bytes(clips.wav_bytes(np.full(1600, 31000, dtype=np.int16)))
-        self.assertEqual(np.abs(np.frombuffer(ai_review.pcm24k(dataset.wav_path(CLIP)),
-                                              dtype="<i2")).max(), 31000)  # loud: never turned down
+    def clip(self, clip_id, samples=LOUD, **fields):
+        add_row(clip_id, "2026-11-28T15:44:07+00:00", **{"word": "hey_juniper", **fields})
+        dataset.wav_path(clip_id).write_bytes(clips.wav_bytes(samples))
+        return clip_id
 
-    def test_a_confident_wake_labels_the_clip(self):
-        connect = FakeConnect(answer(SURE_WAKE, prefix="."))
-        self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k3y", connect), dataset.AI_APPLIED)
-        url, kwargs = connect.calls[0]
-        self.assertEqual(url, "wss://lodge.openai.azure.com/openai/v1/realtime?model=gpt-realtime-2.1")
-        self.assertEqual(kwargs["additional_headers"], {"api-key": "k3y"})
-        session, item, create = connect.sockets[0].sent
-        self.assertEqual(session["type"], "session.update")
-        self.assertEqual(session["session"]["output_modalities"], ["text"])
-        self.assertEqual(session["session"]["audio"]["input"],
-                         {"format": {"type": "audio/pcm", "rate": 24000}, "turn_detection": None})
-        self.assertIn("clearly and intelligibly", session["session"]["instructions"])
-        self.assertEqual(item["item"]["content"][0]["type"], "input_audio")
-        self.assertEqual(create, {"type": "response.create"})
-        row = dataset.get(CLIP)
-        self.assertEqual((row["label"], row["label_source"], row["ai_decision"]), ("true", "ai", "applied"))
-        self.assertEqual((row["ai_wake"], row["ai_confidence"], row["ai_model"]), (1, 0.97, "gpt-realtime-2.1"))
-        self.assertEqual(row["ai_heard"], SURE_WAKE["heard"])
-        self.assertNotIn(CLIP, dataset.to_review())
+    def review(self, *scripts, clip_id=CLIP, **kw):
+        speech = FakeSpeech(*scripts, **kw)
+        return ai_review.review_clip(clip_id, self.cfg, "k3y", speech), speech
 
-    def test_answer_only_in_response_done(self):
-        done = {"type": "response.done", "response": {"status": "completed", "output": [
-            {"content": [{"type": "output_text", "text": json.dumps(
-                {"wake": False, "confidence": 0.3, "heard": "TV, unintelligible", "intelligible": False})}]}]}}
-        connect = FakeConnect([done])
-        self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", connect), dataset.AI_NEEDS_REVIEW)
-        row = dataset.get(CLIP)
-        self.assertIsNone(row["label"])
-        self.assertEqual((row["ai_decision"], row["ai_wake"]), ("needs_review", 0))
-        self.assertEqual(dataset.count(dataset.AI_NEEDS_REVIEW), 1)
-        self.assertNotIn(CLIP, dataset.to_review())  # waits for a human, not another review
+    def row(self, clip_id=CLIP):
+        r = dataset.get(clip_id)
+        return r["label"], r["label_source"], r["ai_decision"], r["ai_reason"]
 
-    def test_garbled_answer_is_asked_again(self):
-        connect = FakeConnect(answer({"nothing": "useful"}),
-                              answer({"wake": False, "confidence": 0.97, "heard": "you got this",
-                                      "intelligible": True}))
-        self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", connect), dataset.AI_APPLIED)
-        self.assertEqual(len(connect.calls), 2)
-        self.assertEqual(dataset.get(CLIP)["label"], "false")
+    def test_a_wake(self):
+        """aac0ae3d: a clear "Hey Juniper" that the realtime model called "no audio"."""
+        self.clip(CLIP, fired=1, score=0.974, user_turns=2)
+        decision, speech = self.review("Hey, Juniper.")
+        self.assertEqual(decision, dataset.AI_APPLIED)
+        self.assertEqual(self.row(), ("true", "ai", "applied", None))
+        r = dataset.get(CLIP)
+        self.assertEqual((r["ai_heard"], r["ai_wake"], r["ai_model"], r["ai_version"]),
+                         ("Hey, Juniper.", 1, ai_review.MODEL, dataset.AI_VERSION))
+        self.assertEqual(len(speech.calls), 1)
 
-    def test_errors_leave_the_clip_unlabelled_for_a_retry(self):
-        for answers in ([[{"type": "error", "error": {"code": "deployment_not_found", "message": "nope"}}]],
-                        [answer({"nothing": "useful"})] * 2,
-                        [OSError("network is unreachable")]):
-            self.assertEqual(ai_review.review_clip(CLIP, self.cfg, "k", FakeConnect(*answers)),
-                             dataset.AI_ERROR)
-            row = dataset.get(CLIP)
-            self.assertIsNone(row["label"])
-            self.assertEqual(row["ai_decision"], "error")
-            self.assertTrue(row["ai_error"])
-            self.assertIn(CLIP, dataset.to_review())
-        self.assertIn("network is unreachable", dataset.get(CLIP)["ai_error"])
-        # The retry succeeds and clears the error.
-        ai_review.review_clip(CLIP, self.cfg, "k", FakeConnect(answer(SURE_WAKE)))
-        self.assertEqual((dataset.get(CLIP)["label"], dataset.get(CLIP)["ai_error"]), ("true", None))
+    def test_a_loud_clip_with_an_empty_transcript_is_never_labelled_false(self):
+        for i, script in enumerate(("", {"RecognitionStatus": "NoMatch"},
+                                    {"RecognitionStatus": "InitialSilenceTimeout"})):
+            clip_id = self.clip(f"2026112{i}T000000-0000000{i}", score=0.3)
+            decision, speech = self.review(script, clip_id=clip_id)
+            self.assertEqual(self.row(clip_id), (None, None, "needs_review", ai_review.NO_WORDS), script)
+            self.assertEqual(dataset.folder(dataset.get(clip_id)), "unlabelled")
+            self.assertEqual(len(speech.calls), 1)  # not asked again either: the transcript is final
+        self.assertEqual(self.clock.sleeps, [])
 
-    def test_human_labels_win(self):
-        dataset.set_label(CLIP, "false")
-        self.assertEqual(dataset.get(CLIP)["label_source"], "human")
-        label, decision = ai_review.decide(SURE_WAKE)
-        dataset.set_ai_verdict(CLIP, SURE_WAKE, "gpt-realtime-2.1", label, decision)
-        row = dataset.get(CLIP)
-        self.assertEqual((row["label"], row["label_source"], row["ai_decision"]), ("false", "human", "skipped"))
-        self.assertEqual(row["ai_wake"], 1)  # the verdict is still kept
-        dataset.set_ai_error(CLIP, "boom", "gpt-realtime-2.1")
-        self.assertEqual(dataset.get(CLIP)["ai_decision"], "skipped")
+    def test_a_silent_clip_is_a_false_wake(self):
+        self.clip(CLIP, SILENT, score=0.5)
+        self.review("")
+        self.assertEqual(self.row(), ("false", "ai", "applied", None))
 
-    def test_relabelling_an_ai_label(self):
-        ai_review.review_clip(CLIP, self.cfg, "k", FakeConnect(answer(SURE_WAKE)))
-        dataset.set_label(CLIP, "false")
-        self.assertEqual((dataset.get(CLIP)["label"], dataset.get(CLIP)["label_source"]), ("false", "human"))
-        dataset.set_label(CLIP, None)
-        row = dataset.get(CLIP)
-        self.assertEqual((row["label"], row["label_source"], row["ai_decision"]), (None, None, "needs_review"))
+    def test_a_near_miss_needs_an_admin(self):
+        """84d01a5b: "Hey Jennifer" at a detector score of 0.97 was labelled false."""
+        self.clip(CLIP, fired=1, score=0.97, user_turns=1)
+        self.review("Hey, Jennifer.")
+        self.assertEqual(self.row(), (None, None, "needs_review", ai_review.CLOSE))
+        self.clip("20261129T000000-18de45fd", score=0.6)
+        self.review("Hey, Jupiter.", clip_id="20261129T000000-18de45fd")
+        self.assertEqual(self.row("20261129T000000-18de45fd"), (None, None, "needs_review", ai_review.CLOSE))
 
-    def test_run_reviews_unlabelled_clips_only(self):
-        add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00")
-        add_row("20261129T072241-e0249937", "2026-11-29T07:22:41+00:00", label="false")
-        ids = dataset.to_review()
-        self.assertEqual(ids, [CLIP, "20261129T052603-4de12bee"])
-        self.assertTrue(ai_review._claim(len(ids)))
-        self.assertFalse(ai_review._claim(1))  # one run at a time
-        connect = FakeConnect(answer(SURE_WAKE), answer(
-            {"wake": False, "confidence": 0.6, "heard": "You are Juniper, get up now.", "intelligible": False}))
-        tally = ai_review.run(ids, self.cfg, "k", connect, pause=0)
-        self.assertEqual(tally, {"done": 2, "applied": 1, "needs_review": 1, "errors": 0})
-        self.assertEqual(len(connect.calls), 2)
-        self.assertIsNone(dataset.get("20261129T052603-4de12bee")["label"])
-        st = ai_review.status()
-        self.assertFalse(st["running"])
-        self.assertEqual((st["done"], st["total"], st["applied"], st["needs_review"], st["pending"]), (2, 2, 1, 1, 0))
-        self.assertEqual(ai_review.start(self.cfg, "k"), "nothing")
+    def test_one_call_per_clip(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", samples, score=0.4)
+               for i, samples in enumerate((LOUD, LOUD, LOUD, SILENT, QUIET))]
+        speech = FakeSpeech("Hey, Juniper.", "30 outside.", "", "", "Hey Juniper")
+        stats = {}
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0, stats=stats)
+        self.assertEqual((len(speech.calls), stats["calls"]), (5, 5))
+        self.assertEqual(tally, {"done": 5, "applied": 3, "needs_review": 2, "errors": 0})
+        self.assertEqual([self.row(i)[0::2] for i in ids],
+                         [("true", "applied"), ("false", "applied"), (None, "needs_review"),
+                          ("false", "applied"), (None, "needs_review")])
+        self.assertEqual(dataset.get(ids[4])["ai_reason"], ai_review.QUIET)
+        self.assertEqual(dataset.to_review(), [])
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_only_failed_calls_are_repeated(self):
+        self.clip(CLIP)
+        decision, speech = self.review(OSError("reset"), http_error(429), "Hey Juniper")
+        self.assertEqual(decision, dataset.AI_APPLIED)
+        self.assertEqual(len(speech.calls), 3)
+        self.assertEqual(self.clock.sleeps, list(ai_review.RETRY_WAITS))
+
+    def test_every_call_failed(self):
+        self.clip(CLIP)
+        decision, speech = self.review(http_error(401), http_error(401), http_error(401), "never")
+        self.assertEqual(decision, dataset.AI_ERROR)
+        self.assertEqual(len(speech.calls), 1 + len(ai_review.RETRY_WAITS))
+        r = dataset.get(CLIP)
+        self.assertEqual((r["label"], r["ai_decision"], r["ai_version"]), (None, "error", None))
+        self.assertIn("HTTP 401", r["ai_error"])
+        self.assertIn("key", r["ai_error"])
+        self.assertNotIn("k3y", r["ai_error"])
+        self.assertIn(CLIP, dataset.to_review())  # tried again on the next run
+
+    def test_missing_or_bad_audio(self):
+        self.clip(CLIP)
+        dataset.wav_path(CLIP).unlink()
+        decision, speech = self.review("Hey Juniper")
+        self.assertEqual((decision, len(speech.calls)), (dataset.AI_ERROR, 0))
+        self.clip(CLIP)
+        dataset.wav_path(CLIP).write_bytes(b"RIFF nope")
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_ERROR)
+
+    def test_human_labels_are_never_touched(self):
+        human = self.clip("20261120T000000-00000001", label="false")
+        racing = self.clip("20261121T000000-00000002")
+        ids = [human, racing]
+        # An admin labels the second clip while it is being transcribed.
+        speech = FakeSpeech("30 outside.", during=lambda: dataset.set_label(racing, "true"))
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual(len(speech.calls), 1)  # the labelled clip isn't sent at all
+        self.assertEqual(self.row(human), ("false", "human", None, None))
+        self.assertEqual(self.row(racing)[:3], ("true", "human", "skipped"))
+        self.assertEqual(tally["applied"], 0)
+        self.assertNotIn(human, dataset.to_review())
+
+    def test_a_run_stops_after_errors_in_a_row(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(5)]
+        speech = FakeSpeech(*[OSError("down")] * 20)
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual(tally["errors"], ai_review.MAX_ERRORS_IN_A_ROW)
+        self.assertEqual(len(speech.calls), ai_review.MAX_ERRORS_IN_A_ROW * (1 + len(ai_review.RETRY_WAITS)))
+        status = ai_review.status()
+        self.assertFalse(status["running"])
+        self.assertIn("stopped", status["last_error"])
+        self.assertEqual(status["pending"], 5)
+
+    def test_start(self):
         self.assertEqual(ai_review.start(self.cfg, ""), "no_key")
+        self.assertEqual(ai_review.start(self.cfg, "k"), "nothing")
+        with patch.object(config, "speech_key", return_value=""):
+            self.assertEqual(ai_review.start(self.cfg), "no_key")
+        self.clip(CLIP)
+        speech = FakeSpeech("Hey Juniper")
+        with patch.object(threading.Thread, "start", lambda t: t.run()):
+            self.assertEqual(ai_review.start(self.cfg, "k", speech), "started")
+        self.assertEqual(self.row(), ("true", "ai", "applied", None))
+        self.assertEqual((ai_review.status()["applied"], ai_review.status()["pending"]), (1, 0))
 
-    def test_run_stops_after_repeated_errors(self):
-        for i in range(4):
-            add_row(f"2026113{i}T000000-0000000{i}", f"2026-11-3{i}T00:00:00+00:00")
-        ids = dataset.to_review()
-        connect = FakeConnect(*[OSError("down")] * 5)
-        tally = ai_review.run(ids, self.cfg, "k", connect, pause=0)
-        self.assertEqual((tally["errors"], tally["done"]), (3, 3))
-        self.assertIn("down", ai_review.status()["last_error"])
-        self.assertEqual(len(dataset.to_review()), 5)  # all still waiting
+
+B11_COLUMNS = [(n, t) for n, t in dataset._COLUMNS if n not in ("ai_reason", "ai_version", "ai_reset")]
+LEGACY = {  # 0.3.0b11 rows: id suffix -> (label, label_source, ai_decision, ai_heard)
+    "1": ("true", "ai", "applied", "Hey Juniper"),
+    "2": ("false", "ai", "applied", "Hey Jennifer"),
+    "3": (None, None, "needs_review", "no audio"),
+    "4": ("true", "human", "skipped", "no audio"),
+    "5": (None, None, "error", None),
+    "6": ("false", "human", "applied", "Hey Juniper"),  # an admin relabelled an AI label
+    "7": (None, None, None, None),
+}
+
+
+def lid(suffix):
+    return f"2026120{suffix}T000000-0000000{suffix}"
 
 
 class MigrationTests(_DataDir, SimpleTestCase):
+    def b11_index(self):
+        path = index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(path))
+        db.execute("CREATE TABLE clips (%s)" % ", ".join(f"{n} {t}" for n, t in B11_COLUMNS))
+        for suffix, (label, source, decision, heard) in LEGACY.items():
+            db.execute("INSERT INTO clips (id, at, word, fired, end_reason, user_turns, replies, auto_label, "
+                       "label, label_source, ai_decision, ai_heard, ai_wake, ai_confidence, ai_at, ai_error) "
+                       "VALUES (?, ?, 'hey_juniper', 1, 'idle', 1, 1, 'likely_true', ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (lid(suffix), f"2026-12-0{suffix}T00:00:00+00:00", label, source, decision, heard,
+                        None if decision in (None, "error") else 0,
+                        None if decision in (None, "error") else 0.97,
+                        None if decision is None else "2026-12-01T00:00:00+00:00",
+                        "boom" if decision == "error" else None))
+        db.commit()
+        db.close()
+        reopen()
+
+    def columns(self):
+        db = sqlite3.connect(str(index_path()))
+        try:
+            return {r[1] for r in db.execute("PRAGMA table_info(clips)")}
+        finally:
+            db.close()
+
     def test_old_index_gets_the_new_columns(self):
-        path = dataset.root() / "index.sqlite3"
+        path = index_path()
         path.parent.mkdir(parents=True)
         db = sqlite3.connect(str(path))
         db.execute("CREATE TABLE clips (id TEXT PRIMARY KEY, at TEXT, auto_label TEXT, label TEXT, "
@@ -249,25 +470,235 @@ class MigrationTests(_DataDir, SimpleTestCase):
                         ("20261101T000000-00000002", "2026-11-02", None)])
         db.commit()
         db.close()
-        dataset._migrated.discard(str(path))
+        reopen()
         rows = {r["id"][-1]: r for r in dataset.rows()}
         self.assertEqual(rows["1"]["label_source"], "human")
         self.assertIsNone(rows["2"]["label_source"])
-        self.assertIn("ai_decision", rows["2"])
+        self.assertIn("ai_version", rows["2"])
         self.assertEqual(dataset.to_review(), ["20261101T000000-00000002"])
+
+    def test_a_fresh_index_has_every_column(self):
+        add_row(CLIP, "2026-11-28T15:44:07+00:00")
+        self.assertEqual(self.columns(), set(dataset.FIELDS))
+
+    def test_old_ai_verdicts_are_dropped_and_human_labels_kept(self):
+        self.b11_index()
+        rows = {r["id"][-1]: r for r in dataset.rows(limit=100)}
+        for suffix in "123":  # AI labels and verdicts: back to "not reviewed yet"
+            r = rows[suffix]
+            self.assertEqual((r["label"], r["label_source"], r["labelled_at"], r["ai_decision"], r["ai_heard"],
+                              r["ai_wake"], r["ai_at"], r["ai_version"], r["ai_reset"]),
+                             (None, None, None, None, None, None, None, None, 1), suffix)
+            self.assertEqual(dataset.folder(r), "unlabelled")  # not the suggestion (likely true)
+        self.assertEqual((rows["4"]["label"], rows["4"]["label_source"], rows["4"]["ai_decision"]),
+                         ("true", "human", "skipped"))
+        self.assertEqual((rows["6"]["label"], rows["6"]["label_source"], rows["6"]["ai_heard"]),
+                         ("false", "human", "Hey Juniper"))
+        self.assertEqual((rows["5"]["ai_decision"], rows["5"]["ai_error"], rows["5"]["ai_reset"]),
+                         ("error", "boom", None))
+        self.assertIsNone(rows["7"]["ai_reset"])
+        self.assertEqual(dataset.folder(rows["7"]), "positive")  # untouched: the suggestion
+        self.assertEqual(dataset.to_review(), [lid(s) for s in "12357"])
+        # Opening it again (another process) changes nothing.
+        reopen()
+        self.assertEqual({r["id"][-1]: r for r in dataset.rows(limit=100)}, rows)
+
+    def test_current_verdicts_survive_reopening(self):
+        self.b11_index()
+        dataset.set_ai_verdict(lid(1), SURE_WAKE, "gpt-realtime-2.1", "true", dataset.AI_APPLIED)
+        dataset.set_ai_verdict(lid(2), dict(SURE_NOT, heard="Hey Jennifer"), "gpt-realtime-2.1", None,
+                               dataset.AI_NEEDS_REVIEW, "close")
+        reopen()
+        self.assertEqual((dataset.get(lid(1))["label"], dataset.get(lid(1))["ai_reset"]), ("true", None))
+        self.assertEqual((dataset.get(lid(2))["ai_decision"], dataset.get(lid(2))["ai_reason"]),
+                         ("needs_review", "close"))
+
+    def test_an_interrupted_migration_changes_nothing(self):
+        self.b11_index()
+        with patch.object(dataset, "_drop_stale_ai", side_effect=RuntimeError("power cut")):
+            with self.assertRaises(RuntimeError):
+                dataset.get(lid(1))
+        self.assertNotIn("ai_version", self.columns())  # the ALTERs were rolled back too
+        db = sqlite3.connect(str(index_path()))
+        self.assertEqual(db.execute("SELECT label FROM clips WHERE id = ?", (lid(1),)).fetchone()[0], "true")
+        db.close()
+        self.assertNotIn(str(index_path()), dataset._migrated)
+        self.assertIsNone(dataset.get(lid(1))["label"])  # the next open finishes it
+        self.assertEqual(dataset.get(lid(1))["ai_reset"], 1)
+
+    def test_two_processes_migrating_at_once(self):
+        self.b11_index()
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def migrate():
+            db = sqlite3.connect(str(index_path()), timeout=10)
+            db.row_factory = sqlite3.Row
+            try:
+                barrier.wait()
+                dataset._migrate(db)
+            except Exception as exc:  # pragma: no cover - the failure being tested for
+                errors.append(exc)
+            finally:
+                db.close()
+
+        threads = [threading.Thread(target=migrate) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.columns(), set(dataset.FIELDS))
+        self.assertEqual(dataset.get(lid(1))["ai_reset"], 1)
+
+    def test_clearing_a_human_label_over_an_old_or_skipped_verdict(self):
+        self.b11_index()
+        # 6: an admin's label over a 0.3.0b11 AI verdict. Clearing it sends the clip back to the AI,
+        # not to "Needs you" on the strength of a verdict that can't be trusted.
+        dataset.set_label(lid(6), None)
+        row = dataset.get(lid(6))
+        self.assertEqual((row["label"], row["ai_decision"], row["ai_heard"], row["ai_reset"]), (None, None, None, 1))
+        # 4: the AI was skipped because an admin labelled it meanwhile.
+        dataset.set_label(lid(4), None)
+        self.assertIsNone(dataset.get(lid(4))["ai_decision"])
+        self.assertIn(lid(4), dataset.to_review())
+        self.assertIn(lid(6), dataset.to_review())
+
+    def test_an_older_release_after_a_rollback(self):
+        add_row(CLIP, "2026-11-28T15:44:07+00:00")
+        add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00")
+        add_row("20261129T072241-e0249937", "2026-11-29T07:22:41+00:00")
+        dataset.set_ai_error(CLIP, "boom", "gpt-realtime-2.1")  # a 0.3.0b12 error
+        v1_verdict("20261129T052603-4de12bee", "false")
+        v1_verdict("20261129T072241-e0249937", "false")
+        reopen()
+        self.assertEqual(dataset.get("20261129T052603-4de12bee")["ai_reset"], 1)
+        # Rolled back to 0.3.0b11, which reviews the clips waiting for it.
+        b11_verdict(CLIP)
+        b11_verdict("20261129T052603-4de12bee")
+        b11_error("20261129T072241-e0249937")
+        row = dataset.get(CLIP)
+        self.assertEqual((row["label"], row["ai_version"]), ("false", None))
+        # Upgraded again: the next process drops what 0.3.0b11 wrote.
+        reopen()
+        for clip_id in (CLIP, "20261129T052603-4de12bee"):
+            row = dataset.get(clip_id)
+            self.assertEqual((row["label"], row["ai_decision"], row["ai_reset"]), (None, None, 1), clip_id)
+        row = dataset.get("20261129T072241-e0249937")
+        self.assertEqual((row["ai_decision"], row["ai_reset"]), ("error", 1))
+        self.assertEqual(dataset.folder(row), "unlabelled")
+        self.assertEqual(len(dataset.to_review()), 3)
+
+    def test_nothing_waiting_for_a_review_looks_current(self):
+        """No clip an older release would review carries AI_VERSION (it would look trusted after)."""
+        self.b11_index()
+        a, b, c = lid(1), lid(2), lid(7)
+
+        def check(step):
+            for clip_id in dataset.to_review():
+                self.assertIsNone(dataset.get(clip_id)["ai_version"], (step, clip_id))
+
+        check("migrated")
+        steps = [
+            ("verdict", lambda: dataset.set_ai_verdict(a, SURE_WAKE, "m", "true", dataset.AI_APPLIED)),
+            ("needs", lambda: dataset.set_ai_verdict(b, SURE_NOT, "m", None, dataset.AI_NEEDS_REVIEW, "detector")),
+            ("error", lambda: dataset.set_ai_error(c, "boom", "m")),
+            ("human", lambda: dataset.set_label(a, "false")),
+            ("clear v2", lambda: dataset.set_label(a, None)),
+            ("human 2", lambda: dataset.set_label(b, "true")),
+            ("skipped", lambda: dataset.set_ai_verdict(b, SURE_WAKE, "m", "true", dataset.AI_APPLIED)),
+            ("clear skipped", lambda: dataset.set_label(b, None)),
+            ("reopen", reopen),
+        ]
+        for name, step in steps:
+            step()
+            check(name)
+
+
+class ExportTests(_DataDir, SimpleTestCase):
+    """A clip whose old AI verdict was dropped stays out of positive/ and negative/ until labelled."""
+
+    def setUp(self):
+        super().setUp()
+        self.ids = [f"2026112{i}T000000-aaaaaaa{i}" for i in range(5)]
+        for i, clip_id in enumerate(self.ids):
+            add_row(clip_id, f"2026-11-2{i}T00:00:00+00:00", fired=1, end_reason="idle", user_turns=1, replies=1)
+            v1_verdict(clip_id, "false")
+        reopen()
+
+    def files(self):
+        zf = zipfile.ZipFile(io.BytesIO(b"".join(dataset.zip_stream())))
+        return {m["id"]: m["file"].split("/")[0]
+                for m in map(json.loads, zf.read("metadata.jsonl").decode().splitlines())}
+
+    def test_folders_after_a_reset(self):
+        a, b, c, d, e = self.ids
+        self.assertEqual(dataset.get(a)["auto_label"], dataset.LIKELY_TRUE)
+        dataset.set_label(a, "true")  # reset -> human
+        dataset.set_label(b, "true")
+        dataset.set_label(b, None)  # reset -> human -> Clear
+        dataset.set_ai_error(c, "boom", "m")  # reset -> error
+        dataset.set_ai_verdict(d, SURE_NOT, "m", "false", dataset.AI_APPLIED)  # reset -> AI label
+        dataset.set_ai_verdict(e, SURE_NOT, "m", None, dataset.AI_NEEDS_REVIEW, "detector")  # reset -> Needs you
+        self.assertEqual(self.files(), {a: "positive", b: "unlabelled", c: "unlabelled", d: "negative",
+                                        e: "unlabelled"})
+        self.assertEqual((dataset.get(d)["ai_reset"], dataset.get(e)["ai_reset"]), (None, None))
+        self.assertEqual(dataset.get(a)["ai_reset"], 1)  # a human label doesn't touch it
+
+
+class VotingVerdictTests(_DataDir, SimpleTestCase):
+    def test_the_realtime_models_verdicts_are_dropped_too(self):
+        """Version 2 (three realtime answers, never released) is older than speech to text."""
+        add_row(CLIP, "2026-11-28T15:44:07+00:00", fired=1, end_reason="idle", user_turns=1, replies=1)
+        add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00")
+        dataset.set_ai_verdict(CLIP, SURE_NOT, "gpt-realtime-2.1", "false", dataset.AI_APPLIED)
+        dataset.set_label("20261129T052603-4de12bee", "true")
+        raw("UPDATE clips SET ai_version = 2")
+        reopen()
+        row = dataset.get(CLIP)
+        self.assertEqual((row["label"], row["ai_decision"], row["ai_reset"]), (None, None, 1))
+        row = dataset.get("20261129T052603-4de12bee")
+        self.assertEqual((row["label"], row["label_source"]), ("true", "human"))
+
+
+class TimeTests(SimpleTestCase):
+    def test_zone_notes(self):
+        winter = datetime.fromisoformat("2026-12-04T19:35:00+00:00")
+        summer = datetime.fromisoformat("2026-07-04T19:35:00+00:00")
+        for zone, at, want in (
+            ("America/Los_Angeles", winter, "Times are PST (UTC-8)."),
+            ("America/Los_Angeles", summer, "Times are PDT (UTC-7)."),
+            ("America/Phoenix", winter, "Times are MST (UTC-7)."),
+            ("UTC", winter, "Times are UTC."),
+            ("America/Sao_Paulo", winter, "Times are UTC-3."),  # its abbreviation is "-03"
+            ("Asia/Kolkata", winter, "Times are IST (UTC+5:30)."),
+        ):
+            self.assertEqual(views.tz_note(ZoneInfo(zone), at), want, zone)
+
+    def test_the_hubs_zone_else_the_sites(self):
+        hub_zone(self, "America/Phoenix")
+        self.assertEqual(str(views._tz()), "America/Phoenix")
+        hub_zone(self, None)
+        from django.utils import timezone as dj_timezone
+
+        self.assertEqual(views._tz(), dj_timezone.get_default_timezone())
 
 
 class AiReviewPageTests(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
+        hub_zone(self, "America/Los_Angeles")
         self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         add_row("20261127T224449-67a682f5", "2026-11-27T22:44:49+00:00", fired=1)
         add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00", fired=1)
         add_row("20261129T072241-e0249937", "2026-11-29T07:22:41+00:00")
-        dataset.set_ai_verdict("20261127T224449-67a682f5", SURE_WAKE, "gpt-realtime-2.1", "true", "applied")
+        dataset.set_ai_verdict("20261127T224449-67a682f5", SURE_WAKE, ai_review.MODEL, "true", "applied")
         dataset.set_ai_verdict("20261129T052603-4de12bee",
-                               {"wake": False, "confidence": 0.4, "heard": "garbled movie audio",
-                                "intelligible": False}, "gpt-realtime-2.1", None, "needs_review")
+                               {"wake": False, "confidence": None, "heard": "", "intelligible": False},
+                               ai_review.MODEL, None, "needs_review", "no_words")
+        p = patch.object(config, "speech_key", return_value="k")
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_admin_only(self):
         self.client.force_login(User.objects.create_user("dash", password="pw"))
@@ -288,19 +719,32 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertTrue(resp["Location"].endswith("?label=needs_review"))
         with patch.object(ai_review, "start", return_value="no_key"):
             resp = self.client.post(reverse("voice_dataset_ai_review"))
-        self.assertContains(self.client.get(resp["Location"]), "Set the Azure OpenAI API key")
+        self.assertContains(self.client.get(resp["Location"]), "Set the Azure Speech key in the Voice settings first.")
         data = self.client.get(reverse("voice_dataset_ai_review_json")).json()
         self.assertEqual((data["running"], data["pending"]), (False, 1))
+
+    def test_no_key_disables_the_button(self):
+        self.client.force_login(self.admin)
+        body = self.client.get(reverse("voice_dataset")).content.decode()
+        self.assertNotIn("Set the Azure Speech key in the Voice settings to use this.", body)
+        self.assertNotRegex(body, r'id="vd-ai-btn" disabled')
+        with patch.object(config, "speech_key", return_value=""):
+            body = self.client.get(reverse("voice_dataset")).content.decode()
+        self.assertIn("Set the Azure Speech key in the Voice settings to use this.", body)
+        self.assertRegex(body, r'id="vd-ai-btn" disabled')
 
     def test_badges_and_filters(self):
         self.client.force_login(self.admin)
         page = self.client.get(reverse("voice_dataset"))
         self.assertContains(page, "Review with AI")
         self.assertContains(page, "1 unlabelled clip not reviewed yet")
+        self.assertContains(page, "once to Azure Speech (speech to text)")
+        self.assertContains(page, "says “Hey Jarvis” word for word")  # the configured wake word
         self.assertContains(page, 'class="vd-badge ai"', count=1)
         self.assertContains(page, 'class="vd-badge you"', count=1)
-        self.assertContains(page, "97%: “Hey Juniper, what&#x27;s the weather?”")
-        self.assertContains(page, "no wake), 40%: “garbled movie audio”")
+        self.assertContains(page, ">AI: “Hey Juniper, what&#x27;s the weather?”<")  # no percentage
+        self.assertContains(page, ">AI (no wake): no words<")
+        self.assertNotContains(page, "71%")
         page = self.client.get(reverse("voice_dataset") + "?label=needs_review")
         self.assertContains(page, "4de12bee")
         self.assertNotContains(page, "67a682f5")
@@ -308,17 +752,51 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertContains(page, "67a682f5")
         self.assertNotContains(page, "4de12bee")
 
-    def test_export_has_label_source(self):
-        import io
-        import zipfile
-
-        dataset.set_label("20261129T072241-e0249937", "false")
+    def test_reasons(self):
+        rows = [  # (ai_wake, reason, extra fields) -> the line under "Needs you"
+            (False, "close", {}, "Close to “Hey Jarvis” – listen to check."),
+            (False, "detector", {"score": 0.95}, "AI heard no wake word, but the score was high."),
+            (False, "detector", {"fired": 1, "user_turns": 2}, "AI heard no wake word, but a conversation followed."),
+            (True, "quiet", {}, "AI heard the wake word, but the clip is very quiet."),
+            (False, "no_words", {}, "AI heard no words, but the clip has sound."),
+        ]
+        for i, (wake, reason, fields, _) in enumerate(rows):
+            clip_id = f"2026120{i}T000000-bbbbbbb{i}"
+            add_row(clip_id, f"2026-12-0{i}T00:00:00+00:00", **fields)
+            dataset.set_ai_verdict(clip_id, dict(SURE_WAKE, wake=wake), ai_review.MODEL, None,
+                                   dataset.AI_NEEDS_REVIEW, reason)
         self.client.force_login(self.admin)
-        resp = self.client.get(reverse("voice_dataset_zip"))
-        zf = zipfile.ZipFile(io.BytesIO(b"".join(resp.streaming_content)))
-        meta = {m["id"]: m for m in map(json.loads, zf.read("metadata.jsonl").decode().splitlines())}
-        self.assertEqual(meta["20261127T224449-67a682f5"]["label_source"], "ai")
-        self.assertEqual(meta["20261127T224449-67a682f5"]["file"], "positive/20261127T224449-67a682f5.wav")
-        self.assertEqual(meta["20261129T072241-e0249937"]["label_source"], "human")
-        self.assertIsNone(meta["20261129T052603-4de12bee"]["label_source"])
-        self.assertEqual(meta["20261129T052603-4de12bee"]["ai_decision"], "needs_review")
+        body = self.client.get(reverse("voice_dataset")).content.decode()
+        for _, reason, _, text in rows:
+            self.assertIn(f'<span class="vd-reason">{escape(text)}</span>', body, reason)
+        # Labelled clips show no reason, and neither do verdicts that aren't "Needs you".
+        self.assertEqual(body.count('class="vd-reason"'), len(rows) + 1)  # + 4de12bee (no_words)
+        dataset.set_label("20261200T000000-bbbbbbb0", "true")
+        body = self.client.get(reverse("voice_dataset")).content.decode()
+        self.assertEqual(body.count('class="vd-reason"'), len(rows))
+
+    def test_a_dropped_verdict_shows_no_ai_line(self):
+        v1_verdict("20261129T072241-e0249937", "false")
+        reopen()
+        self.client.force_login(self.admin)
+        body = self.client.get(reverse("voice_dataset")).content.decode()
+        row = body[body.index('id="c-20261129T072241-e0249937"'):]
+        row = row[:row.index("</tr>")]
+        self.assertNotIn("vd-heard", row)
+        self.assertNotIn("vd-badge", row)
+        self.assertNotIn("Hey Jennifer", row)
+
+    def test_times_in_the_hubs_zone(self):
+        add_row("20261201T032028-aac0ae3d", "2026-12-01T03:20:28+00:00", fired=1)
+        add_row("20260701T032028-cccccccc", "2026-07-01T03:20:28+00:00", fired=1)
+        self.client.force_login(self.admin)
+        page = self.client.get(reverse("voice_dataset"))
+        self.assertContains(page, "Times are PST (UTC-8).")
+        self.assertContains(page, "Nov 30, 7:20:28 PM<br>")  # the Nov 30 clip, not 8:20:28 PM
+        self.assertContains(page, "Jun 30, 8:20:28 PM PDT<br>")  # a summer clip says so
+        hub_zone(self, "America/Phoenix")
+        page = self.client.get(reverse("voice_dataset"))
+        self.assertContains(page, "Times are MST (UTC-7).")
+        self.assertContains(page, "Nov 30, 8:20:28 PM<br>")
+        status = self.client.get(reverse("voice_status_json")).json()
+        self.assertEqual(status["tz_note"], "Times are MST (UTC-7).")
