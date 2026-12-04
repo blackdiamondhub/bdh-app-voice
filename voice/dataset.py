@@ -84,7 +84,10 @@ AI_SKIPPED = "skipped"  # an admin labelled the clip while it was being reviewed
 # with sound and labelled near misses such as "Hey Jennifer" false wakes.
 # 2 (unreleased): several realtime-model asks per clip with a vote.
 # 3: one speech-to-text transcription per clip (voice.ai_review).
-AI_VERSION = 3
+# 4: the recognizer's other guesses under "no speech" are read (3 failed those clips), and a
+#    clip with no words that woke the assistant or scored 50 % or more is never a false wake
+#    however quiet it is (3 labelled quiet ones false).
+AI_VERSION = 4
 
 # ai_reason values: why the AI left a clip for a human (voice.ai_review.decide).
 AI_REASONS = ("close", "detector", "quiet", "no_words")

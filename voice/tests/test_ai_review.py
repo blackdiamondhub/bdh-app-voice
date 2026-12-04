@@ -83,7 +83,6 @@ SHAPELESS = [
     # Words the labeller would miss if only some fields were checked.
     {"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "...", "Confidence": 0.5}]},
     {"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey juniper"}]},
-    {"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "Hey Juniper"}]},
     {"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
     {"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
     {"RecognitionStatus": "Success", "NBest": [{"Display": "Hey Juniper", "Lexical": 7}]},
@@ -117,24 +116,102 @@ RULE_TABLE = [
      ("7.", None)),
     ({"RecognitionStatus": "Success", "DisplayText": "Jünípér", "NBest": [{"Display": "Jünípér"}]},
      ("Jünípér", None)),  # letters in any script are words
-    # errors: words under a no-speech status, anywhere
+    # errors: words in the transcript (DisplayText, best entry) under a no-speech status
     ({"RecognitionStatus": "NoMatch", "DisplayText": "hey"}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey"}]}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "ITN": "7"}]}, None),
     ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey"}]}, None),
-    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "hey"}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "hey"}, {"Display": "hey"}]}, None),
+    # other guesses after the best entry are not the transcript (the live service sends them)
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "hey"}]}, ("", None)),
+    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi"}, {"Display": ""}]}, ("Hi", None)),
     # errors: fields that disagree
     ({"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "..."}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "...", "NBest": [{"Display": "Hey Juniper"}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "Lexical": ""}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "ITN": "-"}]}, None),
-    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi"}, {"Display": ""}]}, None),
     ({"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hi"}]}, None),
-    # errors: a field of the wrong type, or no transcript
+    # errors: a field of the wrong type in any entry, or no transcript
     ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi", "MaskedITN": None}]}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Lexical": 0}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": ""}, {"Display": 7}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": ""}, {"Display": "hey",
+                                                                                 "Confidence": "low"}]}, None),
     ({"RecognitionStatus": "Success"}, None),
 ]
+
+# Results the live service sent for MI clips (F0, en-US, detailed, phrase list "Hey Juniper"/"Juniper").
+# Ids are shortened; the other guesses of clips with conversation in them are replaced by neutral words.
+# Each is (body, transcript, other guesses). Every one of them must parse: the protocol rules are checked
+# against these, not against what the docs might suggest.
+LIVE = [
+    # 20261201T022121-c5dec8ce: no speech, two other guesses (b12 failed it: "InitialSilenceTimeout with words")
+    ({"Id": "04315d7a", "RecognitionStatus": "InitialSilenceTimeout", "Offset": 0, "Duration": 29600000,
+      "Channel": 0, "DisplayText": "", "NBest": [
+          {"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""},
+          {"Confidence": 0.09538146, "Lexical": "hey cortana", "ITN": "hey cortana", "MaskedITN": "",
+           "Display": "hey cortana"},
+          {"Confidence": 0.043514717, "Lexical": "hey", "ITN": "hey", "MaskedITN": "", "Display": "hey"}]},
+     "", ("hey cortana", "hey")),
+    # 20261202T033409-bf2bded2 and 20261203T154044-9087b304: four one-word guesses
+    ({"Id": "1df3ce84", "RecognitionStatus": "InitialSilenceTimeout", "Offset": 0, "Duration": 29600000,
+      "Channel": 0, "DisplayText": "", "NBest": [
+          {"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""},
+          {"Confidence": 0.04148208, "Lexical": "ok", "ITN": "ok", "MaskedITN": "", "Display": "OK"},
+          {"Confidence": 0.041543256, "Lexical": "the", "ITN": "the", "MaskedITN": "", "Display": "the"},
+          {"Confidence": 0.041537955, "Lexical": "m", "ITN": "m", "MaskedITN": "", "Display": "m"},
+          {"Confidence": 0.041807868, "Lexical": "hey", "ITN": "hey", "MaskedITN": "", "Display": "hey"}]},
+     "", ("OK", "the", "m", "hey")),
+    # 20261204T021636-fbd71586: four multi-word guesses (redacted)
+    ({"Id": "7d165063", "RecognitionStatus": "InitialSilenceTimeout", "Offset": 0, "Duration": 29600000,
+      "Channel": 0, "DisplayText": "", "NBest": [
+          {"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""},
+          {"Confidence": 0.0958706, "Lexical": "blue paper cup", "ITN": "blue paper cup", "MaskedITN": "",
+           "Display": "blue paper cup"},
+          {"Confidence": 0.10065998, "Lexical": "new paper cup", "ITN": "new paper cup", "MaskedITN": "",
+           "Display": "new paper cup"},
+          {"Confidence": 0.08075364, "Lexical": "new paper cups", "ITN": "new paper cups", "MaskedITN": "",
+           "Display": "new paper cups"},
+          {"Confidence": 0.0832865, "Lexical": "blue paper cups", "ITN": "blue paper cups", "MaskedITN": "",
+           "Display": "blue paper cups"}]},
+     "", ("blue paper cup", "new paper cup", "new paper cups", "blue paper cups")),
+    # 20261201T020032-f382dc8f (and 12 more): no speech, no other guesses
+    ({"Id": "6fa6aa01", "RecognitionStatus": "InitialSilenceTimeout", "Offset": 0, "Duration": 29600000,
+      "Channel": 0, "DisplayText": "",
+      "NBest": [{"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""}]},
+     "", ()),
+    # 20261201T032028-aac0ae3d: the wake phrase, and one other guess
+    ({"Id": "52d6aa02", "RecognitionStatus": "Success", "Offset": 1500000, "Duration": 9200000, "Channel": 0,
+      "DisplayText": "Hey, Juniper.", "NBest": [
+          {"Confidence": 0.71444356, "Lexical": "hey juniper", "ITN": "hey juniper", "MaskedITN": "",
+           "Display": "Hey, Juniper."},
+          {"Confidence": 0.491, "Lexical": "hey juniper hey", "ITN": "Hey Juniper hey", "MaskedITN": "",
+           "Display": "Hey Juniper hey"}]},
+     "Hey, Juniper.", ("Hey Juniper hey",)),
+    # 20261201T030250-a0cf7bf6: other words, four other guesses
+    ({"Id": "52d6aa03", "RecognitionStatus": "Success", "Offset": 2000000, "Duration": 8000000, "Channel": 0,
+      "DisplayText": "30 outside.", "NBest": [
+          {"Confidence": 0.07912228, "Lexical": "thirty outside", "ITN": "30 outside", "MaskedITN": "",
+           "Display": "30 outside."},
+          {"Confidence": 0.074, "Lexical": "thirty nine", "ITN": "39", "MaskedITN": "", "Display": "39"},
+          {"Confidence": 0.081, "Lexical": "thirty eight outside", "ITN": "38 outside", "MaskedITN": "",
+           "Display": "38 outside"},
+          {"Confidence": 0.066, "Lexical": "thirty one time", "ITN": "31 time", "MaskedITN": "",
+           "Display": "31 time"},
+          {"Confidence": 0.08, "Lexical": "thirty on time", "ITN": "30 on time", "MaskedITN": "",
+           "Display": "30 on time"}]},
+     "30 outside.", ("39", "38 outside", "31 time", "30 on time")),
+    # 20261204T021700-18de45fd: a near miss
+    ({"Id": "52d6aa04", "RecognitionStatus": "Success", "Offset": 1000000, "Duration": 9000000, "Channel": 0,
+      "DisplayText": "Hey, Jupiter.", "NBest": [
+          {"Confidence": 0.8518784, "Lexical": "hey jupiter", "ITN": "hey jupiter", "MaskedITN": "",
+           "Display": "Hey, Jupiter."},
+          {"Confidence": 0.582, "Lexical": "hey jupiter and", "ITN": "hey jupiter and", "MaskedITN": "",
+           "Display": "hey jupiter and"}]},
+     "Hey, Jupiter.", ("hey jupiter and",)),
+]
+END_OF_DICTATION = {"Id": "5c4903e2", "RecognitionStatus": "EndOfDictation", "Offset": 30000000, "Duration": 0,
+                    "Channel": 0}
 
 
 def answers(script):
@@ -396,7 +473,31 @@ class DecideTests(SimpleTestCase):
     def test_false_wakes(self):
         self.assertEqual(self.decide("30 outside.", score=0.6), ("false", None))
         self.assertEqual(self.decide("Can you pass the salt?", fired=True, user_turns=0), ("false", None))
-        self.assertEqual(self.decide("", loud=False, score=0.5), ("false", None))  # near silence
+        self.assertEqual(self.decide("", loud=False, score=0.49), ("false", None))  # near silence, nothing for it
+        self.assertEqual(self.decide("", loud=False, score=0.5), (None, ai_review.NO_WORDS))
+
+    def test_no_words_in_a_quiet_clip_that_woke_the_assistant(self):
+        """f382dc8f: score 0.70, woke the assistant, nothing heard in a quiet clip: b12 labelled it false."""
+        for loud in (True, False):
+            self.assertEqual(self.decide("", loud=loud, fired=True, score=0.704, user_turns=0),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=True, score=0.3, user_turns=None),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=0.3, user_turns=1),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=None), (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=0.49, user_turns=0), ("false", None), loud)
+
+    def test_an_other_guess_that_is_the_wake_word_keeps_a_clip_from_a_negative(self):
+        for alternates in (("Hey Juniper",), ("hey", "hey jennifer"), ("Hey Junebug",)):
+            self.assertEqual(self.decide("", score=0.3, alternates=alternates), (None, ai_review.CLOSE), alternates)
+            self.assertEqual(self.decide("Thirty outside.", score=0.3, alternates=alternates),
+                             (None, ai_review.CLOSE), alternates)
+        for alternates in ((), ("hey cortana", "hey"), ("OK", "the", "m", "hey"), ("39", "38 outside")):
+            self.assertEqual(self.decide("", score=0.3, alternates=alternates), ("false", None), alternates)
+            self.assertEqual(self.decide("Thirty outside.", score=0.3, alternates=alternates), ("false", None))
+        # A true wake stays one, whatever the other guesses.
+        self.assertEqual(self.decide("Hey, Juniper.", alternates=("hey cortana",)), ("true", None))
 
     def test_other_wake_words(self):
         self.assertEqual(ai_review.decide("Hey Jarvis.", phrase="Hey Jarvis", loud=True), ("true", None))
@@ -430,6 +531,18 @@ class ProtocolTests(SimpleTestCase):
         wav = wav or clips.wav_bytes(LOUD)
         out = asyncio.run(ai_review.transcribe(wav, "s3cret", "westus3", hints, speech))
         return out, speech.calls[0]
+
+    def test_every_recorded_live_result_parses(self):
+        """The protocol rules hold for what the service really sends, other guesses and all."""
+        for body, text, alternates in LIVE:
+            with self.subTest(body["Id"]):
+                parsed = ai_review._phrase(json.dumps(body))
+                self.assertEqual((parsed[0], parsed.alternates), (text, alternates))
+                if text:
+                    self.assertEqual(parsed[1], body["NBest"][0]["Confidence"])
+                turn = Raw((TURN_START, phrase_msg(body), phrase_msg(END_OF_DICTATION), TURN_END))
+                out = self.call(turn)[0]
+                self.assertEqual((out[0], out.alternates), (text, alternates))
 
     def test_what_is_sent(self):
         wav = clips.wav_bytes(LOUD)
@@ -612,6 +725,40 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         r = dataset.get(clip_id)
         return r["label"], r["label_source"], r["ai_decision"], r["ai_reason"]
 
+    def live(self, n):
+        """The n-th recorded live result, as a whole turn."""
+        return Raw((TURN_START, phrase_msg(LIVE[n][0]), phrase_msg(END_OF_DICTATION), TURN_END))
+
+    def test_the_clips_b12_failed_are_reviewed(self):
+        """c5dec8ce, bf2bded2, 9087b304, fbd71586: "no speech" with other guesses was an error in b12."""
+        cases = [  # (fields, recorded result, what follows)
+            ({"score": 0.684, "fired": 1, "user_turns": 0}, 0, (None, None, "needs_review", ai_review.NO_WORDS)),
+            ({"score": 0.616, "fired": 1, "user_turns": 0}, 1, (None, None, "needs_review", ai_review.NO_WORDS)),
+            ({"score": 0.307, "fired": 0}, 1, ("false", "ai", "applied", None)),
+            ({"score": 0.734, "fired": 1, "user_turns": 2}, 2, (None, None, "needs_review", ai_review.DETECTOR)),
+        ]
+        for i, (fields, n, want) in enumerate(cases):
+            clip_id = self.clip(f"2026112{i}T000000-0000000{i}", **fields)
+            decision, speech = self.review(self.live(n), clip_id=clip_id)
+            self.assertEqual((self.row(clip_id), len(speech.calls)), (want, 1), clip_id)
+            self.assertEqual(dataset.get(clip_id)["ai_heard"], "")
+
+    def test_a_quiet_clip_with_no_words_that_woke_the_assistant(self):
+        """f382dc8f: score 0.704, fired, nobody spoke after, a quiet clip Speech heard nothing in.
+        b12 labelled it false (its no-words check only looked at loud clips)."""
+        self.clip(CLIP, QUIET, score=0.704, fired=1, user_turns=0)
+        self.review(self.live(3))
+        self.assertEqual(self.row(), (None, None, "needs_review", ai_review.NO_WORDS))
+        self.assertEqual(dataset.folder(dataset.get(CLIP)), "unlabelled")
+
+    def test_an_other_guess_of_the_wake_word_is_never_a_negative(self):
+        guess = dict(LIVE[0][0], NBest=LIVE[0][0]["NBest"][:1] + [
+            {"Confidence": 0.05, "Lexical": "hey juniper", "ITN": "hey juniper", "MaskedITN": "",
+             "Display": "hey juniper"}])
+        self.clip(CLIP, score=0.3)
+        self.review(Raw((TURN_START, phrase_msg(guess), phrase_msg(END_OF_DICTATION), TURN_END)))
+        self.assertEqual(self.row(), (None, None, "needs_review", ai_review.CLOSE))
+
     def test_a_wake(self):
         """aac0ae3d: a clear "Hey Juniper" that the realtime model called "no audio"."""
         self.clip(CLIP, fired=1, score=0.974, user_turns=2)
@@ -642,7 +789,7 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(self.row(woke), (None, None, "needs_review", ai_review.NO_WORDS))
 
     def test_a_silent_clip_is_a_false_wake(self):
-        self.clip(CLIP, SILENT, score=0.5)
+        self.clip(CLIP, SILENT, score=0.4)
         self.review("")
         self.assertEqual(self.row(), ("false", "ai", "applied", None))
 
@@ -1024,6 +1171,27 @@ class MigrationTests(_DataDir, SimpleTestCase):
         self.assertIn(lid(4), dataset.to_review())
         self.assertIn(lid(6), dataset.to_review())
 
+    def test_b12_verdicts_are_redone(self):
+        """0.3.0b12 (AI_VERSION 3) labelled f382dc8f false: its verdicts go, human labels stay."""
+        ai, needs, human = "20261201T020032-f382dc8f", "20261201T025258-84d01a5b", "20261204T021700-18de45fd"
+        for clip_id in (ai, needs, human):
+            add_row(clip_id, "2026-12-01T02:00:32+00:00", fired=1, score=0.7)
+        with patch.object(dataset, "AI_VERSION", 3):
+            dataset.set_ai_verdict(ai, dict(SURE_NOT, heard="", intelligible=False), ai_review.MODEL, "false",
+                                   dataset.AI_APPLIED)
+            dataset.set_ai_verdict(needs, SURE_NOT, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "detector")
+            dataset.set_label(human, "false")
+            dataset.set_ai_verdict(human, SURE_NOT, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
+        self.assertEqual(dataset.get(ai)["label"], "false")
+        reopen()
+        for clip_id in (ai, needs):
+            r = dataset.get(clip_id)
+            self.assertEqual((r["label"], r["label_source"], r["ai_decision"], r["ai_version"], r["ai_reset"]),
+                             (None, None, None, None, 1), clip_id)
+        r = dataset.get(human)
+        self.assertEqual((r["label"], r["label_source"]), ("false", "human"))
+        self.assertEqual(sorted(dataset.to_review()), sorted([ai, needs]))
+
     def test_an_older_release_after_a_rollback(self):
         add_row(CLIP, "2026-11-28T15:44:07+00:00")
         add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00")
@@ -1294,7 +1462,10 @@ class AiReviewPageTests(_DataDir, TestCase):
             (False, "detector", {"score": 0.95}, "AI heard no wake word, but the score was high."),
             (False, "detector", {"fired": 1, "user_turns": 2}, "AI heard no wake word, but a conversation followed."),
             (True, "quiet", {}, "AI heard the wake word, but the clip is very quiet."),
-            (False, "no_words", {}, "AI heard no words, but the clip has sound."),
+            (False, "no_words", {"score": 0.6}, "AI heard no words, but the score was 60%."),
+            (False, "no_words", {"score": 0.704, "fired": 1, "user_turns": 0},
+             "AI heard no words, but the clip woke the assistant."),
+            (False, "no_words", {"score": 0.3, "user_turns": 1}, "AI heard no words, but a conversation followed."),
         ]
         for i, (wake, reason, fields, _) in enumerate(rows):
             clip_id = f"2026120{i}T000000-bbbbbbb{i}"

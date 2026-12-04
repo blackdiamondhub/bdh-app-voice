@@ -162,8 +162,15 @@ def reason_text(row):
         return ("AI heard no wake word, but a conversation followed."
                 if row.get("fired") and (row.get("user_turns") or 0) >= 1
                 else "AI heard no wake word, but the score was high.")
+    if reason == "no_words":  # why no words isn't enough for a false wake
+        if row.get("fired"):
+            return "AI heard no words, but the clip woke the assistant."
+        if (row.get("user_turns") or 0) >= 1:
+            return "AI heard no words, but a conversation followed."
+        if row.get("score") is not None:
+            return f"AI heard no words, but the score was {round(row['score'] * 100)}%."
+        return "AI heard no words."
     return {
-        "no_words": "AI heard no words, but the clip has sound.",
         "quiet": "AI heard the wake word, but the clip is very quiet.",
     }.get(reason, "")
 

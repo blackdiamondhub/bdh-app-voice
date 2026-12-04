@@ -13,9 +13,10 @@ with a reason (:data:`dataset.AI_REASONS`):
 - a word close to the wake word ("Hey Jennifer", "Hey Jupiter"), or a greeting and
   a word that starts like it ("Hey Junebug"): Needs you;
 - no wake phrase, but the detector was sure or a conversation followed: Needs you;
-- no words at all in a clip with sound: Needs you, unless the detector scored
-  it under 50 %, it didn't wake and nobody spoke (then a false wake);
-- otherwise: a false wake.
+- no words at all (in a loud or a very quiet clip): Needs you, unless the detector
+  scored it under 50 %, it didn't wake and nobody spoke (then a false wake);
+- otherwise a false wake, unless one of the recognizer's other guesses says or is
+  close to the wake phrase (then Needs you).
 
 A label an admin set is never overwritten. Only an admin starts a review
 (Settings → Wake-word clips); clips are from admin stays and between stays
@@ -133,12 +134,13 @@ def sounds_close(heard, phrase):
     return False
 
 
-def decide(heard, *, phrase, loud, fired=False, score=None, user_turns=None):
+def decide(heard, *, phrase, loud, fired=False, score=None, user_turns=None, alternates=()):
     """A clip's transcript: ``(label, None)`` to label it, or ``(None, reason)`` for an admin.
 
     ``loud``: the clip's loudest 100 ms reaches :data:`LOUD_DBFS`. ``fired``:
     it woke the assistant, ``user_turns``: what was said after, ``score``: the
-    detector's peak score.
+    detector's peak score. ``alternates``: the recognizer's other guesses; one
+    that says or is close to the wake phrase keeps the clip from a negative label.
     """
     if says(heard, phrase):
         return ("true", None) if loud else (None, QUIET)
@@ -146,9 +148,11 @@ def decide(heard, *, phrase, loud, fired=False, score=None, user_turns=None):
         return None, CLOSE  # "Hey Jennifer" is probably a real wake misheard
     if (fired and (user_turns or 0) >= 1) or (score is not None and score >= HIGH_SCORE):
         return None, DETECTOR
-    if loud and not words(heard) and not (score is not None and score < LOW_SCORE and not fired
-                                          and not user_turns):
-        return None, NO_WORDS  # sound but no words: not proof of a false wake unless all else says so
+    if not words(heard) and not (score is not None and score < LOW_SCORE and not fired and not user_turns):
+        # No words, loud or quiet: not proof of a false wake unless all else says so.
+        return None, NO_WORDS
+    if any(says(a, phrase) or sounds_close(a, phrase) for a in alternates):
+        return None, CLOSE  # the recognizer's second guess was the wake word
     return "false", None
 
 
@@ -219,18 +223,34 @@ def _unreadable(why):
     return ReviewError(f"Azure Speech sent an unreadable result ({why})")
 
 
+class Transcript(tuple):
+    """``(text, confidence)``, and ``alternates``: the recognizer's other guesses (texts with words).
+
+    Speech sends its best result first in NBest and lower-confidence guesses after it, also
+    under ``InitialSilenceTimeout`` (where the best is empty: it decided nobody spoke). The
+    guesses are never the transcript; :func:`decide` only uses them to keep a near miss
+    from becoming a negative label."""
+
+    def __new__(cls, text, confidence, alternates=()):
+        self = super().__new__(cls, (text, confidence))
+        self.alternates = tuple(alternates)
+        return self
+
+
 def _phrase(body):
-    """``(text, confidence)`` of a speech.phrase body, or None for the end-of-audio marker;
+    """A :class:`Transcript` of a speech.phrase body, or None for the end-of-audio marker;
     ReviewError unless it is a well-formed result.
 
-    The rule is total. A result is "no words" ("", None) only if its status is ``NoMatch``
-    or ``InitialSilenceTimeout``, or ``Success``, and no transcript field anywhere in it
-    (``DisplayText``, and each NBest entry's ``Display``, ``Lexical``, ``ITN``, ``MaskedITN``)
-    has a letter or digit. A ``Success`` with words needs every one of those fields to have
-    words too (``MaskedITN`` excepted: the service sends it empty). Anything else (words
-    under a no-match status, fields that disagree, a missing or wrong-typed field) is an
-    error: with this undocumented protocol, an answer the client doesn't fully understand
-    must fail the call, not become a label.
+    The rule is total, and checked against what the service really sends. The transcript
+    is ``DisplayText`` and the best NBest entry (the first: ``Display``, ``Lexical``,
+    ``ITN``, ``MaskedITN``); the entries after it are other guesses. A result is "no
+    words" ("") only if its status is ``NoMatch`` or ``InitialSilenceTimeout``, or
+    ``Success``, and no transcript field has a letter or digit. A ``Success`` with words
+    needs words in all of them (``MaskedITN`` excepted: the service sends it empty).
+    Anything else (words in the transcript under a no-match status, transcript fields that
+    disagree, a missing or wrong-typed field anywhere) is an error: with this undocumented
+    protocol, an answer the client doesn't fully understand must fail the call, not become
+    a label.
     """
     try:
         result = json.loads(body)
@@ -246,22 +266,25 @@ def _phrase(body):
     nbest = result.get("NBest", [])
     if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
         raise _unreadable("NBest")
-    fields = []  # (name, text) of every transcript field present
-    if "DisplayText" in result:
-        fields.append(("DisplayText", result["DisplayText"]))
+    if not isinstance(result.get("DisplayText", ""), str):
+        raise _unreadable("DisplayText")
     for n in nbest:
-        fields += [(k, n[k]) for k in TRANSCRIPT_FIELDS if k in n]
+        for k in TRANSCRIPT_FIELDS:
+            if not isinstance(n.get(k, ""), str):
+                raise _unreadable(k)
         c = n.get("Confidence")
         if c is not None and (isinstance(c, bool) or not isinstance(c, (int, float))):
             raise _unreadable("Confidence")
-    for name, value in fields:
-        if not isinstance(value, str):
-            raise _unreadable(name)
-    heard = {name: bool(words(value)) for name, value in fields}
+    # The transcript's fields: DisplayText and the best entry's.
+    fields = [("DisplayText", result["DisplayText"])] if "DisplayText" in result else []
+    if nbest:
+        fields += [(k, nbest[0][k]) for k in TRANSCRIPT_FIELDS if k in nbest[0]]
+    alternates = [n["Display"] for n in nbest[1:] if words(n.get("Display"))]
+    has_words = any(words(value) for _, value in fields)
     if status != "Success":
-        if any(heard.values()):
+        if has_words:
             raise _unreadable(f"{status} with words")
-        return "", None
+        return Transcript("", None, alternates)
     if nbest:
         if "Display" not in nbest[0]:
             raise _unreadable("no Display")
@@ -270,11 +293,11 @@ def _phrase(body):
         text, confidence = result["DisplayText"], None
     else:
         raise _unreadable("no transcript")
-    if not any(bool(words(value)) for _, value in fields):
-        return "", None
-    if not all(bool(words(value)) for name, value in fields if name != "MaskedITN"):
+    if not has_words:
+        return Transcript("", None, alternates)
+    if not all(words(value) for name, value in fields if name != "MaskedITN"):
         raise _unreadable("its transcript fields disagree")
-    return text.strip(), (float(confidence) if confidence is not None else None)
+    return Transcript(text.strip(), float(confidence) if confidence is not None else None, alternates)
 
 
 async def transcribe(wav, key, region, hints=(), connect=None, held=None):
@@ -302,7 +325,7 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
         for i in range(0, len(wav), CHUNK):
             await ws.send(_audio(request_id, wav[i:i + CHUNK]))
         await ws.send(_audio(request_id, b""))
-        texts, confidences, results = [], [], 0
+        texts, confidences, alternates, results = [], [], [], 0
         while True:
             message = await ws.recv()
             if isinstance(message, bytes):
@@ -314,6 +337,7 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
                     continue
                 text, confidence = phrase
                 results += 1
+                alternates += phrase.alternates
                 if text:
                     texts.append(text)
                 if confidence is not None:
@@ -321,7 +345,7 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
             elif path == "turn.end":
                 if not results:  # fail closed: no result is not "no words"
                     raise ReviewError("Azure Speech ended the turn without a result")
-                return " ".join(texts)[:300], (min(confidences) if confidences else None)
+                return Transcript(" ".join(texts)[:300], min(confidences) if confidences else None, alternates)
 
 
 def _status_code(exc):
@@ -464,13 +488,15 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
             break
         stats["calls"] = stats.get("calls", 0) + 1
         try:
-            heard, confidence = _call(wav, key, cfg.speech_region, phrases(phrase), connect, timeout)
+            result = _call(wav, key, cfg.speech_region, phrases(phrase), connect, timeout)
         except ReviewError as exc:
             stats["failed"] = stats.get("failed", 0) + 1
             problem = exc
             continue
+        heard, confidence = result
         label, reason = decide(heard, phrase=phrase, loud=loud, fired=bool(row.get("fired")),
-                               score=row.get("score"), user_turns=row.get("user_turns"))
+                               score=row.get("score"), user_turns=row.get("user_turns"),
+                               alternates=getattr(result, "alternates", ()))
         verdict = {"wake": says(heard, phrase), "confidence": confidence, "heard": heard,
                    "intelligible": bool(words(heard))}
         decision = dataset.AI_APPLIED if label else dataset.AI_NEEDS_REVIEW
