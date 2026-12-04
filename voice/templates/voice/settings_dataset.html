@@ -6,23 +6,85 @@
 <style>
     .vd-sec { margin: 22px 4px 10px; color: var(--mut); font-size: 12.5px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
     .vd-tbl { width: 100%; border-collapse: collapse; font-size: 14.5px; }
-    .vd-tbl th { text-align: left; color: var(--mut); font-weight: 500; font-size: 13px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-    .vd-tbl td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    .vd-tbl th { text-align: left; color: var(--mut); font-weight: 500; font-size: 13px; padding: 10px 10px; border-bottom: 1px solid var(--line); }
+    .vd-tbl td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; transition: background-color .5s; }
     .vd-tbl tr:last-child td { border-bottom: 0; }
     .vd-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
     .vd-tbl small { color: var(--mut); }
-    .vd-tbl audio { height: 32px; width: 200px; }
+    .vd-ph { display: none; }
+    .vd-tbl audio { display: block; height: 48px; width: 176px; }
+    /* Wide enough for True wake and False wake side by side (2 x ~130 px + 12 px gap + padding). */
+    .vd-tbl th.vd-lbl-h, .vd-tbl td.vd-lbl { min-width: 296px; }
     .vd-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; line-height: 1.55; }
-    .vd-tx { max-width: 280px; color: #cfe4fa; font-size: 13.5px; }
-    .vd-lbl form { display: inline; }
-    .vd-lbl button { padding: 5px 10px; font-size: 13px; }
-    .vd-lbl button.on { border-color: var(--acc2); background: rgba(91,164,230,.18); }
+    .vd-empty { padding: 22px 16px; font-size: 15px; }
+    .vd-empty b { color: var(--fg); font-weight: 600; margin-right: 4px; }
+    .vd-empty:focus { outline: none; }
+    .vd-empty:focus-visible { outline: 2px solid var(--acc2); outline-offset: -4px; border-radius: 16px; }
+    /* "Then you said": the conversation after the wake, not the clip's audio, so it reads as secondary. */
+    .vd-tx { max-width: 280px; color: var(--mut); font-size: 13.5px; }
     .vd-yes { color: var(--ok); font-weight: 600; }
     .vd-no { color: var(--red); font-weight: 600; }
+    /* Label buttons: side by side, 12 px apart, told apart by icon and tint before anything is pressed. */
+    .vd-acts { display: flex; flex-wrap: nowrap; gap: 12px; margin-top: 8px; }
+    .vd-acts:first-child { margin-top: 0; }
+    .vd-b {
+        display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+        min-width: 112px; height: auto; min-height: 48px; padding: 0 12px; font-size: 15px; font-weight: 600;
+        border: 1px solid var(--line); color: var(--fg); transition: transform .1s, background-color .1s, border-color .1s;
+    }
+    .vd-b .vd-i { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+    .vd-b-true { border-color: rgba(127,216,164,.45); }
+    .vd-b-true .vd-i { stroke: var(--ok); }
+    .vd-b-false { border-color: rgba(255,154,154,.45); }
+    .vd-b-false .vd-i { stroke: var(--red); }
+    .vd-b-unset .vd-i { stroke: var(--mut); }
+    .hst-btn.ghost.vd-b:hover { color: var(--fg); }
+    .vd-b:focus { outline: none; }
+    .vd-b:focus-visible { outline: 2px solid var(--acc2); outline-offset: 2px; }
+    .vd-b:disabled { opacity: 1; }
+    .vd-row.busy .vd-b:not(.pressed) { opacity: .45; }
+    .vd-b.pressed { color: #fff; transform: scale(.97); }
+    .vd-b.pressed .vd-i { stroke: #fff; }
+    .vd-b-true.pressed { background: #15803d; border-color: #15803d; }
+    .vd-b-false.pressed { background: #b91c1c; border-color: #b91c1c; }
+    .vd-b-unset.pressed { background: #2f5b88; border-color: #2f5b88; }
+    .vd-b.slow .vd-i { display: none; }
+    .vd-b.slow::before {
+        content: ""; width: 18px; height: 18px; border-radius: 50%; flex: none;
+        border: 2.5px solid rgba(255,255,255,.35); border-top-color: #fff; animation: vd-spin .8s linear infinite;
+    }
+    @keyframes vd-spin { to { transform: rotate(360deg); } }
+    /* After the server confirms: the row shows the result for 0.5 s. */
+    .vd-stamp { display: none; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; min-height: 48px; }
+    .vd-stamp svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; }
+    .vd-row.stamp .vd-stamp { display: flex; }
+    .vd-row.stamp .vd-state, .vd-row.stamp .vd-acts { display: none; }
+    .vd-row.tint-true td { background-color: rgba(21,128,61,.18); }
+    .vd-row.tint-false td { background-color: rgba(185,28,28,.18); }
+    .vd-row.tint-unset td { background-color: rgba(91,164,230,.14); }
+    .vd-row.stamp-true .vd-stamp { color: var(--ok); }
+    .vd-row.stamp-false .vd-stamp { color: var(--red); }
+    .vd-row.stamp-unset .vd-stamp { color: #cfe4fa; }
+    .vd-err { display: none; color: var(--red); font-size: 14px; font-weight: 600; line-height: 1.4; margin-top: 8px; }
+    .vd-row.err .vd-err, .vd-row.gone-clip .vd-err { display: block; }
+    .vd-row.err td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+    .vd-row.gone-clip td { opacity: .5; }
+    .vd-row.gone-clip .vd-err { color: var(--mut); }
+    /* Leaving: fade and slide 24 px (0.2 s), then collapse (0.25 s). */
+    .vd-row.out td { opacity: 0; transform: translateX(24px); transition: opacity .2s ease-in, transform .2s ease-in; }
+    .vd-row.collapse .vd-c, .vd-row.coming .vd-c { overflow: hidden; }
+    .vd-tbl[hidden], .vd-tbl tr[hidden] { display: none !important; }
+    .vd-row.collapse td { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; transition: padding .25s ease-in-out; }
+    .vd-row.collapse .vd-c { transition: max-height .25s ease-in-out; }
+    .vd-row.coming td { opacity: 0; }
+    .vd-row.come td { opacity: 1; transition: opacity .2s ease-out; }
+    tbody.moving { pointer-events: none; }
     .vd-filters { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 4px 12px; }
-    .vd-filters a { padding: 6px 12px; border: 1px solid var(--line); border-radius: 10px; text-decoration: none; color: inherit; font-size: 13.5px; }
+    .vd-filters a { padding: 6px 12px; border: 1px solid var(--line); border-radius: 10px; text-decoration: none; color: inherit; font-size: 13.5px; display: inline-block; transition: transform .15s, border-color .15s; }
     .vd-filters a.on { border-color: var(--acc2); background: rgba(91,164,230,.12); }
-    .vd-filters a small { color: var(--mut); }
+    .vd-filters a small { color: var(--mut); font-variant-numeric: tabular-nums; }
+    .vd-filters a.pulse { animation: vd-pulse .3s ease-in-out; border-color: var(--acc2); }
+    @keyframes vd-pulse { 50% { transform: scale(1.12); } }
     .vd-pages { display: flex; gap: 10px; justify-content: flex-end; margin: 12px 4px; }
     .vd-head { flex-wrap: wrap; align-items: center; }
     .vd-head > div:not(.act) { flex: 1 1 320px; min-width: 0; }
@@ -43,10 +105,71 @@
     .vd-heard { display: block; color: var(--mut); font-size: 12.5px; max-width: 260px; margin: 3px 0; }
     .vd-reason { display: block; font-size: 14px; font-weight: 500; max-width: 260px; margin: 4px 0 2px; line-height: 1.35; }
     .vd-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    /* Undo bar, at the bottom of the app frame. */
+    .vd-snack {
+        position: fixed; left: 50%; bottom: 16px; z-index: 50; transform: translateX(-50%);
+        display: flex; align-items: center; gap: 16px; max-width: calc(100% - 32px);
+        background: #0f1a2b; color: #eef3fa; border: 1px solid var(--line); border-radius: 14px;
+        padding: 6px 6px 6px 18px; min-height: 60px; font-size: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.5);
+        transition: transform .2s ease-out, opacity .2s ease-out;
+    }
+    .vd-snack[hidden] { display: none; }
+    .vd-snack.enter { opacity: 0; transform: translate(-50%, 16px); }
+    .vd-snack .t { flex: 1 1 auto; min-width: 0; }
+    .vd-snack .t b { font-weight: 600; }
+    .vd-snack .vd-undo { min-height: 48px; min-width: 96px; height: auto; color: var(--acc2); font-weight: 700; font-size: 16px; }
+    .vd-snack .vd-undo[hidden] { display: none; }
+    .vd-snack .vd-undo:focus { outline: none; }
+    .vd-snack .vd-undo:focus-visible { outline: 2px solid var(--acc2); outline-offset: 2px; }
+    .vd-snack.nobtn { padding: 6px 18px; }
+    @media (prefers-reduced-motion: reduce) {
+        .vd-b, .vd-filters a, .vd-snack, .vd-tbl td { transition: none; }
+        .vd-filters a.pulse { animation: none; }
+        .vd-b.pressed { transform: none; }
+    }
+    /* Phones: one card per clip, nothing behind sideways scrolling. */
     @media (max-width: 640px) {
-        .vd-tbl { font-size: 13.5px; }
-        .vd-tbl th, .vd-tbl td { padding: 8px 8px; }
-        .vd-tbl audio { width: 150px; }
+        .vd-wrap { overflow-x: visible; }
+        .vd-tbl, .vd-tbl tbody { display: block; }
+        .vd-tbl thead { display: none; }
+        .vd-tbl tr.vd-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; padding: 14px 14px 16px; border-bottom: 1px solid var(--line); overflow: hidden; }
+        .vd-tbl tr.vd-row:last-child { border-bottom: 0; }
+        .vd-tbl td { display: block; padding: 0; border: 0; font-size: 14px; }
+        .vd-tx { order: 6; flex: 1 1 100%; max-width: none; }
+        .vd-tx::before { content: "Then you said:"; display: block; color: var(--mut); font-size: 12.5px; font-weight: 600; margin-bottom: 2px; }
+        .vd-tx.none { display: none; }
+        .vd-when { order: 1; flex: 1 1 auto; min-width: 0; }
+        .vd-score { order: 2; font-weight: 600; }
+        .vd-woke { order: 3; }
+        .vd-woke br { display: none; }
+        .vd-woke .vd-ph { display: inline; }
+        .vd-woke > .vd-c, .vd-sug > .vd-c { display: inline; }
+        .vd-woke::before { content: "Woke: "; color: var(--mut); }
+        .vd-sug { order: 4; flex: 1 1 auto; }
+        .vd-sug::before { content: "Suggested: "; color: var(--mut); }
+        .vd-sug.none { display: none; }
+        .vd-tbl td.vd-lbl, .vd-tbl td.vd-lbl > .vd-c { display: contents; min-width: 0; }
+        .vd-state { order: 5; flex: 1 1 100%; }
+        .vd-audio { order: 7; flex: 1 1 100%; }
+        .vd-tbl audio { width: 100%; }
+        .vd-stamp { order: 8; flex: 1 1 100%; min-height: 52px; }
+        .vd-acts { order: 8; flex: 1 1 100%; flex-wrap: nowrap; margin-top: 4px; }
+        .vd-acts .vd-b { flex: 1 1 0; min-width: 0; min-height: 52px; padding: 0 8px; }
+        .vd-err { order: 9; flex: 1 1 100%; margin-top: 0; }
+        .vd-heard, .vd-reason { max-width: none; }
+        .vd-row.err td:first-child { box-shadow: none; }
+        .vd-row.err { box-shadow: inset 3px 0 0 var(--red); }
+        .vd-row.out { opacity: 0; transform: translateX(24px); transition: opacity .2s ease-in, transform .2s ease-in; }
+        .vd-row.out td { transform: none; }
+        .vd-row.collapse { padding-top: 0; padding-bottom: 0; border-bottom-width: 0; transition: max-height .25s ease-in-out, padding .25s ease-in-out; }
+        .vd-tbl tr.vd-row.tint-true { background-color: rgba(21,128,61,.18); }
+        .vd-tbl tr.vd-row.tint-false { background-color: rgba(185,28,28,.18); }
+        .vd-tbl tr.vd-row.tint-unset { background-color: rgba(91,164,230,.14); }
+        /* The card carries the tint; the cells (now blocks of different sizes) don't. */
+        .vd-row.tint-true td, .vd-row.tint-false td, .vd-row.tint-unset td { background-color: transparent; }
+        .vd-tbl tr.vd-row { transition: background-color .5s; }
+        .vd-snack { left: 16px; right: 16px; transform: none; max-width: none; }
+        .vd-snack.enter { transform: translateY(16px); }
         .vd-reason { font-size: 13.5px; }
         .vd-ai button { width: 100%; justify-content: center; }
         .vd-ai form { flex: 1 1 100%; }
@@ -88,61 +211,39 @@
     {% if ai.running %}<div class="vd-bar"><span id="vd-ai-bar" style="width: {% widthratio ai.done ai.total 100 %}%"></span></div>{% endif %}
 </div>
 
-<div class="vd-filters">
-    {% for key, name in filters %}
-    <a href="?{% if key %}label={{ key }}{% endif %}"{% if key == label %} class="on"{% endif %}>{{ name }}
-        {% if key == "" %}<small>{{ counts.all }}</small>{% else %}{% for k, n in counts.items %}{% if k == key %}<small>{{ n }}</small>{% endif %}{% endfor %}{% endif %}</a>
+<div class="vd-filters" id="vd-filters">
+    {% for key, name, n in chips %}
+    <a href="?{% if key %}label={{ key }}{% endif %}" data-key="{{ key|default:"all" }}"{% if key == label %} class="on" aria-current="page"{% endif %}>{{ name }} <small>{{ n }}</small></a>
     {% endfor %}
 </div>
 
 <div class="hst-card vd-wrap">
     {% if items %}
-    <table class="vd-tbl">
-        <thead><tr><th>Time</th><th class="num">Score</th><th>Woke</th><th>Suggested</th><th>What was said</th><th>Audio</th><th>Label</th></tr></thead>
-        <tbody>
-        {% for c in items %}
-        <tr id="c-{{ c.id }}">
-            <td>{{ c.at_local }}<br><small>{{ c.screen }}{% if c.screen != c.ip %} · {{ c.ip }}{% endif %} · {{ c.word_label }}</small></td>
-            <td class="num">{% widthratio c.score 1 100 %}%</td>
-            <td>{% if c.fired %}Yes{% if c.end_reason %}<br><small>{{ c.end_reason }}, {{ c.user_turns|default:0 }} turn{{ c.user_turns|pluralize }}</small>{% endif %}{% else %}<small>No</small>{% endif %}</td>
-            <td>{{ c.auto_name }}</td>
-            <td class="vd-tx">{{ c.transcript|default:"" }}</td>
-            <td><audio controls preload="none" src="{% url 'voice_dataset_clip' c.id %}"></audio></td>
-            <td class="vd-lbl">
-                {% if c.label == "true" %}<span class="vd-yes">True wake</span>{% elif c.label == "false" %}<span class="vd-no">False wake</span>{% endif %}
-                {% if c.label and c.label_source == "ai" %}<span class="vd-badge ai" title="Labelled by AI ({{ c.ai_model }})">AI</span>{% elif not c.label and c.ai_decision == "needs_review" %}<span class="vd-badge you">Needs you</span>{% endif %}
-                {% if c.reason_text %}<span class="vd-reason">{{ c.reason_text }}</span>{% endif %}
-                {% if c.ai_decision == "error" and not c.label %}<small class="vd-heard">AI review failed, will retry</small>
-                {% elif c.ai_at and c.ai_decision != "error" %}<small class="vd-heard" title="What the AI heard">AI{% if c.label_source != "ai" %} ({% if c.ai_wake %}wake{% else %}no wake{% endif %}){% endif %}: {% if c.ai_heard %}“{{ c.ai_heard }}”{% else %}no words{% endif %}</small>{% endif %}
-                <form method="post" action="{% url 'voice_dataset_label' c.id %}">
-                    {% csrf_token %}
-                    <input type="hidden" name="filter" value="{{ label }}"><input type="hidden" name="page" value="{{ page }}">
-                    {% if c.label != "true" %}<button class="hst-btn ghost" name="label" value="true">True wake</button>{% endif %}
-                    {% if c.label != "false" %}<button class="hst-btn ghost" name="label" value="false">False wake</button>{% endif %}
-                    {% if c.label %}<button class="hst-btn ghost" name="label" value="unset">Clear</button>{% endif %}
-                </form>
-            </td>
-        </tr>
-        {% endfor %}
+    <table class="vd-tbl" id="vd-tbl">
+        <thead><tr><th>Time</th><th class="num">Score</th><th>Woke</th><th>Suggested</th><th>Then you said</th><th>Audio</th><th class="vd-lbl-h">Label</th></tr></thead>
+        <tbody id="vd-list">
+        {% for c in items %}{% include "voice/_dataset_row.html" %}{% endfor %}
         </tbody>
     </table>
-    {% else %}
-    <div class="vd-msg">No clips{% if label %} with this label{% endif %} yet. They appear here after the wake word (or something close to it) is heard.</div>
     {% endif %}
+    <div class="vd-msg vd-empty" id="vd-empty" tabindex="-1"{% if items %} hidden{% endif %}><b>{{ empty_text.0 }}</b> {{ empty_text.1 }}</div>
 </div>
 
 {% if prev_page or next_page %}
 <div class="vd-pages">
     {% if prev_page %}<a class="hst-btn ghost" style="text-decoration:none" href="?{% if label %}label={{ label }}&amp;{% endif %}page={{ prev_page }}">‹ Newer</a>{% endif %}
-    {% if next_page %}<a class="hst-btn ghost" style="text-decoration:none" href="?{% if label %}label={{ label }}&amp;{% endif %}page={{ next_page }}">Older ›</a>{% endif %}
+    {% if next_page %}<a class="hst-btn ghost" id="vd-older" style="text-decoration:none" data-shift="{{ shift }}" href="?{% if label %}label={{ label }}&amp;{% endif %}page={{ next_page }}{% if shift %}&amp;shift={{ shift }}{% endif %}">Older ›</a>{% endif %}
 </div>
 {% endif %}
+
+<div class="vd-snack" id="vd-snack" role="status" aria-live="polite" hidden><span class="t"></span><button type="button" class="hst-btn ghost vd-undo">Undo</button></div>
 
 <div class="vd-sec">About the dataset</div>
 <div class="hst-card"><div class="vd-msg">
     Each clip is 16 kHz mono 16-bit WAV, 2 s before the score's peak to 1 s after it: what openWakeWord trains on.
     “Suggested” comes from what happened next: <b>likely true</b> when someone then spoke and the assistant replied or acted,
     <b>likely false</b> when nobody spoke or the assistant ended it as chatter, <b>near miss</b> when the score stayed under the wake threshold.
+    <b>Then you said</b> is what was asked after the wake, not part of the clip.
     The download sorts clips into <code>positive/</code>, <code>negative/</code> and <code>unlabelled/</code> by your label, else the suggestion
     (near misses count as negative, unknown outcomes stay unlabelled), with <code>metadata.jsonl</code>. Up to {{ cfg.collect_max_clips }} clips are kept; the oldest unlabelled ones are deleted first.
     <b>Review with AI</b> sends each unlabelled clip once to Azure Speech, which writes down the words in it (it gets “{{ word_label }}” as a hint and
@@ -152,6 +253,374 @@
         high or you spoke after it. The reason shows under the badge. AI labels carry an <b>AI</b> badge
     with what it heard, so you can spot-check and change them; <code>metadata.jsonl</code> records each label's <code>label_source</code> (<code>human</code> or <code>ai</code>).
 </div></div>
+
+<script>
+    // Labelling without a reload: the pressed button fills at once; the row shows the result and
+    // leaves only after the server confirms, and an Undo bar can put the clip back as it was.
+    (function () {
+        var list = document.getElementById('vd-list');
+        var filter = "{{ label|escapejs }}";
+        var restoreUrl = "{% url 'voice_dataset_restore_json' %}";
+        var names = {};
+        document.querySelectorAll('#vd-filters a[data-key]').forEach(function (a) {
+            names[a.getAttribute('data-key')] = a.firstChild.textContent.trim();
+        });
+        var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var STAMP_MS = 500, OUT_MS = 200, COLLAPSE_MS = 250, SLOW_MS = 250, TIMEOUT_MS = 8000, SNACK_MS = 6000;
+        var ICONS = {
+            'true': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+            'false': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>',
+            'unset': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/></svg>'
+        };
+        var pending = 0, moving = 0, removed = 0;
+
+        // The AI-review poll reloads the page when a run ends; it waits while this is true.
+        window.voiceDatasetBusy = function () { return pending > 0 || moving > 0 || snack.open; };
+
+        function csrf(form) {
+            var input = form && form.querySelector('input[name=csrfmiddlewaretoken]');
+            return input ? input.value : '';
+        }
+        function post(url, data, token) {
+            var body = new FormData();
+            Object.keys(data).forEach(function (k) { body.append(k, data[k]); });
+            var ctl = window.AbortController ? new AbortController() : null;
+            var timer = setTimeout(function () { if (ctl) ctl.abort(); }, TIMEOUT_MS);
+            return fetch(url, {method: 'POST', body: body, credentials: 'same-origin', cache: 'no-store',
+                               headers: {'X-CSRFToken': token, 'Accept': 'application/json'},
+                               signal: ctl ? ctl.signal : undefined})
+                .then(function (r) {
+                    clearTimeout(timer);
+                    var json = (r.headers.get('Content-Type') || '').indexOf('application/json') === 0;
+                    return (json ? r.json() : Promise.resolve(null)).then(
+                        function (d) { return {status: r.status, ok: r.ok, redirected: r.redirected, d: d}; },
+                        function () { return {status: r.status, ok: false, redirected: r.redirected, d: null}; });
+                }, function (e) { clearTimeout(timer); throw e; });
+        }
+        // signed_out (403 or a redirect to a sign-in page), deleted, changed, expired, or failed.
+        function kind(res) {
+            var err = res.d && res.d.error;
+            if (err === 'signed_out' || res.status === 403 || (res.redirected && !res.d)) return 'signed_out';
+            if (err) return err;
+            return res.ok && res.d ? 'ok' : 'failed';
+        }
+
+        function visibleRows() {
+            return list ? Array.prototype.filter.call(list.querySelectorAll('tr.vd-row'), function (r) {
+                return !r.hidden && !r.classList.contains('leaving');
+            }) : [];
+        }
+        function updateCounts(counts, dest) {
+            if (!counts) return;
+            document.querySelectorAll('#vd-filters a[data-key]').forEach(function (a) {
+                var n = counts[a.getAttribute('data-key')], small = a.querySelector('small');
+                if (small) small.textContent = n || 0;
+            });
+            var chip = dest && document.querySelector('#vd-filters a[data-key="' + dest + '"]');
+            if (chip && !reduce) {
+                chip.classList.remove('pulse');
+                void chip.offsetWidth;
+                chip.classList.add('pulse');
+                setTimeout(function () { chip.classList.remove('pulse'); }, 320);
+            }
+        }
+        function updateOlder() {
+            var older = document.getElementById('vd-older');
+            if (!older) return;
+            var shift = (parseInt(older.getAttribute('data-shift'), 10) || 0) + removed;
+            var url = new URL(older.href);
+            if (shift > 0) url.searchParams.set('shift', shift); else url.searchParams.delete('shift');
+            older.href = url.toString();
+        }
+        function showEmpty(empty, focus) {
+            var wrap = document.getElementById('vd-tbl'), msg = document.getElementById('vd-empty');
+            if (!wrap || !msg) return;
+            wrap.hidden = empty;
+            msg.hidden = !empty;
+            if (empty && !reduce) {
+                msg.style.opacity = '0';
+                void msg.offsetWidth;
+                msg.style.transition = 'opacity .2s';
+                msg.style.opacity = '1';
+            }
+            if (empty && focus) msg.focus();
+        }
+        function firstControl(row) {
+            return row && (row.querySelector('audio') || row.querySelector('button'));
+        }
+        function rowFromHtml(html) {
+            var t = document.createElement('tbody');
+            t.innerHTML = html.trim();
+            return t.firstElementChild;
+        }
+
+        // Fade and slide the row out, then collapse it (or remove it in one step with reduced motion).
+        function leave(row, focusNext, done) {
+            var rows = visibleRows(), i = rows.indexOf(row);
+            var next = rows[i + 1] || rows[i - 1] || null;
+            row.classList.add('leaving');
+            row.querySelectorAll('audio').forEach(function (a) { a.pause(); });
+            moving++;
+            list.classList.add('moving');
+            function finish() {
+                row.hidden = true;
+                row.classList.remove('out', 'collapse', 'stamp', 'leaving');
+                row.style.maxHeight = '';
+                row.querySelectorAll('.vd-c').forEach(function (c) { c.style.maxHeight = ''; });
+                removed++;
+                updateOlder();
+                if (!visibleRows().length) showEmpty(true, focusNext);
+                else if (focusNext && next) firstControl(next).focus();
+                setTimeout(function () {
+                    moving--;
+                    if (!moving) list.classList.remove('moving');
+                }, reduce ? 0 : 100);
+                if (done) done();
+            }
+            if (reduce) { finish(); return; }
+            var card = getComputedStyle(row).display !== 'table-row';
+            row.classList.add('out');
+            setTimeout(function () {
+                if (card) {
+                    row.style.maxHeight = row.offsetHeight + 'px';
+                    void row.offsetHeight;
+                    row.classList.add('collapse');
+                    row.style.maxHeight = '0px';
+                } else {
+                    var cells = row.querySelectorAll('.vd-c');
+                    cells.forEach(function (c) { c.style.maxHeight = c.scrollHeight + 'px'; });
+                    void row.offsetHeight;
+                    row.classList.add('collapse');
+                    cells.forEach(function (c) { c.style.maxHeight = '0px'; });
+                }
+                setTimeout(finish, COLLAPSE_MS);
+            }, OUT_MS);
+        }
+        // The opposite, for a row brought back by Undo.
+        function arrive(row) {
+            if (reduce) return;
+            var card = getComputedStyle(row).display !== 'table-row';
+            var cells = row.querySelectorAll('.vd-c');
+            row.classList.add('coming');
+            if (card) {
+                var h = row.offsetHeight;
+                row.style.maxHeight = '0px';
+                row.style.overflow = 'hidden';
+                void row.offsetHeight;
+                row.style.transition = 'max-height .25s ease-in-out';
+                row.style.maxHeight = h + 'px';
+            } else {
+                var hs = Array.prototype.map.call(cells, function (c) { return c.scrollHeight; });
+                cells.forEach(function (c) { c.style.maxHeight = '0px'; c.style.transition = 'max-height .25s ease-in-out'; });
+                void row.offsetHeight;
+                cells.forEach(function (c, i) { c.style.maxHeight = hs[i] + 'px'; });
+            }
+            setTimeout(function () { row.classList.add('come'); }, COLLAPSE_MS);
+            setTimeout(function () {
+                row.classList.remove('coming', 'come');
+                row.style.maxHeight = row.style.transition = row.style.overflow = '';
+                cells.forEach(function (c) { c.style.maxHeight = c.style.transition = ''; });
+            }, COLLAPSE_MS + 220);
+        }
+
+        // --- the Undo bar -------------------------------------------------------------------
+        var snack = {open: false, el: document.getElementById('vd-snack'), timer: null, until: 0, left: 0, paused: false};
+        snack.text = snack.el.querySelector('.t');
+        snack.btn = snack.el.querySelector('.vd-undo');
+        function snackShow(html, undo, ms) {
+            clearTimeout(snack.timer);
+            snack.undo = undo || null;
+            snack.text.innerHTML = html;
+            snack.btn.hidden = !undo;
+            snack.btn.disabled = false;
+            snack.el.classList.toggle('nobtn', !undo);
+            var fresh = snack.el.hidden;
+            snack.el.hidden = false;
+            snack.open = true;
+            if (fresh && !reduce) {
+                snack.el.classList.add('enter');
+                void snack.el.offsetWidth;
+                snack.el.classList.remove('enter');
+            }
+            snack.left = ms;
+            if (!snack.paused) snackRun();
+        }
+        function snackRun() {
+            clearTimeout(snack.timer);
+            snack.until = Date.now() + snack.left;
+            snack.timer = setTimeout(snackHide, snack.left);
+        }
+        function snackPause() {
+            if (!snack.open || snack.paused) return;
+            snack.paused = true;
+            clearTimeout(snack.timer);
+            snack.left = Math.max(1000, snack.until - Date.now());
+        }
+        function snackResume() {
+            if (!snack.paused) return;
+            snack.paused = false;
+            if (snack.open && !snack.busy) snackRun();
+        }
+        function snackHide() {
+            clearTimeout(snack.timer);
+            var hadFocus = snack.el.contains(document.activeElement);
+            snack.el.hidden = true;
+            snack.open = false;
+            snack.paused = false;
+            snack.undo = null;
+            if (hadFocus) { var r = visibleRows()[0]; if (r) firstControl(r).focus(); }
+        }
+        function esc(s) {
+            return String(s).replace(/[&<>"']/g, function (c) {
+                return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+            });
+        }
+        snack.el.addEventListener('mouseenter', snackPause);
+        snack.el.addEventListener('mouseleave', function () { if (!snack.el.contains(document.activeElement)) snackResume(); });
+        snack.el.addEventListener('focusin', snackPause);
+        snack.el.addEventListener('focusout', function (e) { if (!snack.el.contains(e.relatedTarget)) snackResume(); });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && snack.open && !snack.busy) snackHide();
+        });
+        snack.btn.addEventListener('click', function () {
+            var u = snack.undo;
+            if (!u || snack.busy) return;
+            snack.busy = true;
+            snack.btn.disabled = true;
+            clearTimeout(snack.timer);
+            var focusRow = snack.el.contains(document.activeElement);
+            pending++;
+            (u.left || Promise.resolve()).then(function () {
+                return post(restoreUrl, {token: u.token, filter: filter}, u.csrf);
+            }).then(function (res) {
+                var k = kind(res);
+                if (k === 'ok') {
+                    var old = document.getElementById('c-' + res.d.id);
+                    var row = res.d.row_html ? rowFromHtml(res.d.row_html) : null;
+                    var wasGone = old && old.hidden;
+                    if (old && row && res.d.stays) {
+                        old.parentNode.replaceChild(row, old);
+                        if (wasGone) {
+                            removed--;
+                            updateOlder();
+                            showEmpty(false);
+                            arrive(row);
+                        }
+                        if (row.scrollIntoView && (row.getBoundingClientRect().top < 0 || row.getBoundingClientRect().bottom > window.innerHeight)) {
+                            row.scrollIntoView({block: 'nearest'});
+                        }
+                        if (focusRow) firstControl(row).focus();
+                    } else if (old && !wasGone) {
+                        // Back to a state this filter doesn't list: let it leave.
+                        leave(old, focusRow);
+                    }
+                    updateCounts(res.d.counts, res.d.dest);
+                    snack.busy = false;
+                    snackShow('Back in <b>' + esc(names[res.d.dest] || 'the list') + '</b>', null, 2000);
+                } else {
+                    if (res.d && res.d.counts) updateCounts(res.d.counts);
+                    snack.busy = false;
+                    snackShow({
+                        changed: 'Not undone: the clip changed since.',
+                        deleted: 'Not undone: the clip was deleted to make room.',
+                        expired: 'Too late to undo.',
+                        signed_out: 'Signed out. Reload the page and sign in.'
+                    }[k] || 'Not undone; try again.', k === 'failed' ? u : null, 4000);
+                }
+            }).catch(function () {
+                snack.busy = false;
+                snackShow('Not undone; try again.', u, 4000);
+            }).then(function () { pending--; });
+        });
+
+        // --- labelling ----------------------------------------------------------------------
+        function label(row, btn) {
+            var form = btn.form, value = btn.value;
+            var hadFocus = row.contains(document.activeElement) || document.activeElement === document.body;
+            var buttons = form.querySelectorAll('button');
+            row.classList.remove('err');
+            row.classList.add('busy');
+            btn.classList.add('pressed');
+            buttons.forEach(function (b) { b.disabled = true; });
+            var slow = setTimeout(function () { btn.classList.add('slow'); }, SLOW_MS);
+            pending++;
+            function idle() {
+                clearTimeout(slow);
+                btn.classList.remove('pressed', 'slow');
+                buttons.forEach(function (b) { b.disabled = false; });
+                row.classList.remove('busy');
+            }
+            function fail(text) {
+                idle();
+                row.querySelector('.vd-err').textContent = text;
+                row.classList.add('err');
+                if (hadFocus) btn.focus();
+            }
+            post(form.getAttribute('data-json'), {label: value, filter: filter}, csrf(form)).then(function (res) {
+                var k = kind(res);
+                if (k === 'ok') {
+                    clearTimeout(slow);
+                    btn.classList.remove('slow');
+                    stamp(row, value, res.d, hadFocus, csrf(form));
+                } else if (k === 'deleted') {
+                    clearTimeout(slow);
+                    row.classList.add('gone-clip');
+                    row.querySelector('.vd-err').textContent = 'This clip was deleted to make room.';
+                    updateCounts(res.d.counts);
+                    pending++;
+                    setTimeout(function () { leave(row, hadFocus, function () { pending--; }); }, 1500);
+                } else if (k === 'signed_out') {
+                    fail('Signed out. Reload the page and sign in.');
+                } else {
+                    fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
+                }
+            }).catch(function () {
+                fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
+            }).then(function () { pending--; });
+        }
+
+        // Saved: show the result on the row, update the counts, then let the row go (or redraw it
+        // where it still belongs) and offer Undo.
+        function stamp(row, value, d, hadFocus, token) {
+            row.querySelector('.vd-stamp').innerHTML = ICONS[value] + '<span>' + esc(d.label_name) + '</span>';
+            row.classList.add('stamp', 'stamp-' + value, 'tint-' + value);
+            updateCounts(d.counts, d.dest);
+            pending++;
+            var undo = {token: d.token, csrf: token, left: null};
+            var html = '<b>' + esc(d.name) + '</b> → ' + esc(d.label_name);
+            setTimeout(function () {
+                if (d.stays) {
+                    var fresh = rowFromHtml(d.row_html);
+                    fresh.classList.add('tint-' + value);
+                    row.parentNode.replaceChild(fresh, row);
+                    void fresh.offsetWidth;
+                    fresh.classList.remove('tint-' + value);
+                    if (hadFocus) firstControl(fresh).focus();
+                    pending--;
+                } else {
+                    undo.left = new Promise(function (resolve) {
+                        leave(row, hadFocus, function () { pending--; resolve(); });
+                    });
+                }
+                snackShow(html, undo, SNACK_MS);
+            }, STAMP_MS);
+        }
+
+        if (list) {
+            list.addEventListener('click', function (e) {
+                var btn = e.target.closest && e.target.closest('.vd-acts button');
+                if (!btn) return;
+                e.preventDefault();
+                var row = btn.closest('tr.vd-row');
+                if (!row || row.classList.contains('busy') || row.classList.contains('stamp')
+                    || row.classList.contains('leaving') || list.classList.contains('moving')) return;
+                label(row, btn);
+            });
+            // Enter in a form with no button pressed: nothing to submit here.
+            list.addEventListener('submit', function (e) { e.preventDefault(); });
+        }
+    })();
+</script>
 
 {% if ai.running %}
 <script>

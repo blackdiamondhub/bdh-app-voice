@@ -1,0 +1,27 @@
+<tr id="c-{{ c.id }}" class="vd-row" data-id="{{ c.id }}" data-name="{{ c.at_short }} clip"
+    data-state="{% if c.label == "true" %}It's still labelled True wake{% elif c.label == "false" %}It's still labelled False wake{% elif c.ai_decision == "needs_review" %}It still needs you{% else %}It's still unlabelled{% endif %}">
+    <td class="vd-when"><div class="vd-c">{{ c.at_local }}<br><small>{{ c.screen }}{% if c.screen != c.ip %} · {{ c.ip }}{% endif %} · {{ c.word_label }}</small></div></td>
+    <td class="num vd-score"><div class="vd-c">{% widthratio c.score 1 100 %}%</div></td>
+    <td class="vd-woke"><div class="vd-c">{% if c.fired %}Yes{% if c.end_reason %}<br><small><span class="vd-ph">, </span>{{ c.end_reason }}, {{ c.user_turns|default:0 }} turn{{ c.user_turns|pluralize }}</small>{% endif %}{% else %}<small>No</small>{% endif %}</div></td>
+    <td class="vd-sug{% if not c.auto_name %} none{% endif %}"><div class="vd-c">{{ c.auto_name }}</div></td>
+    <td class="vd-tx{% if not c.transcript %} none{% endif %}"><div class="vd-c">{{ c.transcript|default:"" }}</div></td>
+    <td class="vd-audio"><div class="vd-c"><audio controls preload="none" src="{% url 'voice_dataset_clip' c.id %}" aria-label="The {{ c.at_short }} clip"></audio></div></td>
+    <td class="vd-lbl"><div class="vd-c">
+        <div class="vd-state">
+            {% if c.label == "true" %}<span class="vd-yes">True wake</span>{% elif c.label == "false" %}<span class="vd-no">False wake</span>{% endif %}
+            {% if c.label and c.label_source == "ai" %}<span class="vd-badge ai" title="Labelled by AI ({{ c.ai_model }})">AI</span>{% elif not c.label and c.ai_decision == "needs_review" %}<span class="vd-badge you">Needs you</span>{% endif %}
+            {% if c.reason_text %}<span class="vd-reason">{{ c.reason_text }}</span>{% endif %}
+            {% if c.ai_decision == "error" and not c.label %}<small class="vd-heard">AI review failed, will retry</small>
+            {% elif c.ai_at and c.ai_decision != "error" %}<small class="vd-heard" title="What the AI heard">AI{% if c.label_source != "ai" %} ({% if c.ai_wake %}wake{% else %}no wake{% endif %}){% endif %}: {% if c.ai_heard %}“{{ c.ai_heard }}”{% else %}no words{% endif %}</small>{% endif %}
+        </div>
+        <div class="vd-stamp" aria-hidden="true"></div>
+        <form class="vd-acts" method="post" action="{% url 'voice_dataset_label' c.id %}" data-json="{% url 'voice_dataset_label_json' c.id %}">
+            {% csrf_token %}
+            <input type="hidden" name="filter" value="{{ label }}"><input type="hidden" name="page" value="{{ page }}"><input type="hidden" name="next" value="{{ c.next_id }}">
+            {% if c.label != "true" %}<button class="hst-btn ghost vd-b vd-b-true" name="label" value="true" aria-label="Mark the {{ c.at_short }} clip as true wake"><svg class="vd-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>True wake</span></button>{% endif %}
+            {% if c.label != "false" %}<button class="hst-btn ghost vd-b vd-b-false" name="label" value="false" aria-label="Mark the {{ c.at_short }} clip as false wake"><svg class="vd-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg><span>False wake</span></button>{% endif %}
+            {% if c.label %}<button class="hst-btn ghost vd-b vd-b-unset" name="label" value="unset" aria-label="Clear the {{ c.at_short }} clip's label"><svg class="vd-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/></svg><span>Clear</span></button>{% endif %}
+        </form>
+        <div class="vd-err" role="alert"></div>
+    </div></td>
+</tr>

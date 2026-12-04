@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from bdh_sdk.auth import is_admin
 from django.http import FileResponse, Http404, HttpResponseRedirect, JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone as dj_timezone
 from django.views.decorators.http import require_GET, require_POST
@@ -190,35 +191,83 @@ def _page(request):
         return 1
 
 
+def _shift(request):
+    """Clips the page removed in place since it loaded (labelled out of the filter): the
+    next page starts that many earlier, so none is skipped."""
+    try:
+        return max(0, int(request.GET.get("shift") or 0))
+    except ValueError:
+        return 0
+
+
+def _short(iso, tz):
+    """"8:20 PM": the clip's time of day, to name it in the Undo bar and button labels."""
+    try:
+        when = datetime.fromisoformat(iso).astimezone(tz)
+    except (TypeError, ValueError):
+        return ""
+    return f"{when.hour % 12 or 12}:{when:%M} {'AM' if when.hour < 12 else 'PM'}"
+
+
+def _row(row, tz, header):
+    """An index row with what the page's row template shows."""
+    row["at_local"] = _local(row["at"], tz, header, default=row.get("at") or "")
+    row["at_short"] = _short(row["at"], tz)
+    row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
+    row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
+    row["reason_text"] = reason_text(row)
+    return row
+
+
+def _filter(value):
+    return value if value in dict(FILTERS) else ""
+
+
 @require_GET
 def dataset_page(request):
     _admin_only(request)
-    label = request.GET.get("label", "")
-    if label not in dict(FILTERS):
-        label = ""
+    label = _filter(request.GET.get("label", ""))
     page = _page(request)
     tz = _tz()
     header = _header_zone(tz)
     cfg = config.current()
-    items = []
-    for row in dataset.rows(label, PAGE_SIZE, (page - 1) * PAGE_SIZE):
-        row["at_local"] = _local(row["at"], tz, header, default=row.get("at") or "")
-        row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
-        row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
-        row["reason_text"] = reason_text(row)
-        items.append(row)
+    offset = max(0, (page - 1) * PAGE_SIZE - _shift(request))
+    items = [_row(row, tz, header) for row in dataset.rows(label, PAGE_SIZE, offset)]
+    # Without JS a label reloads the page: it goes back to the next row when the clip leaves
+    # the filter (the previous one for the last row).
+    for i, row in enumerate(items):
+        near = items[i + 1] if i + 1 < len(items) else (items[i - 1] if i else None)
+        row["next_id"] = near["id"] if near else ""
     total = dataset.count(label)
+    counts = dataset.counts()
     return render(request, "voice/settings_dataset.html", {
         "active": "voice", "items": items, "label": label, "filters": FILTERS,
-        "counts": dataset.counts(), "total": total, "page": page,
+        "chips": [(key, name, counts.get(key or "all", 0)) for key, name in FILTERS],
+        "counts": counts, "total": total, "page": page,
         "prev_page": page - 1 if page > 1 else None,
-        "next_page": page + 1 if page * PAGE_SIZE < total else None,
+        "next_page": page + 1 if offset + PAGE_SIZE < total else None,
+        "empty_text": EMPTY_TEXT.get(label, EMPTY_TEXT[""]), "shift": _shift(request),
         "cfg": cfg, "tz_note": tz_note(tz),
         "word_label": WAKE_WORDS.get(cfg.word, ("", ai_review.WAKE_PHRASE))[1],
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
         "ai": ai_review.status(), "ai_result": AI_RESULTS.get(request.GET.get("ai", "")),
         "speech_key_set": bool(config.speech_key()),
     })
+
+
+# What an empty list says, per filter: (heading, line).
+EMPTY_TEXT = {
+    "": ("No clips yet.", "They appear here after the wake word (or something close to it) is heard."),
+    "unlabelled": ("Nothing unlabelled.", "Every clip has a label."),
+    dataset.AI_NEEDS_REVIEW: ("Nothing needs you.", "Every clip is labelled, or the AI was sure of it."),
+    "true": ("No true wakes yet.", "Clips you or the AI label “True wake” show here."),
+    "false": ("No false wakes yet.", "Clips you or the AI label “False wake” show here."),
+    "ai": ("No clips labelled by AI.", "Review with AI labels the clips it is sure of."),
+    dataset.LIKELY_TRUE: ("No unlabelled likely-true clips.", "Clips where someone spoke after the wake show here until labelled."),
+    dataset.LIKELY_FALSE: ("No unlabelled likely-false clips.", "Clips where nobody spoke after the wake show here until labelled."),
+    dataset.NEAR_MISS: ("No unlabelled near misses.", "Clips that scored under the wake threshold show here until labelled."),
+    dataset.UNKNOWN: ("No unlabelled clips with an unknown outcome.", "Wakes whose outcome isn't clear show here until labelled."),
+}
 
 
 @require_GET
@@ -237,10 +286,97 @@ def dataset_label(request, clip_id):
     label = {"true": "true", "false": "false", "": None, "unset": None}.get(value, "bad")
     if label == "bad" or not dataset.set_label(clip_id, label):
         raise Http404
-    back = {k: v for k, v in (("label", request.POST.get("filter", "")),
+    label_filter = _filter(request.POST.get("filter", ""))
+    back = {k: v for k, v in (("label", label_filter),
                               ("page", request.POST.get("page", ""))) if v}
     url = reverse("voice_dataset") + ("?" + urlencode(back) if back else "")
+    # Back to the clip if it's still listed, else to the row that took its place.
+    near = request.POST.get("next", "")
+    if not dataset.matches(clip_id, label_filter) and dataset.CLIP_ID.match(near):
+        clip_id = near
     return HttpResponseRedirect(f"{url}#c-{clip_id}")
+
+
+# --- the page's label and Undo requests (fetch, JSON) -------------------------------------
+
+LABEL_NAMES = {"true": "True wake", "false": "False wake", None: "Cleared"}
+
+
+def _json_error(error, status, **extra):
+    return JsonResponse({"error": error, **extra}, status=status)
+
+
+def _row_html(request, clip_id, label_filter):
+    """The clip's table row as the page draws it (or "" if it's gone)."""
+    row = dataset.get(clip_id)
+    if row is None:
+        return ""
+    tz = _tz()
+    row = _row(row, tz, _header_zone(tz))
+    row["next_id"] = ""
+    return render_to_string("voice/_dataset_row.html", {"c": row, "label": label_filter, "page": ""},
+                            request=request)
+
+
+def _dest(clip_id):
+    """The filter a clip is now under, for the page to pulse: its label, else Needs you or
+    Unlabelled."""
+    row = dataset.get(clip_id) or {}
+    if row.get("label") in ("true", "false"):
+        return row["label"]
+    return dataset.AI_NEEDS_REVIEW if row.get("ai_decision") == dataset.AI_NEEDS_REVIEW else "unlabelled"
+
+
+@require_POST
+def dataset_label_json(request, clip_id):
+    """Label a clip from the page: the result, the new counts and an Undo token.
+
+    Errors are told apart for the page: 403 ``signed_out`` (not a signed-in
+    admin), 404 ``deleted`` (no such clip, e.g. pruned to make room) and 400
+    ``bad_label``.
+    """
+    if not is_admin(request):
+        return _json_error("signed_out", 403)
+    value = request.POST.get("label", "")
+    if value not in ("true", "false", "unset"):
+        return _json_error("bad_label", 400)
+    label = None if value == "unset" else value
+    label_filter = _filter(request.POST.get("filter", ""))
+    token = dataset.set_label_undoable(clip_id, label)
+    if token is None:
+        return _json_error("deleted", 404, counts=dataset.counts())
+    tz = _tz()
+    row = dataset.get(clip_id) or {}
+    return JsonResponse({
+        "token": token, "label": label, "label_name": LABEL_NAMES[label],
+        "name": f"{_short(row.get('at'), tz)} clip".strip(),
+        "stays": dataset.matches(clip_id, label_filter), "dest": _dest(clip_id),
+        "counts": dataset.counts(), "row_html": _row_html(request, clip_id, label_filter),
+    })
+
+
+@require_POST
+def dataset_restore_json(request):
+    """Undo a label from the page (compare-and-set, see :func:`voice.dataset.restore`).
+
+    409 ``changed``: the clip changed after the label, nothing was written;
+    404 ``deleted``; 410 ``expired`` (used, too old or unknown); 403 ``signed_out``.
+    """
+    if not is_admin(request):
+        return _json_error("signed_out", 403)
+    result, clip_id = dataset.restore(request.POST.get("token", ""))
+    label_filter = _filter(request.POST.get("filter", ""))
+    if result == dataset.EXPIRED:
+        return _json_error("expired", 410)
+    if result == dataset.DELETED:
+        return _json_error("deleted", 404, counts=dataset.counts())
+    if result == dataset.CHANGED:
+        return _json_error("changed", 409, counts=dataset.counts())
+    return JsonResponse({
+        "id": clip_id, "dest": _dest(clip_id), "counts": dataset.counts(),
+        "stays": dataset.matches(clip_id, label_filter),
+        "row_html": _row_html(request, clip_id, label_filter),
+    })
 
 
 @require_GET
