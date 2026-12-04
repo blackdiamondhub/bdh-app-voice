@@ -151,6 +151,12 @@ AUTO_NAMES = {dataset.LIKELY_TRUE: "Likely true", dataset.LIKELY_FALSE: "Likely 
               dataset.NEAR_MISS: "Near miss", dataset.UNKNOWN: "Unknown"}
 
 
+def score_percent(score):
+    """A score as a whole percentage, rounded exactly like the Score column's
+    ``{% widthratio score 1 100 %}``, so a reason line and the column never differ."""
+    return round((float(score) / float(1)) * float(100))
+
+
 def reason_text(row):
     """Why the AI left an unlabelled clip for an admin (shown under "Needs you"), or ""."""
     if row.get("label") or row.get("ai_decision") != dataset.AI_NEEDS_REVIEW:
@@ -159,11 +165,20 @@ def reason_text(row):
     if reason == "close":
         return f"Close to “{row.get('word_label') or 'the wake word'}” – listen to check."
     if reason == "detector":
-        return ("AI heard no wake word, but a conversation followed."
-                if row.get("fired") and (row.get("user_turns") or 0) >= 1
-                else "AI heard no wake word, but the score was high.")
+        if row.get("fired") and (row.get("user_turns") or 0) >= 1:
+            return "AI heard no wake word, but then you spoke."
+        if row.get("score") is not None:
+            return f"AI heard no wake word, but the score was {score_percent(row['score'])}%."
+        return "AI heard no wake word."
+    if reason == "no_words":  # why no words isn't enough for a false wake
+        if row.get("fired"):
+            return "AI heard no words, but the clip woke the assistant."
+        if (row.get("user_turns") or 0) >= 1:
+            return "AI heard no words, but then you spoke."
+        if row.get("score") is not None:
+            return f"AI heard no words, but the score was {score_percent(row['score'])}%."
+        return "AI heard no words."
     return {
-        "no_words": "AI heard no words, but the clip has sound.",
         "quiet": "AI heard the wake word, but the clip is very quiet.",
     }.get(reason, "")
 

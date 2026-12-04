@@ -22,6 +22,7 @@ from django.utils.html import escape
 
 from voice import ai_review, clips, config, dataset, views
 from voice.detector import SAMPLE_RATE
+from voice.tests import speech_live
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
 CLIP = "20261128T154407-9fa5e636"
@@ -83,7 +84,6 @@ SHAPELESS = [
     # Words the labeller would miss if only some fields were checked.
     {"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "...", "Confidence": 0.5}]},
     {"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey juniper"}]},
-    {"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "Hey Juniper"}]},
     {"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
     {"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hey juniper"}]},
     {"RecognitionStatus": "Success", "NBest": [{"Display": "Hey Juniper", "Lexical": 7}]},
@@ -117,24 +117,64 @@ RULE_TABLE = [
      ("7.", None)),
     ({"RecognitionStatus": "Success", "DisplayText": "Jünípér", "NBest": [{"Display": "Jünípér"}]},
      ("Jünípér", None)),  # letters in any script are words
-    # errors: words under a no-speech status, anywhere
+    # errors: words in the transcript (DisplayText, best entry) under a no-speech status
     ({"RecognitionStatus": "NoMatch", "DisplayText": "hey"}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "Lexical": "hey"}]}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": "", "ITN": "7"}]}, None),
     ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "", "MaskedITN": "hey"}]}, None),
-    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "hey"}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "hey"}, {"Display": "hey"}]}, None),
+    # other guesses after the best entry are not the transcript (the live service sends them)
+    ({"RecognitionStatus": "NoMatch", "NBest": [{"Display": ""}, {"Display": "hey"}]}, ("", None)),
+    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi"}, {"Display": ""}]}, ("Hi", None)),
     # errors: fields that disagree
     ({"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "..."}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "...", "NBest": [{"Display": "Hey Juniper"}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "Lexical": ""}]}, None),
     ({"RecognitionStatus": "Success", "DisplayText": "Hi", "NBest": [{"Display": "Hi", "ITN": "-"}]}, None),
-    ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi"}, {"Display": ""}]}, None),
     ({"RecognitionStatus": "Success", "NBest": [{"Display": "", "MaskedITN": "hi"}]}, None),
-    # errors: a field of the wrong type, or no transcript
+    # errors: a field of the wrong type in any entry, or no transcript
     ({"RecognitionStatus": "Success", "NBest": [{"Display": "Hi", "MaskedITN": None}]}, None),
     ({"RecognitionStatus": "NoMatch", "NBest": [{"Lexical": 0}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": ""}, {"Display": 7}]}, None),
+    ({"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": ""}, {"Display": "hey",
+                                                                                 "Confidence": "low"}]}, None),
     ({"RecognitionStatus": "Success"}, None),
 ]
+
+# What _phrase/transcribe make of each recorded live call (speech_live.LIVE, verbatim): the transcript, its
+# confidence, and the other guesses (every form with words, once each). The guesses are never the transcript.
+LIVE_READS = {
+    "20261201T020032-f382dc8f": ("", None, ()),
+    "20261201T032028-aac0ae3d": ("Hey, Juniper.", 0.71444356, ("Hey Juniper hey", "hey juniper hey")),
+    "20261204T021700-18de45fd": ("Hey, Jupiter.", 0.8518784, ("hey jupiter and",)),
+    "20261202T033409-bf2bded2": ("", None, ("OK", "ok", "the", "m", "hey")),
+    "20261204T222848-fcb58ad1": ("", None, ("yeah",)),
+    "20261201T022121-c5dec8ce": ("", None, ("hey cortana", "hey")),
+    "20261201T030250-a0cf7bf6": ("30 outside.", 0.07912228,
+                                 ("thirty nine", "thirty eight outside", "thirty one time", "thirty on time")),
+}
+
+
+def live_messages(clip_id):
+    """A recorded live call's messages, as the service sent them."""
+    return Raw(f"X-RequestId: 1\r\nContent-Type: application/json; charset=utf-8\r\nPath: {path}\r\n\r\n{body}"
+               for path, body in speech_live.LIVE[clip_id][1])
+
+
+def live_result(clip_id):
+    """A recorded live call's first speech.phrase body, as a dict."""
+    return json.loads(next(b for p, b in speech_live.LIVE[clip_id][1] if p == "speech.phrase"))
+
+
+def live_with_guesses(clip_id, *guesses):
+    """A recorded live call with its other guesses replaced by ``guesses`` (NBest entries)."""
+    result = live_result(clip_id)
+    result["NBest"] = result["NBest"][:1] + list(guesses)
+    return Raw((TURN_START, phrase_msg(result), phrase_msg(END_OF_DICTATION), TURN_END))
+
+
+END_OF_DICTATION = {"Id": "7b9296d0ea6648ec901ff29ba31a87dd", "RecognitionStatus": "EndOfDictation",
+                    "Offset": 30000000, "Duration": 0, "Channel": 0}  # as live
 
 
 def answers(script):
@@ -396,7 +436,31 @@ class DecideTests(SimpleTestCase):
     def test_false_wakes(self):
         self.assertEqual(self.decide("30 outside.", score=0.6), ("false", None))
         self.assertEqual(self.decide("Can you pass the salt?", fired=True, user_turns=0), ("false", None))
-        self.assertEqual(self.decide("", loud=False, score=0.5), ("false", None))  # near silence
+        self.assertEqual(self.decide("", loud=False, score=0.49), ("false", None))  # near silence, nothing for it
+        self.assertEqual(self.decide("", loud=False, score=0.5), (None, ai_review.NO_WORDS))
+
+    def test_no_words_in_a_quiet_clip_that_woke_the_assistant(self):
+        """f382dc8f: score 0.70, woke the assistant, nothing heard in a quiet clip: b12 labelled it false."""
+        for loud in (True, False):
+            self.assertEqual(self.decide("", loud=loud, fired=True, score=0.704, user_turns=0),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=True, score=0.3, user_turns=None),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=0.3, user_turns=1),
+                             (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=None), (None, ai_review.NO_WORDS), loud)
+            self.assertEqual(self.decide("", loud=loud, fired=False, score=0.49, user_turns=0), ("false", None), loud)
+
+    def test_an_other_guess_that_is_the_wake_word_keeps_a_clip_from_a_negative(self):
+        for alternates in (("Hey Juniper",), ("hey", "hey jennifer"), ("Hey Junebug",)):
+            self.assertEqual(self.decide("", score=0.3, alternates=alternates), (None, ai_review.CLOSE), alternates)
+            self.assertEqual(self.decide("Thirty outside.", score=0.3, alternates=alternates),
+                             (None, ai_review.CLOSE), alternates)
+        for alternates in ((), ("hey cortana", "hey"), ("OK", "the", "m", "hey"), ("39", "38 outside")):
+            self.assertEqual(self.decide("", score=0.3, alternates=alternates), ("false", None), alternates)
+            self.assertEqual(self.decide("Thirty outside.", score=0.3, alternates=alternates), ("false", None))
+        # A true wake stays one, whatever the other guesses.
+        self.assertEqual(self.decide("Hey, Juniper.", alternates=("hey cortana",)), ("true", None))
 
     def test_other_wake_words(self):
         self.assertEqual(ai_review.decide("Hey Jarvis.", phrase="Hey Jarvis", loud=True), ("true", None))
@@ -430,6 +494,49 @@ class ProtocolTests(SimpleTestCase):
         wav = wav or clips.wav_bytes(LOUD)
         out = asyncio.run(ai_review.transcribe(wav, "s3cret", "westus3", hints, speech))
         return out, speech.calls[0]
+
+    def test_the_live_inventory_is_complete(self):
+        """Every one of the 28 recorded calls is in one shape, and every shape has a verbatim fixture."""
+        clips_ = [c for shape in speech_live.INVENTORY.values() for c in shape[0].split()]
+        self.assertEqual((len(clips_), len(set(clips_))), (28, 28))
+        covered = {shape for shape, _ in speech_live.LIVE.values()}
+        self.assertEqual(covered, set(speech_live.INVENTORY))
+
+        def has(entry):
+            return "".join(k[0] for k in ai_review.TRANSCRIPT_FIELDS if ai_review.words(entry[k])) or "-"
+
+        for clip_id, (shape, messages) in speech_live.LIVE.items():
+            with self.subTest(clip_id):
+                listed, paths, status, best, guesses = speech_live.INVENTORY[shape]
+                self.assertIn(clip_id.split("-")[1], listed.split())
+                self.assertEqual(tuple(p for p, _ in messages), paths)
+                first, last = [json.loads(b) for p, b in messages if p == "speech.phrase"]
+                self.assertEqual(last["RecognitionStatus"], "EndOfDictation")
+                for entry in first["NBest"]:
+                    self.assertEqual(set(entry), {"Confidence", *ai_review.TRANSCRIPT_FIELDS})
+                    self.assertEqual(entry["MaskedITN"], "")
+                self.assertEqual((first["RecognitionStatus"], has(first["NBest"][0]),
+                                  [has(e) for e in first["NBest"][1:]]), (status, best, guesses))
+
+    def test_every_recorded_live_call_parses(self):
+        """The protocol rules hold for what the service really sends, replayed message by message."""
+        self.assertEqual(set(LIVE_READS), set(speech_live.LIVE))
+        for clip_id, (text, confidence, alternates) in LIVE_READS.items():
+            with self.subTest(clip_id):
+                parsed = ai_review._phrase(json.dumps(live_result(clip_id)))
+                self.assertEqual((tuple(parsed), parsed.alternates), ((text, confidence), alternates))
+                out = self.call(live_messages(clip_id))[0]
+                self.assertEqual((tuple(out), out.alternates), ((text, confidence), alternates))
+
+    def test_every_form_of_an_other_guess_is_kept(self):
+        for field in ai_review.TRANSCRIPT_FIELDS:
+            with self.subTest(field):
+                guess = {"Confidence": 0.04, "Display": "", "Lexical": "", "ITN": "", "MaskedITN": "",
+                         field: "hey juniper"}
+                parsed = ai_review._phrase(json.dumps(dict(live_result("20261201T020032-f382dc8f"),
+                                                           NBest=[live_result("20261201T020032-f382dc8f")
+                                                                  ["NBest"][0], guess])))
+                self.assertEqual((tuple(parsed), parsed.alternates), (("", None), ("hey juniper",)))
 
     def test_what_is_sent(self):
         wav = clips.wav_bytes(LOUD)
@@ -612,6 +719,74 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         r = dataset.get(clip_id)
         return r["label"], r["label_source"], r["ai_decision"], r["ai_reason"]
 
+    def test_the_clips_b12_failed_are_reviewed(self):
+        """c5dec8ce, bf2bded2, 9087b304, fbd71586: "no speech" with other guesses was an error in b12.
+        Their recorded calls, replayed (fbd71586's has private speech; it has bf2bded2's shape)."""
+        cases = [  # (fields, recorded call, what follows)
+            ({"score": 0.684, "fired": 1, "user_turns": 0}, "20261201T022121-c5dec8ce",
+             (None, None, "needs_review", ai_review.NO_WORDS)),
+            ({"score": 0.616, "fired": 1, "user_turns": 0}, "20261202T033409-bf2bded2",
+             (None, None, "needs_review", ai_review.NO_WORDS)),
+            ({"score": 0.307, "fired": 0}, "20261202T033409-bf2bded2", ("false", "ai", "applied", None)),
+            ({"score": 0.734, "fired": 1, "user_turns": 2}, "20261202T033409-bf2bded2",
+             (None, None, "needs_review", ai_review.DETECTOR)),
+        ]
+        for i, (fields, recorded, want) in enumerate(cases):
+            clip_id = self.clip(f"2026112{i}T000000-0000000{i}", **fields)
+            decision, speech = self.review(live_messages(recorded), clip_id=clip_id)
+            self.assertEqual((self.row(clip_id), len(speech.calls)), (want, 1), clip_id)
+            self.assertEqual(dataset.get(clip_id)["ai_heard"], "")
+
+    def test_a_quiet_clip_with_no_words_that_woke_the_assistant(self):
+        """f382dc8f: score 0.704, fired, nobody spoke after, a quiet clip Speech heard nothing in.
+        b12 labelled it false (its no-words check only looked at loud clips)."""
+        self.clip(CLIP, QUIET, score=0.704, fired=1, user_turns=0)
+        self.review(live_messages("20261201T020032-f382dc8f"))
+        self.assertEqual(self.row(), (None, None, "needs_review", ai_review.NO_WORDS))
+        self.assertEqual(dataset.folder(dataset.get(CLIP)), "unlabelled")
+
+    def test_the_wake_word_in_any_form_of_an_other_guess_stops_a_negative(self):
+        """The reviewer's case: the wake phrase only in an other guess's Lexical, on a loud, low-score clip
+        that didn't wake the assistant. Each form, under no speech and under other words."""
+        for i, field in enumerate(ai_review.TRANSCRIPT_FIELDS):
+            for j, recorded in enumerate(("20261201T020032-f382dc8f", "20261201T030250-a0cf7bf6")):
+                with self.subTest(field=field, recorded=recorded):
+                    clip_id = self.clip(f"2026112{i}T00000{j}-000000{i}{j}", score=0.3)
+                    guess = {"Confidence": 0.04, "Display": "", "Lexical": "", "ITN": "", "MaskedITN": "",
+                             field: "hey jennifer" if j else "hey juniper"}
+                    self.review(live_with_guesses(recorded, guess), clip_id=clip_id)
+                    self.assertEqual(self.row(clip_id), (None, None, "needs_review", ai_review.CLOSE))
+                    r = dataset.get(clip_id)  # the guess is not what was heard, nor a wake
+                    self.assertEqual((r["ai_heard"], r["ai_wake"]), ("30 outside." if j else "", 0))
+                    self.assertEqual(dataset.folder(r), "unlabelled")
+
+    def test_other_guesses_that_arent_the_wake_word_change_nothing(self):
+        """Control: the recorded guesses ("hey cortana", "OK", "thirty nine"...) leave a negative a negative."""
+        for i, recorded in enumerate(("20261201T022121-c5dec8ce", "20261202T033409-bf2bded2",
+                                      "20261204T222848-fcb58ad1", "20261201T030250-a0cf7bf6")):
+            with self.subTest(recorded):
+                clip_id = self.clip(f"2026112{i}T000000-0000000{i}", score=0.3)
+                self.review(live_messages(recorded), clip_id=clip_id)
+                self.assertEqual(self.row(clip_id), ("false", "ai", "applied", None))
+
+    def test_an_other_guess_never_makes_or_changes_a_decision_otherwise(self):
+        wake = {"Confidence": 0.3, "Display": "Hey Juniper", "Lexical": "hey juniper", "ITN": "hey juniper",
+                "MaskedITN": ""}
+        cases = [  # (fields, recorded call, what follows)
+            ({"score": 0.95, "fired": 1, "user_turns": 2}, "20261201T020032-f382dc8f",  # never a true wake
+             (None, None, "needs_review", ai_review.DETECTOR)),
+            ({"score": 0.704, "fired": 1, "user_turns": 0}, "20261201T020032-f382dc8f",
+             (None, None, "needs_review", ai_review.NO_WORDS)),
+            ({"score": 0.825, "fired": 1, "user_turns": 1}, "20261204T021700-18de45fd",
+             (None, None, "needs_review", ai_review.CLOSE)),
+            ({"score": 0.974, "fired": 1, "user_turns": 1}, "20261201T032028-aac0ae3d", ("true", "ai", "applied", None)),
+        ]
+        for i, (fields, recorded, want) in enumerate(cases):
+            with self.subTest(recorded):
+                clip_id = self.clip(f"2026112{i}T000000-0000000{i}", **fields)
+                self.review(live_with_guesses(recorded, wake), clip_id=clip_id)
+                self.assertEqual(self.row(clip_id), want)
+                self.assertEqual(dataset.get(clip_id)["ai_wake"], int(want[0] == "true"))
     def test_a_wake(self):
         """aac0ae3d: a clear "Hey Juniper" that the realtime model called "no audio"."""
         self.clip(CLIP, fired=1, score=0.974, user_turns=2)
@@ -642,7 +817,7 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(self.row(woke), (None, None, "needs_review", ai_review.NO_WORDS))
 
     def test_a_silent_clip_is_a_false_wake(self):
-        self.clip(CLIP, SILENT, score=0.5)
+        self.clip(CLIP, SILENT, score=0.4)
         self.review("")
         self.assertEqual(self.row(), ("false", "ai", "applied", None))
 
@@ -1024,6 +1199,27 @@ class MigrationTests(_DataDir, SimpleTestCase):
         self.assertIn(lid(4), dataset.to_review())
         self.assertIn(lid(6), dataset.to_review())
 
+    def test_b12_verdicts_are_redone(self):
+        """0.3.0b12 (AI_VERSION 3) labelled f382dc8f false: its verdicts go, human labels stay."""
+        ai, needs, human = "20261201T020032-f382dc8f", "20261201T025258-84d01a5b", "20261204T021700-18de45fd"
+        for clip_id in (ai, needs, human):
+            add_row(clip_id, "2026-12-01T02:00:32+00:00", fired=1, score=0.7)
+        with patch.object(dataset, "AI_VERSION", 3):
+            dataset.set_ai_verdict(ai, dict(SURE_NOT, heard="", intelligible=False), ai_review.MODEL, "false",
+                                   dataset.AI_APPLIED)
+            dataset.set_ai_verdict(needs, SURE_NOT, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "detector")
+            dataset.set_label(human, "false")
+            dataset.set_ai_verdict(human, SURE_NOT, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
+        self.assertEqual(dataset.get(ai)["label"], "false")
+        reopen()
+        for clip_id in (ai, needs):
+            r = dataset.get(clip_id)
+            self.assertEqual((r["label"], r["label_source"], r["ai_decision"], r["ai_version"], r["ai_reset"]),
+                             (None, None, None, None, 1), clip_id)
+        r = dataset.get(human)
+        self.assertEqual((r["label"], r["label_source"]), ("false", "human"))
+        self.assertEqual(sorted(dataset.to_review()), sorted([ai, needs]))
+
     def test_an_older_release_after_a_rollback(self):
         add_row(CLIP, "2026-11-28T15:44:07+00:00")
         add_row("20261129T052603-4de12bee", "2026-11-29T05:26:03+00:00")
@@ -1274,8 +1470,13 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertContains(page, "1 unlabelled clip not reviewed yet")
         self.assertContains(page, "once to Azure Speech (speech to text)")
         self.assertContains(page, "says “Hey Jarvis” word for word")  # the configured wake word
-        self.assertContains(page, "or no wake word was heard although the score was high or a conversation followed. "
-                                  "The reason shows under the badge.")
+        about = " ".join(page.content.decode().split())
+        self.assertIn("A clip that says “Hey Jarvis” word for word is labelled a true wake. A clip with other words is "
+                      "labelled a false wake, and so is a clip with no words that scored under 50% and didn't wake "
+                      "the assistant. The rest are marked <b>Needs you</b>: a word close to the wake word, the wake word "
+                      "in a very quiet clip, no words in a clip that woke the assistant or scored 50% or more, or no wake "
+                      "word although the score was high or you spoke after it. The reason shows under the badge.", about)
+        self.assertNotIn("conversation followed", about)
         self.assertContains(page, 'class="vd-badge ai"', count=1)
         self.assertContains(page, 'class="vd-badge you"', count=1)
         self.assertContains(page, ">AI: “Hey Juniper, what&#x27;s the weather?”<")  # no percentage
@@ -1288,13 +1489,23 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertContains(page, "67a682f5")
         self.assertNotContains(page, "4de12bee")
 
+    def test_a_reason_and_the_score_column_show_the_same_percent(self):
+        from django.template import Context, Template
+        column = Template("{% widthratio s 1 100 %}")
+        for score in (0.005, 0.125, 0.285, 0.495, 0.5, 0.575, 0.704, 0.705, 0.945, 0.955, 0.9949, 0.995, 1.0):
+            with self.subTest(score):
+                self.assertEqual(str(views.score_percent(score)), column.render(Context({"s": score})))
+
     def test_reasons(self):
         rows = [  # (ai_wake, reason, extra fields) -> the line under "Needs you"
             (False, "close", {}, "Close to “Hey Jarvis” – listen to check."),
-            (False, "detector", {"score": 0.95}, "AI heard no wake word, but the score was high."),
-            (False, "detector", {"fired": 1, "user_turns": 2}, "AI heard no wake word, but a conversation followed."),
+            (False, "detector", {"score": 0.95}, "AI heard no wake word, but the score was 95%."),
+            (False, "detector", {"fired": 1, "user_turns": 2}, "AI heard no wake word, but then you spoke."),
             (True, "quiet", {}, "AI heard the wake word, but the clip is very quiet."),
-            (False, "no_words", {}, "AI heard no words, but the clip has sound."),
+            (False, "no_words", {"score": 0.6}, "AI heard no words, but the score was 60%."),
+            (False, "no_words", {"score": 0.704, "fired": 1, "user_turns": 0},
+             "AI heard no words, but the clip woke the assistant."),
+            (False, "no_words", {"score": 0.3, "user_turns": 1}, "AI heard no words, but then you spoke."),
         ]
         for i, (wake, reason, fields, _) in enumerate(rows):
             clip_id = f"2026120{i}T000000-bbbbbbb{i}"

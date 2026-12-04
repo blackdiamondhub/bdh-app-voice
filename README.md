@@ -342,15 +342,22 @@ not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
 app speaks the Speech service's websocket protocol itself: the one the Speech
 SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
 messages; `speech.phrase` and `turn.end` back), which Microsoft does not
-document. If Microsoft changes it, the client fails closed. A result is
-"no words" only if its status is `NoMatch` or `InitialSilenceTimeout`, or
-`Success`, and no transcript field in it (`DisplayText`; `Display`,
-`Lexical`, `ITN`, `MaskedITN` of every `NBest` entry) has a letter or
-digit. A `Success` with words needs words in all of those fields (the
-service sends `MaskedITN` empty, so that one may be). Anything else is an
-error for that clip, never an empty transcript: words under a no-speech
-status, fields that disagree, a missing or wrong-typed field, an unknown
-status, a turn with no result or an unreadable message. The clip stays unlabelled with
+document. If Microsoft changes it, the client fails closed. These rules are
+checked against results the service really sent: `voice/tests/speech_live.py`
+lists the shape of each of 28 recorded calls (6 shapes) and replays a verbatim
+call of every shape.
+The transcript is `DisplayText` and the first `NBest` entry (`Display`,
+`Lexical`, `ITN`, `MaskedITN`); the entries after it are the
+recognizer's other, low-confidence guesses, and the service sends them even
+under `InitialSilenceTimeout` (best entry empty, guesses such as "hey" or
+"OK"). A result is "no words" only if its status is `NoMatch`,
+`InitialSilenceTimeout` or `Success` and no transcript field has a letter
+or digit. A `Success` with words needs words in all of them (the service
+sends `MaskedITN` empty, so that one may be). Anything else is an error for
+that clip, never an empty transcript: words in the transcript under a
+no-speech status, transcript fields that disagree, a missing or wrong-typed
+field in any entry, an unknown status, a turn with no result or an
+unreadable message. The clip stays unlabelled with
 `ai_decision = error`, three failed clips in a row stop the run with the
 error on the page, and nothing is labelled until the client is fixed. The
 fallback is the Speech SDK (a heavier image) or Speech's REST API for short
@@ -368,11 +375,15 @@ detector:
   model to miss them.
 - No wake phrase, but the clip woke the assistant and someone spoke after, or
   the detector scored it 90 % or more: `detector`.
-- No words at all in a clip with sound (−40 dBFS or louder): `no_words`,
-  unless the detector scored it under 50 %, it didn't wake the assistant and
-  nobody spoke; then it is a **false wake**. An empty transcript alone is
-  never taken as proof of a false wake.
-- Otherwise (other words, or near silence): a **false wake**.
+- No words at all, however loud or quiet the clip: `no_words`, unless the
+  detector scored it under 50 %, it didn't wake the assistant and nobody
+  spoke; then it is a **false wake**. An empty transcript alone is never
+  taken as proof of a false wake.
+- Otherwise (other words): a **false wake**, unless any form (`Display`,
+  `Lexical`, `ITN` or `MaskedITN`) of one of the recognizer's other guesses
+  says or is close to the wake phrase (`close`). An other guess can only keep
+  a clip from a negative label: it is never the transcript and never makes a
+  true wake.
 
 The reasons put the clip under **Needs you**, with the reason under the
 badge. An admin's label is never overwritten; a label an admin sets is
@@ -390,7 +401,10 @@ Verdicts carry the review logic's version (`ai_version`). When the app starts
 on an index with older AI verdicts (0.3.0b11 and before asked a realtime model
 once and trusted "no audio" and near misses), it drops them: AI labels,
 Needs-you marks and what the model heard are cleared, and Review with AI does
-those clips again. Human labels are never touched. Until a clip is reviewed
+those clips again. Human labels are never touched. 0.3.0b13 drops 0.3.0b12's
+verdicts the same way (it failed clips whose result carried other guesses,
+and labelled quiet clips with no words false even when they woke the
+assistant). Until a clip is reviewed
 again or labelled (`ai_reset`), the download keeps it in `unlabelled/`.
 
 Rolling back to 0.3.0b11 after this migration is safe for the index (the
