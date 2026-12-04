@@ -224,7 +224,8 @@ def _unreadable(why):
 
 
 class Transcript(tuple):
-    """``(text, confidence)``, and ``alternates``: the recognizer's other guesses (texts with words).
+    """``(text, confidence)``, and ``alternates``: the recognizer's other guesses (every form
+    with words: Display, Lexical, ITN, MaskedITN).
 
     Speech sends its best result first in NBest and lower-confidence guesses after it, also
     under ``InitialSilenceTimeout`` (where the best is empty: it decided nobody spoke). The
@@ -279,7 +280,9 @@ def _phrase(body):
     fields = [("DisplayText", result["DisplayText"])] if "DisplayText" in result else []
     if nbest:
         fields += [(k, nbest[0][k]) for k in TRANSCRIPT_FIELDS if k in nbest[0]]
-    alternates = [n["Display"] for n in nbest[1:] if words(n.get("Display"))]
+    # Every form of every other guess with words (Display, Lexical, ITN, MaskedITN), once each.
+    alternates = list(dict.fromkeys(n[k].strip() for n in nbest[1:] for k in TRANSCRIPT_FIELDS
+                                    if words(n.get(k))))
     has_words = any(words(value) for _, value in fields)
     if status != "Success":
         if has_words:

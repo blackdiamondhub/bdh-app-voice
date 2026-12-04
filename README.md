@@ -343,7 +343,9 @@ app speaks the Speech service's websocket protocol itself: the one the Speech
 SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
 messages; `speech.phrase` and `turn.end` back), which Microsoft does not
 document. If Microsoft changes it, the client fails closed. These rules are
-checked against results the service really sent (they are test fixtures).
+checked against results the service really sent: `voice/tests/speech_live.py`
+lists the shape of each of 28 recorded calls (6 shapes) and replays a verbatim
+call of every shape.
 The transcript is `DisplayText` and the first `NBest` entry (`Display`,
 `Lexical`, `ITN`, `MaskedITN`); the entries after it are the
 recognizer's other, low-confidence guesses, and the service sends them even
@@ -377,8 +379,11 @@ detector:
   detector scored it under 50 %, it didn't wake the assistant and nobody
   spoke; then it is a **false wake**. An empty transcript alone is never
   taken as proof of a false wake.
-- Otherwise (other words): a **false wake**, unless one of the recognizer's
-  other guesses says or is close to the wake phrase (`close`).
+- Otherwise (other words): a **false wake**, unless any form (`Display`,
+  `Lexical`, `ITN` or `MaskedITN`) of one of the recognizer's other guesses
+  says or is close to the wake phrase (`close`). An other guess can only keep
+  a clip from a negative label: it is never the transcript and never makes a
+  true wake.
 
 The reasons put the clip under **Needs you**, with the reason under the
 badge. An admin's label is never overwritten; a label an admin sets is

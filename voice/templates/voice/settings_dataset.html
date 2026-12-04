@@ -146,9 +146,10 @@
     The download sorts clips into <code>positive/</code>, <code>negative/</code> and <code>unlabelled/</code> by your label, else the suggestion
     (near misses count as negative, unknown outcomes stay unlabelled), with <code>metadata.jsonl</code>. Up to {{ cfg.collect_max_clips }} clips are kept; the oldest unlabelled ones are deleted first.
     <b>Review with AI</b> sends each unlabelled clip once to Azure Speech, which writes down the words in it (it gets “{{ word_label }}” as a hint and
-    gives the same words for the same clip every time). A clip that says “{{ word_label }}” word for word is labelled a true wake; one with other words, or
-    a near-silent one, a false wake. Clips are marked <b>Needs you</b> when a word is close to the wake word, there is sound but no words, the clip
-    is very quiet, or no wake word was heard although the score was high or a conversation followed. The reason shows under the badge. AI labels carry an <b>AI</b> badge
+    gives the same words for the same clip every time).     A clip that says “{{ word_label }}” word for word is labelled a true wake. A clip with other words is labelled a false wake, and so is
+        a clip with no words that scored under 50% and didn't wake the assistant. The rest are marked <b>Needs you</b>: a word close to the wake word,
+        the wake word in a very quiet clip, no words in a clip that woke the assistant or scored 50% or more, or no wake word although the score was
+        high or you spoke after it. The reason shows under the badge. AI labels carry an <b>AI</b> badge
     with what it heard, so you can spot-check and change them; <code>metadata.jsonl</code> records each label's <code>label_source</code> (<code>human</code> or <code>ai</code>).
 </div></div>
 
