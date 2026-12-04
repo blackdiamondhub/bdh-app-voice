@@ -40,11 +40,30 @@ LOUD, QUIET, SILENT = tone(3000), tone(60), tone(0)
 
 def phrase_msg(body):
     return ("X-RequestId: 1\r\nContent-Type: application/json; charset=utf-8\r\nPath: speech.phrase\r\n\r\n"
-            + json.dumps(body))
+            + (body if isinstance(body, str) else json.dumps(body)))
+
+
+class Raw(tuple):
+    """A call's messages, verbatim."""
+
+
+TURN_START = "X-RequestId: 1\r\nPath: turn.start\r\n\r\n{}"
+TURN_END = "X-RequestId: 1\r\nPath: turn.end\r\n\r\n{}"
+BARE_TURN = Raw((TURN_START, TURN_END))  # a turn with no result at all
+MALFORMED = [  # speech.phrase bodies that aren't a usable result
+    "not json", "[1, 2]", "null", '{"RecognitionStatus": "Success", "NBest": "x"}',
+    '{"RecognitionStatus": "Success", "NBest": ["x"]}',
+    '{"RecognitionStatus": "Success", "NBest": [{"Display": "hi", "Confidence": "high"}]}',
+    '{"RecognitionStatus": "Success", "NBest": [{"Display": 7}]}',
+    '{"RecognitionStatus": "Error"}', '{"RecognitionStatus": "BabbleTimeout"}', "{}",
+]
 
 
 def answers(script):
-    """The service's messages for one call: ``script`` is a transcript, a list of them, or a raw status dict."""
+    """The service's messages for one call: ``script`` is a transcript, a list of them, a raw status dict,
+    or ``Raw(messages)`` for exactly those messages."""
+    if isinstance(script, Raw):
+        return list(script)
     msgs = ["X-RequestId: 1\r\nPath: turn.start\r\n\r\n{}",
             "X-RequestId: 1\r\nPath: speech.startDetected\r\n\r\n{}", b"\x00\x00"]
     if isinstance(script, dict):
@@ -185,13 +204,27 @@ class DecideTests(SimpleTestCase):
             for loud in (True, False):
                 self.assertEqual(self.decide(heard, loud=loud, score=0.4), (None, ai_review.CLOSE), heard)
 
-    def test_a_clip_with_sound_and_no_words_is_never_a_false_wake(self):
+    def test_a_clip_with_sound_and_no_words_is_not_trusted_as_a_false_wake(self):
         """The class of bug: "no audio" about a clip with clear speech was trusted and labelled false."""
         for heard in ("", " ", "...", "?"):
-            for fired, score, turns in ((False, 0.3, None), (True, 0.6, 0), (False, None, None)):
-                label, reason = self.decide(heard, fired=fired, score=score, user_turns=turns)
-                self.assertIsNone(label, (heard, fired, score))
-                self.assertEqual(reason, ai_review.NO_WORDS)
+            # False only when everything else says so: a low score, no wake, no conversation.
+            self.assertEqual(self.decide(heard, fired=False, score=0.3, user_turns=None), ("false", None), heard)
+            self.assertEqual(self.decide(heard, fired=False, score=0.49, user_turns=0), ("false", None), heard)
+
+    def test_sound_and_no_words_with_a_score_of_half_or_more(self):
+        for score in (0.5, 0.7, 0.89):
+            self.assertEqual(self.decide("", score=score), (None, ai_review.NO_WORDS), score)
+
+    def test_sound_and_no_words_without_a_score(self):
+        self.assertEqual(self.decide("", score=None), (None, ai_review.NO_WORDS))
+
+    def test_sound_and_no_words_that_woke_the_assistant(self):
+        self.assertEqual(self.decide("", fired=True, score=0.3, user_turns=0), (None, ai_review.NO_WORDS))
+        self.assertEqual(self.decide("", fired=True, score=0.3, user_turns=None), (None, ai_review.NO_WORDS))
+
+    def test_sound_and_no_words_with_a_conversation_after(self):
+        self.assertEqual(self.decide("", fired=False, score=0.3, user_turns=1), (None, ai_review.NO_WORDS))
+        self.assertEqual(self.decide("", fired=True, score=0.3, user_turns=2), (None, ai_review.DETECTOR))
 
     def test_the_detector(self):
         self.assertEqual(self.decide("", score=0.97), (None, ai_review.DETECTOR))
@@ -271,6 +304,29 @@ class ProtocolTests(SimpleTestCase):
         with self.assertRaisesRegex(ai_review.ReviewError, "BadRequest"):
             self.call({"RecognitionStatus": "BadRequest"})
 
+    def test_a_turn_without_a_result_is_an_error_not_silence(self):
+        """Fail closed: only an explicit NoMatch/InitialSilenceTimeout (or a Success result) is "no words"."""
+        with self.assertRaisesRegex(ai_review.ReviewError, "without a result"):
+            self.call(BARE_TURN)
+        with self.assertRaisesRegex(ai_review.ReviewError, "without a result"):  # other messages aren't results
+            self.call(Raw((TURN_START, "Path: speech.hypothesis\r\n\r\n{\"Text\": \"hey\"}", b"\x00", TURN_END)))
+        self.assertEqual(self.call(Raw((phrase_msg({"RecognitionStatus": "Success", "NBest": [{"Display": ""}]}),
+                                        TURN_END)))[0], ("", None))
+
+    def test_malformed_results_are_errors(self):
+        for body in MALFORMED:
+            with self.assertRaises(ai_review.ReviewError, msg=body):
+                self.call(Raw((phrase_msg(body), TURN_END)))
+
+    def test_every_failure_of_a_call_is_a_review_error(self):
+        """_call turns whatever the protocol throws up into a ReviewError (one clip's failure, not the run's)."""
+        wav = clips.wav_bytes(LOUD)
+        for script in [Raw((phrase_msg(b), TURN_END)) for b in MALFORMED] + [
+                BARE_TURN, Raw((TURN_START,)), OSError("reset"), RuntimeError("odd"), KeyError("x"),
+                http_error(500)]:
+            with self.assertRaises(ai_review.ReviewError, msg=repr(script)):
+                ai_review._call(wav, "k", "westus3", (), FakeSpeech(script))
+
     def test_parse(self):
         self.assertEqual(ai_review._parse("X-RequestId: 1\r\npath:Speech.Phrase\r\n\r\n{\"a\": 1}"),
                          ("speech.phrase", '{"a": 1}'))
@@ -313,15 +369,23 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
                          ("Hey, Juniper.", 1, ai_review.MODEL, dataset.AI_VERSION))
         self.assertEqual(len(speech.calls), 1)
 
-    def test_a_loud_clip_with_an_empty_transcript_is_never_labelled_false(self):
+    def test_a_loud_clip_with_an_empty_transcript_is_not_trusted(self):
         for i, script in enumerate(("", {"RecognitionStatus": "NoMatch"},
                                     {"RecognitionStatus": "InitialSilenceTimeout"})):
-            clip_id = self.clip(f"2026112{i}T000000-0000000{i}", score=0.3)
+            clip_id = self.clip(f"2026112{i}T000000-0000000{i}", score=0.6)
             decision, speech = self.review(script, clip_id=clip_id)
             self.assertEqual(self.row(clip_id), (None, None, "needs_review", ai_review.NO_WORDS), script)
             self.assertEqual(dataset.folder(dataset.get(clip_id)), "unlabelled")
             self.assertEqual(len(speech.calls), 1)  # not asked again either: the transcript is final
         self.assertEqual(self.clock.sleeps, [])
+
+    def test_a_loud_clip_with_no_words_and_nothing_else_for_it(self):
+        low = self.clip("20261120T000000-00000001", score=0.3)  # low score, no wake, no conversation
+        woke = self.clip("20261121T000000-00000002", score=0.3, fired=1, user_turns=0)
+        self.review("", clip_id=low)
+        self.review("", clip_id=woke)
+        self.assertEqual(self.row(low), ("false", "ai", "applied", None))
+        self.assertEqual(self.row(woke), (None, None, "needs_review", ai_review.NO_WORDS))
 
     def test_a_silent_clip_is_a_false_wake(self):
         self.clip(CLIP, SILENT, score=0.5)
@@ -338,8 +402,9 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(self.row("20261129T000000-18de45fd"), (None, None, "needs_review", ai_review.CLOSE))
 
     def test_one_call_per_clip(self):
-        ids = [self.clip(f"2026112{i}T000000-0000000{i}", samples, score=0.4)
-               for i, samples in enumerate((LOUD, LOUD, LOUD, SILENT, QUIET))]
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", samples, score=score)
+               for i, (samples, score) in enumerate(((LOUD, 0.4), (LOUD, 0.4), (LOUD, 0.6), (SILENT, 0.4),
+                                                     (QUIET, 0.4)))]
         speech = FakeSpeech("Hey, Juniper.", "30 outside.", "", "", "Hey Juniper")
         stats = {}
         tally = ai_review.run(ids, self.cfg, "k", speech, pause=0, stats=stats)
@@ -351,6 +416,34 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(dataset.get(ids[4])["ai_reason"], ai_review.QUIET)
         self.assertEqual(dataset.to_review(), [])
         self.assertEqual(self.clock.sleeps, [])
+
+    def test_a_bare_turn_end_is_an_error_with_no_label(self):
+        self.clip(CLIP, score=0.3)  # would be a false wake if the turn were taken as "no words"
+        decision, speech = self.review(BARE_TURN, BARE_TURN, BARE_TURN)
+        self.assertEqual(decision, dataset.AI_ERROR)
+        self.assertEqual(len(speech.calls), 1 + len(ai_review.RETRY_WAITS))
+        r = dataset.get(CLIP)
+        self.assertEqual((r["label"], r["ai_decision"], r["ai_version"]), (None, "error", None))
+        self.assertIn("without a result", r["ai_error"])
+        self.assertIn(CLIP, dataset.to_review())
+
+    def test_a_malformed_result_is_one_clips_error_and_the_run_goes_on(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(3)]
+        bad = Raw((phrase_msg('{"RecognitionStatus": "Success", "NBest": ["x"]}'), TURN_END))
+        speech = FakeSpeech(bad, bad, bad, "Hey, Juniper.", "30 outside.")
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual(tally, {"done": 3, "applied": 2, "needs_review": 0, "errors": 1})
+        self.assertEqual([self.row(i)[0::2] for i in ids], [(None, "error"), ("true", "applied"),
+                                                             ("false", "applied")])
+        self.assertIn("unreadable", dataset.get(ids[0])["ai_error"])
+        self.assertNotIn("stopped", ai_review.status()["last_error"])  # one error, shown, but the run went on
+
+    def test_malformed_results_still_stop_a_run_after_errors_in_a_row(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(5)]
+        speech = FakeSpeech(*[Raw((phrase_msg("not json"), TURN_END))] * 20)
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual((tally["errors"], tally["done"]), (ai_review.MAX_ERRORS_IN_A_ROW, ai_review.MAX_ERRORS_IN_A_ROW))
+        self.assertIn("stopped", ai_review.status()["last_error"])
 
     def test_only_failed_calls_are_repeated(self):
         self.clip(CLIP)
@@ -740,6 +833,8 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertContains(page, "1 unlabelled clip not reviewed yet")
         self.assertContains(page, "once to Azure Speech (speech to text)")
         self.assertContains(page, "says “Hey Jarvis” word for word")  # the configured wake word
+        self.assertContains(page, "or no wake word was heard although the score was high or a conversation followed. "
+                                  "The reason shows under the badge.")
         self.assertContains(page, 'class="vd-badge ai"', count=1)
         self.assertContains(page, 'class="vd-badge you"', count=1)
         self.assertContains(page, ">AI: “Hey Juniper, what&#x27;s the weather?”<")  # no percentage

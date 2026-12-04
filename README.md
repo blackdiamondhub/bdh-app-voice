@@ -328,11 +328,22 @@ background thread, and shows progress. Each clip is transcribed **once**, with
 the clip's wake phrase as a hint (a phrase list: "Hey Juniper", "Juniper").
 Speech to text gives the same words for the same clip every time; a call is
 repeated only when it failed (twice more, after 2 s and 5 s), never to get
-another answer. The app speaks the Speech service's websocket protocol itself
-(the one its SDKs use), so it needs no SDK. The result is stored in its own
+another answer. The result is stored in its own
 columns (`ai_wake`, `ai_heard`: the transcript, `ai_confidence`: Speech's,
 not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
 `ai_at`, `ai_decision`, `ai_reason`, `ai_error`).
+
+**The protocol is not a public API.** To stay light in the app's 256 MB, the
+app speaks the Speech service's websocket protocol itself: the one the Speech
+SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
+messages; `speech.phrase` and `turn.end` back), which Microsoft does not
+document. If Microsoft changes it, the client fails closed: only a
+well-formed `speech.phrase` result counts (words, or an explicit `NoMatch` /
+`InitialSilenceTimeout`); a turn with no result, an unknown status or an
+unreadable message is an error for that clip. The clip stays unlabelled with
+`ai_decision = error`, three failed clips in a row stop the run with the
+error on the page, and nothing is labelled until the client is fixed (the
+Speech SDK or its REST API are the fallbacks).
 
 `ai_review.decide` labels the clip from the transcript, its level and the
 detector:
@@ -344,8 +355,10 @@ detector:
   model to miss them.
 - No wake phrase, but the clip woke the assistant and someone spoke after, or
   the detector scored it 90 % or more: `detector`.
-- No words at all in a clip with sound (−40 dBFS or louder): `no_words`.
-  An empty transcript is never taken as proof of a false wake.
+- No words at all in a clip with sound (−40 dBFS or louder): `no_words`,
+  unless the detector scored it under 50 %, it didn't wake the assistant and
+  nobody spoke; then it is a **false wake**. An empty transcript alone is
+  never taken as proof of a false wake.
 - Otherwise (other words, or near silence): a **false wake**.
 
 The reasons put the clip under **Needs you**, with the reason under the

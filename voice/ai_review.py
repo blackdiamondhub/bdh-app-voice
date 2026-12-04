@@ -12,7 +12,8 @@ with a reason (:data:`dataset.AI_REASONS`):
 - the wake phrase, word for word: a true wake (Needs you if the clip is very quiet);
 - a word close to the wake word ("Hey Jennifer", "Hey Jupiter"): Needs you;
 - no wake phrase, but the detector was sure or a conversation followed: Needs you;
-- no words at all in a clip with sound: Needs you;
+- no words at all in a clip with sound: Needs you, unless the detector scored
+  it under 50 %, it didn't wake and nobody spoke (then a false wake);
 - otherwise: a false wake.
 
 A label an admin set is never overwritten. Only an admin starts a review
@@ -44,6 +45,7 @@ MODEL = "azure-speech en-US"  # stored as the verdict's ai_model
 SPEECH_URL = ("wss://{region}.stt.speech.microsoft.com/speech/recognition/conversation/"
               "cognitiveservices/v1?language=en-US&format=detailed&profanity=raw")
 HIGH_SCORE = 0.9  # no wake phrase in a clip the detector scored this high: a human decides
+LOW_SCORE = 0.5  # sound but no words is a false wake only under this score (and no wake, no conversation)
 LOUD_DBFS = -40.0  # a clip whose loudest 100 ms reaches this has sound in it
 LOUD_WINDOW = SAMPLE_RATE // 10  # 100 ms
 CLOSE_RATIO = 0.6  # a word this similar to the wake word's name is a near miss
@@ -111,8 +113,9 @@ def decide(heard, *, phrase, loud, fired=False, score=None, user_turns=None):
         return None, CLOSE  # "Hey Jennifer" is probably a real wake misheard
     if (fired and (user_turns or 0) >= 1) or (score is not None and score >= HIGH_SCORE):
         return None, DETECTOR
-    if loud and not words(heard):
-        return None, NO_WORDS  # sound but no words: never taken as proof of a false wake
+    if loud and not words(heard) and not (score is not None and score < LOW_SCORE and not fired
+                                          and not user_turns):
+        return None, NO_WORDS  # sound but no words: not proof of a false wake unless all else says so
     return "false", None
 
 
@@ -171,8 +174,35 @@ def _parse(message):
     return path, body
 
 
-# speech.phrase statuses that mean "no (more) speech", not a failure
-QUIET_STATUSES = frozenset({"Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "EndOfDictation"})
+# speech.phrase statuses that are a result: words ("Success", possibly with empty text) or an explicit
+# "no words". Any other status, or a turn that ends without one of these, is a failed call.
+RESULT_STATUSES = frozenset({"Success", "NoMatch", "InitialSilenceTimeout"})
+
+
+def _phrase(body):
+    """``(text, confidence)`` of a speech.phrase body; ReviewError unless it is a well-formed result."""
+    try:
+        result = json.loads(body)
+    except ValueError as exc:
+        raise ReviewError(f"Azure Speech sent an unreadable result: {exc}") from exc
+    if not isinstance(result, dict):
+        raise ReviewError("Azure Speech sent an unreadable result")
+    status = result.get("RecognitionStatus")
+    if status not in RESULT_STATUSES:
+        raise ReviewError(f"Azure Speech: {status}"[:200])
+    if status != "Success":
+        return "", None
+    nbest = result.get("NBest")
+    if nbest is not None and not isinstance(nbest, list):
+        raise ReviewError("Azure Speech sent an unreadable result")
+    best = nbest[0] if nbest else {}
+    if not isinstance(best, dict):
+        raise ReviewError("Azure Speech sent an unreadable result")
+    text = best.get("Display") or result.get("DisplayText") or ""
+    confidence = best.get("Confidence")
+    if not isinstance(text, str) or not (confidence is None or isinstance(confidence, (int, float))):
+        raise ReviewError("Azure Speech sent an unreadable result")
+    return text.strip(), (float(confidence) if text.strip() and confidence is not None else None)
 
 
 async def transcribe(wav, key, region, hints=(), connect=None):
@@ -196,24 +226,22 @@ async def transcribe(wav, key, region, hints=(), connect=None):
         for i in range(0, len(wav), CHUNK):
             await ws.send(_audio(request_id, wav[i:i + CHUNK]))
         await ws.send(_audio(request_id, b""))
-        texts, confidences = [], []
+        texts, confidences, results = [], [], 0
         while True:
             message = await ws.recv()
             if isinstance(message, bytes):
                 continue
             path, body = _parse(message)
             if path == "speech.phrase":
-                result = json.loads(body or "{}")
-                status = result.get("RecognitionStatus")
-                if status not in QUIET_STATUSES:
-                    raise ReviewError(f"Azure Speech: {status}")
-                best = (result.get("NBest") or [{}])[0]
-                text = (best.get("Display") or result.get("DisplayText") or "").strip()
-                if status == "Success" and text:
+                text, confidence = _phrase(body)
+                results += 1
+                if text:
                     texts.append(text)
-                    if best.get("Confidence") is not None:
-                        confidences.append(float(best["Confidence"]))
+                if confidence is not None:
+                    confidences.append(confidence)
             elif path == "turn.end":
+                if not results:  # fail closed: no result is not "no words"
+                    raise ReviewError("Azure Speech ended the turn without a result")
                 return " ".join(texts)[:300], (min(confidences) if confidences else None)
 
 
@@ -236,6 +264,8 @@ def _call(wav, key, region, hints, connect):
         if code == 429:
             raise ReviewError("Azure Speech rate limit (HTTP 429)") from exc
         raise ReviewError(f"{type(exc).__name__}: {exc}"[:300]) from exc
+    except Exception as exc:  # anything else the protocol throws up is this clip's failure, not the run's
+        raise ReviewError(f"Azure Speech: {type(exc).__name__}: {exc}"[:300]) from exc
 
 
 def phrase_of(row, cfg=None):

@@ -31,6 +31,7 @@
     .vd-ai { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 14px 16px; margin-bottom: 12px; }
     .vd-ai .txt { flex: 1 1 300px; min-width: 0; font-size: 14px; line-height: 1.5; }
     .vd-ai .txt small { display: block; color: var(--mut); font-size: 12.5px; }
+    .vd-ai .txt small.vd-no { color: var(--red); font-weight: 600; }
     .vd-ai form { margin: 0; }
     .vd-ai button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
     .vd-ai button[disabled] { opacity: .5; cursor: default; }
@@ -146,8 +147,8 @@
     (near misses count as negative, unknown outcomes stay unlabelled), with <code>metadata.jsonl</code>. Up to {{ cfg.collect_max_clips }} clips are kept; the oldest unlabelled ones are deleted first.
     <b>Review with AI</b> sends each unlabelled clip once to Azure Speech, which writes down the words in it (it gets “{{ word_label }}” as a hint and
     gives the same words for the same clip every time). A clip that says “{{ word_label }}” word for word is labelled a true wake; one with other words, or
-        a near-silent one, a false wake. Clips with a word close to the wake word, with sound but no words, that are very quiet, or where the
-    detector was sure but no wake word was heard are marked <b>Needs you</b>, with the reason under the badge. AI labels carry an <b>AI</b> badge
+    a near-silent one, a false wake. Clips are marked <b>Needs you</b> when a word is close to the wake word, there is sound but no words, the clip
+    is very quiet, or no wake word was heard although the score was high or a conversation followed. The reason shows under the badge. AI labels carry an <b>AI</b> badge
     with what it heard, so you can spot-check and change them; <code>metadata.jsonl</code> records each label's <code>label_source</code> (<code>human</code> or <code>ai</code>).
 </div></div>
 
