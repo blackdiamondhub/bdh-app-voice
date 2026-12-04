@@ -327,10 +327,13 @@ key** and **Azure Speech region** in the Voice settings), one at a time on a
 background thread, and shows progress. Each clip is transcribed **once**, with
 the clip's wake phrase as a hint (a phrase list: "Hey Juniper", "Juniper").
 A call is repeated only when it failed (twice more, after 2 s and 5 s, or as
-long as an HTTP 429's `Retry-After` asks), never to get another answer. A
-clip gets 20 s per call, connect to close, and 70 s in all, waits included;
-if Azure asks to wait longer than that, the run stops and the rest wait for
-the next one. The result is stored in its own
+long as an HTTP 429's `Retry-After` asks, in seconds or as an HTTP date),
+never to get another answer. A call gets 20 s, connect to close; one that
+runs out has its socket dropped within 1 s more, without waiting for a close
+handshake. A clip gets 3 × 21 s plus the waits (70 s) in all. If Azure asks
+to wait longer than that, or asks to wait at all on the clip's last try, or
+sends a `Retry-After` the app can't read, the run stops there and the rest
+wait for the next press. The result is stored in its own
 columns (`ai_wake`, `ai_heard`: the transcript, `ai_confidence`: Speech's,
 not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
 `ai_at`, `ai_decision`, `ai_reason`, `ai_error`).
@@ -342,8 +345,10 @@ messages; `speech.phrase` and `turn.end` back), which Microsoft does not
 document. If Microsoft changes it, the client fails closed: only a
 well-formed `speech.phrase` result counts (a transcript, which may be empty,
 or an explicit `NoMatch` / `InitialSilenceTimeout`); a turn with no result,
-an unknown status, a missing or wrong-typed field or an unreadable message is
-an error for that clip, never an empty transcript. The clip stays unlabelled with
+an unknown status, a missing or wrong-typed field, transcript fields that
+disagree (words in `DisplayText` but an empty `Display`, or the other way
+round) or an unreadable message is an error for that clip, never an empty
+transcript. The clip stays unlabelled with
 `ai_decision = error`, three failed clips in a row stop the run with the
 error on the page, and nothing is labelled until the client is fixed. The
 fallback is the Speech SDK (a heavier image) or Speech's REST API for short

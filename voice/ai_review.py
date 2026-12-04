@@ -24,13 +24,16 @@ A label an admin set is never overwritten. Only an admin starts a review
 import asyncio
 import json
 import logging
+import math
 import re
 import threading
 import time
 import uuid
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+from email.utils import parsedate_to_datetime
 
 import numpy as np
 import websockets
@@ -52,8 +55,10 @@ LOUD_WINDOW = SAMPLE_RATE // 10  # 100 ms
 CLOSE_RATIO = 0.6  # a word this similar to the wake word's name is a near miss
 GREETINGS = frozenset({"hey", "hi", "hay", "ok", "okay", "hello"})
 CALL_TIMEOUT = 20.0  # seconds for one transcription, connect to the socket closed
+TEARDOWN = 1.0  # at most this long, after a call timed out, to drop its socket
 RETRY_WAITS = (2.0, 5.0)  # after a failed call (Speech's free tier turns calls away now and then)
-CLIP_BUDGET = 3 * CALL_TIMEOUT + sum(RETRY_WAITS)  # seconds for a clip: its calls and the waits between
+# Seconds for a clip: its calls (each with its teardown) and the waits between.
+CLIP_BUDGET = 3 * (CALL_TIMEOUT + TEARDOWN) + sum(RETRY_WAITS)
 CHUNK = 3200  # bytes of WAV per audio message (100 ms)
 PAUSE = 0.0  # extra seconds between clips
 MAX_ERRORS_IN_A_ROW = 3  # then the run stops (a bad key, the service is down...)
@@ -249,6 +254,12 @@ def _phrase(body):
         if "Display" not in nbest[0]:
             raise _unreadable("no Display")
         text, confidence = nbest[0]["Display"], nbest[0].get("Confidence")
+        # Every form of the best result must agree on whether words were heard: a transcript
+        # in one field and "" in another is not an explicit "no words".
+        forms = [text] + [nbest[0].get(k) for k in ("Lexical", "ITN")] + (
+            [display] if "DisplayText" in result else [])
+        if len({bool(f.strip()) for f in forms if isinstance(f, str)}) > 1:
+            raise _unreadable("its transcript fields disagree")
     elif "DisplayText" in result:
         text, confidence = display, None
     else:
@@ -257,17 +268,21 @@ def _phrase(body):
     return text, (float(confidence) if text and confidence is not None else None)
 
 
-async def transcribe(wav, key, region, hints=(), connect=None):
+async def transcribe(wav, key, region, hints=(), connect=None, held=None):
     """One transcription of a 16 kHz mono WAV (bytes): ``(text, confidence)``.
 
     ``text`` is "" when no words were recognized; ``confidence`` is the
-    lowest of the recognized phrases', or None.
+    lowest of the recognized phrases', or None. ``held["ws"]`` is the open
+    socket, for :func:`_call` to drop it if the call runs out of time.
     """
     connect = connect or websockets.connect
     request_id = uuid.uuid4().hex.upper()
     url = SPEECH_URL.format(region=region)
     headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": uuid.uuid4().hex.upper()}
-    async with connect(url, additional_headers=headers, open_timeout=CALL_TIMEOUT) as ws:
+    async with connect(url, additional_headers=headers, open_timeout=CALL_TIMEOUT,
+                       close_timeout=TEARDOWN) as ws:
+        if held is not None:
+            held["ws"] = ws
         await ws.send(_text("speech.config", request_id, {"context": {
             "system": {"name": "bdh-app-voice", "version": "1"},
             "os": {"platform": "Linux", "name": "bdh", "version": "1"},
@@ -306,20 +321,73 @@ def _status_code(exc):
 
 
 def _retry_after(exc):
-    """The seconds of an HTTP error's ``Retry-After`` (a number of seconds), or None."""
+    """The seconds an HTTP error's ``Retry-After`` asks us to wait, or None without one.
+
+    Both forms count: a number of seconds, or an HTTP date (0 once it has passed).
+    A header we can't read is taken as "a long time" (``inf``): waiting too long
+    costs a press of the button, retrying too early can get the key throttled.
+    """
     headers = getattr(getattr(exc, "response", None), "headers", None)
     try:
-        value = float(headers.get("Retry-After"))
-    except (AttributeError, TypeError, ValueError):
+        value = headers.get("Retry-After")
+    except AttributeError:
         return None
-    return value if 0 <= value < 86400 else None
+    if value is None:
+        return None
+    value = str(value).strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError, IndexError):
+            return math.inf
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    return seconds if math.isfinite(seconds) and seconds >= 0 else math.inf
+
+
+def _waiting(retry_after):
+    wait = f" {retry_after:.0f} s" if math.isfinite(retry_after) else ""
+    return ReviewError(f"Azure Speech asked to wait{wait}; stopped, press Review with AI again later",
+                       defer=True)
+
+
+def _run_bounded(make, timeout):
+    """Run the coroutine ``make(held)`` for at most ``timeout`` s, then at most :data:`TEARDOWN`
+    s more to drop its socket: :func:`asyncio.wait_for` (and ``asyncio.run``) would wait for
+    the socket's close handshake however long it takes."""
+    held = {}
+    loop = asyncio.new_event_loop()
+    executor = ThreadPoolExecutor(max_workers=1)  # name lookups; never waited for at the end
+    loop.set_default_executor(executor)
+    task = loop.create_task(make(held))
+    try:
+        loop.run_until_complete(asyncio.wait({task}, timeout=timeout))
+        if not task.done():
+            task.cancel()
+            transport = getattr(held.get("ws"), "transport", None)
+            if transport is not None:
+                transport.abort()  # the socket goes now, without a close handshake
+            loop.run_until_complete(asyncio.wait({task}, timeout=TEARDOWN))
+            if not task.done():
+                task._log_destroy_pending = False  # left behind on purpose, with its loop
+            elif not task.cancelled():
+                task.exception()  # retrieved: the timeout is the error
+            raise asyncio.TimeoutError
+        return task.result()
+    finally:
+        loop.close()
+        executor.shutdown(wait=False)
 
 
 def _call(wav, key, region, hints, connect, timeout=None):
-    """One transcription, socket closed included, within ``timeout`` s; :class:`ReviewError` if it failed."""
+    """One transcription, socket closed included, within ``timeout`` s (plus at most
+    :data:`TEARDOWN` s to drop a socket that ran out of time); :class:`ReviewError` if it failed."""
     timeout = CALL_TIMEOUT if timeout is None else timeout
     try:
-        return asyncio.run(asyncio.wait_for(transcribe(wav, key, region, hints, connect), timeout))
+        return _run_bounded(lambda held: transcribe(wav, key, region, hints, connect, held), timeout)
     except ReviewError:
         raise
     except (OSError, asyncio.TimeoutError, ValueError, websockets.exceptions.WebSocketException) as exc:
@@ -367,15 +435,14 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
     for wait in (0.0,) + RETRY_WAITS:
         if problem is not None:
             wait = max(wait, problem.retry_after or 0.0)
-            left = CLIP_BUDGET - (clock.now() - start) - wait
+            left = CLIP_BUDGET - (clock.now() - start) - wait - TEARDOWN
             if problem.retry_after is not None and left < CALL_TIMEOUT:
-                raise ReviewError(f"Azure Speech asked to wait {problem.retry_after:.0f} s; "
-                                  "stopped, press Review with AI again later", defer=True)
+                raise _waiting(problem.retry_after)
             if left <= 0:
                 break
             clock.sleep(wait)
             beat()
-        timeout = min(CALL_TIMEOUT, CLIP_BUDGET - (clock.now() - start))
+        timeout = min(CALL_TIMEOUT, CLIP_BUDGET - (clock.now() - start) - TEARDOWN)
         if timeout <= 0:
             break
         stats["calls"] = stats.get("calls", 0) + 1
@@ -391,6 +458,9 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
                    "intelligible": bool(words(heard))}
         decision = dataset.AI_APPLIED if label else dataset.AI_NEEDS_REVIEW
         return label, decision, reason, verdict
+    if problem is not None and problem.retry_after:
+        # The last try was told to wait: the next clip must not go straight to Azure either.
+        raise _waiting(problem.retry_after)
     raise problem or ReviewError("no time left for this clip")
 
 

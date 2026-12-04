@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import io
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -74,6 +75,11 @@ SHAPELESS = [
     {"RecognitionStatus": "NoMatch", "DisplayText": 5},
     {"RecognitionStatus": "NoMatch", "DisplayText": "Hey Juniper"},  # "no match" with words
     {"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "hey"}]},
+    # Fields that disagree on whether there were words: not an explicit "no words".
+    {"RecognitionStatus": "Success", "DisplayText": "Hey Juniper", "NBest": [{"Display": "", "Confidence": 0.0}]},
+    {"RecognitionStatus": "Success", "DisplayText": "", "NBest": [{"Display": "Hey Juniper", "Confidence": 0.8}]},
+    {"RecognitionStatus": "Success", "DisplayText": "", "NBest": [{"Display": "", "Lexical": "hey juniper"}]},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": " ", "ITN": "hey juniper"}]},
 ]
 # Explicit "no words" results.
 EMPTY = [
@@ -148,13 +154,47 @@ class HangOnClose:
         self.script = script
 
 
+class SlowClose:
+    """A socket that never answers and whose close takes ``seconds`` even when cancelled.
+
+    ``on_abort=True``: like a real socket, dropping the transport ends the close at once."""
+
+    def __init__(self, seconds, on_abort=False):
+        self.seconds, self.on_abort, self.aborted, self.sent = seconds, on_abort, False, []
+        self.dropped = asyncio.Event()
+        self.transport = self
+
+    def abort(self):
+        self.aborted = True
+        if self.on_abort:
+            self.dropped.set()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        end = time.monotonic() + self.seconds
+        while time.monotonic() < end and not self.dropped.is_set():
+            try:
+                await asyncio.wait_for(self.dropped.wait(), end - time.monotonic())
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass  # a stubborn close handshake: cancelling doesn't end it
+        return False
+
+    async def send(self, message):
+        self.sent.append(message)
+
+    async def recv(self):
+        await asyncio.Event().wait()
+
+
 class FakeSpeech:
     """Each call (one websocket) gets the next script: a transcript or an exception to fail with."""
 
     def __init__(self, *scripts, during=None):
         self.scripts, self.during, self.calls = list(scripts), during, []
 
-    def __call__(self, url, additional_headers=None, open_timeout=None):
+    def __call__(self, url, additional_headers=None, open_timeout=None, close_timeout=None):
         sock = FakeSocket(self.scripts.pop(0) if self.scripts else "", self.during)
         self.during = None
         self.calls.append({"url": url, "headers": additional_headers, "sock": sock})
@@ -442,12 +482,31 @@ class ProtocolTests(SimpleTestCase):
         with self.assertRaisesRegex(ai_review.ReviewError, "ConnectionClosed"):
             ai_review._call(wav, "k", "westus3", (), FakeSpeech(CLOSED))
 
+    def test_a_timed_out_call_does_not_wait_for_a_slow_close(self):
+        """A call that never answers and whose close handshake drags on still ends near its deadline."""
+        wav = clips.wav_bytes(LOUD)
+        with patch.object(ai_review, "TEARDOWN", 0.2):
+            for sock, aborts_close in ((SlowClose(5.0), False), (SlowClose(5.0, on_abort=True), True)):
+                began = time.monotonic()
+                with self.assertRaisesRegex(ai_review.ReviewError, "didn't answer within"):
+                    ai_review._call(wav, "k", "westus3", (), lambda *a, **k: sock, timeout=0.2)
+                took = time.monotonic() - began
+                self.assertTrue(sock.aborted)  # the socket was dropped, not closed politely
+                self.assertLess(took, 0.2 + 0.2 + 0.3)  # timeout + teardown, with slack; not 5 s
+                if aborts_close:
+                    self.assertLess(took, 0.2 + 0.15)
+
     def test_a_rate_limit_keeps_its_retry_after(self):
         wav = clips.wav_bytes(LOUD)
-        for header, want in (("30", 30.0), (None, None), ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("-1", None)):
+        for header, want in (("30", 30.0), ("0", 0.0), (None, None), ("Wed, 21 Oct 2026 07:28:00 GMT", 0.0),
+                             ("-1", math.inf), ("soon", math.inf), ("nan", math.inf)):
             with self.assertRaises(ai_review.ReviewError) as caught:
                 ai_review._call(wav, "k", "westus3", (), FakeSpeech(http_error(429, header)))
             self.assertEqual(caught.exception.retry_after, want, header)
+        future = "Fri, 01 Jan 2100 00:00:00 GMT"  # an HTTP date still to come: wait until then
+        with self.assertRaises(ai_review.ReviewError) as caught:
+            ai_review._call(wav, "k", "westus3", (), FakeSpeech(http_error(429, future)))
+        self.assertGreater(caught.exception.retry_after, 365 * 86400)
 
     def test_parse(self):
         self.assertEqual(ai_review._parse("X-RequestId: 1\r\npath:Speech.Phrase\r\n\r\n{\"a\": 1}"),
@@ -608,6 +667,33 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertIn("asked to wait 600 s", status["last_error"])
         self.assertEqual(status["pending"], 3)  # all three wait for the next run, none labelled
         self.assertEqual([self.row(i)[0] for i in ids], [None, None, None])
+
+    def test_a_rate_limit_on_the_last_try_stops_the_run(self):
+        """Told to wait on its last allowed try, a clip stops the run: the next clip is not sent."""
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
+        for header, shown in (("600", "asked to wait 600 s"), ("Fri, 01 Jan 2100 00:00:00 GMT", "asked to wait"),
+                              ("garbage", "asked to wait;")):
+            with self.subTest(header):
+                speech = FakeSpeech(OSError("reset"), OSError("reset"), http_error(429, header), "Hey Juniper")
+                tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+                self.assertEqual(len(speech.calls), 3)  # the second clip never went to Azure
+                self.assertEqual(self.clock.sleeps[-2:], list(ai_review.RETRY_WAITS))
+                self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+                status = ai_review.status()
+                self.assertFalse(status["running"])
+                self.assertIn(shown, status["last_error"])
+                self.assertIn("press Review with AI again later", status["last_error"])
+                self.assertEqual([self.row(i)[0] for i in ids], [None, None])
+
+    def test_a_short_retry_after_on_the_last_try_still_stops_the_run(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(2)]
+        speech = FakeSpeech(OSError("reset"), OSError("reset"), http_error(429, 1), "Hey Juniper")
+        ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual(len(speech.calls), 3)
+        ids2 = [self.clip("20261130T000000-00000009")]  # without a Retry-After, the run goes on as before
+        speech = FakeSpeech(OSError("reset"), OSError("reset"), http_error(429), "Hey Juniper")
+        tally = ai_review.run(ids2 + [ids[1]], self.cfg, "k", speech, pause=0)
+        self.assertEqual((len(speech.calls), tally["done"]), (4, 2))
 
     def test_a_service_that_never_answers_is_bounded_per_clip(self):
         self.clip(CLIP)
