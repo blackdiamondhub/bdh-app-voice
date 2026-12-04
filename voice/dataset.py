@@ -242,6 +242,9 @@ def set_label(clip_id, label):
         db = _connect()
         try:
             with db:
+                # The write lock first: an AI review in another worker can't land between reading
+                # the clip's decision and writing the label (_db_lock only covers this process).
+                db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT ai_decision, ai_version FROM clips WHERE id = ?",
                                  (clip_id,)).fetchone()
                 if row is None:

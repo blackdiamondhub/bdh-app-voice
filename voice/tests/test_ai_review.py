@@ -1,8 +1,10 @@
 import asyncio
+import contextlib
 import io
 import json
 import sqlite3
 import threading
+import time
 import zipfile
 from datetime import datetime
 from unittest.mock import patch
@@ -57,6 +59,31 @@ MALFORMED = [  # speech.phrase bodies that aren't a usable result
     '{"RecognitionStatus": "Success", "NBest": [{"Display": 7}]}',
     '{"RecognitionStatus": "Error"}', '{"RecognitionStatus": "BabbleTimeout"}', "{}",
 ]
+# Well-formed JSON with a known status, but no transcript the client can trust: never "no words".
+SHAPELESS = [
+    {"RecognitionStatus": "Success"},  # no transcript at all
+    {"RecognitionStatus": "Success", "NBest": []},
+    {"RecognitionStatus": "Success", "NBest": [{"Confidence": 0.9}]},  # a best result without its text
+    {"RecognitionStatus": "Success", "NBest": [{"Display": 0}]},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": None}]},
+    {"RecognitionStatus": "Success", "DisplayText": 0},
+    {"RecognitionStatus": "Success", "DisplayText": None},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": "hi", "Confidence": True}]},
+    {"RecognitionStatus": "NoMatch", "NBest": "x"},
+    {"RecognitionStatus": "NoMatch", "NBest": [1]},
+    {"RecognitionStatus": "NoMatch", "DisplayText": 5},
+    {"RecognitionStatus": "NoMatch", "DisplayText": "Hey Juniper"},  # "no match" with words
+    {"RecognitionStatus": "InitialSilenceTimeout", "NBest": [{"Display": "hey"}]},
+]
+# Explicit "no words" results.
+EMPTY = [
+    {"RecognitionStatus": "Success", "DisplayText": ""},
+    {"RecognitionStatus": "Success", "DisplayText": "", "NBest": [{"Display": "", "Confidence": 0.0}]},
+    {"RecognitionStatus": "Success", "NBest": [{"Display": " "}]},
+    {"RecognitionStatus": "NoMatch"},
+    {"RecognitionStatus": "NoMatch", "DisplayText": "", "NBest": []},
+    {"RecognitionStatus": "InitialSilenceTimeout"},
+]
 
 
 def answers(script):
@@ -75,6 +102,7 @@ def answers(script):
                                         "NBest": [{"Confidence": 0.7 - i / 10, "Display": text}]}))
             else:
                 msgs.append(phrase_msg({"RecognitionStatus": "InitialSilenceTimeout"}))
+    msgs.append(phrase_msg({"RecognitionStatus": "EndOfDictation"}))  # as the service ends every turn
     msgs.append("X-RequestId: 1\r\nPath: turn.end\r\n\r\n{}")
     return msgs
 
@@ -82,14 +110,18 @@ def answers(script):
 class FakeSocket:
     def __init__(self, script, during=None):
         self.script, self.during, self.sent = script, during, []
+        self.hang_on_close = isinstance(script, HangOnClose)
 
     async def __aenter__(self):
         if isinstance(self.script, BaseException):
             raise self.script
-        self.inbox = answers(self.script)
+        self.inbox = [] if self.script in (HANG, CLOSED) else answers(
+            self.script.script if self.hang_on_close else self.script)
         return self
 
     async def __aexit__(self, *exc):
+        if self.hang_on_close:
+            await asyncio.Event().wait()  # the close handshake never finishes
         return False
 
     async def send(self, message):
@@ -99,7 +131,21 @@ class FakeSocket:
         if self.during:  # something else happens while the clip is being transcribed
             self.during()
             self.during = None
+        if self.script is HANG:
+            await asyncio.Event().wait()  # connected, but never answers
+        if self.script is CLOSED:
+            raise websockets.exceptions.ConnectionClosedError(None, None)
         return self.inbox.pop(0)
+
+
+HANG, CLOSED = object(), object()  # scripts: a service that never answers, or drops the socket
+
+
+class HangOnClose:
+    """A script whose answer arrives but whose socket never closes."""
+
+    def __init__(self, script):
+        self.script = script
 
 
 class FakeSpeech:
@@ -115,17 +161,25 @@ class FakeSpeech:
         return sock
 
 
-def http_error(code):
-    return websockets.exceptions.InvalidStatus(
-        websockets.http11.Response(code, "Nope", websockets.datastructures.Headers()))
+def http_error(code, retry_after=None):
+    headers = websockets.datastructures.Headers()
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return websockets.exceptions.InvalidStatus(websockets.http11.Response(code, "Nope", headers))
 
 
 class FakeClock:
+    """Sleeps take no time but count, on top of the real time that passes."""
+
     def __init__(self):
         self.sleeps = []
+        self.start = time.monotonic()
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
+
+    def now(self):
+        return time.monotonic() - self.start + sum(self.sleeps)
 
 
 class _Fast:
@@ -204,6 +258,26 @@ class DecideTests(SimpleTestCase):
             for loud in (True, False):
                 self.assertEqual(self.decide(heard, loud=loud, score=0.4), (None, ai_review.CLOSE), heard)
 
+    def test_a_greeting_and_a_name_that_starts_like_the_wake_word_goes_to_an_admin(self):
+        """Spelled too differently for the similarity test, but still probably the wake word misheard."""
+        for heard in ("Hey Junebug.", "Hey, Juno.", "Hi Jen.", "Okay, Jude, turn it up.", "Hello, Joan?",
+                      "So hey, Jake."):
+            self.assertEqual(self.decide(heard, score=0.3, fired=False, user_turns=0), (None, ai_review.CLOSE),
+                             heard)
+
+    def test_the_greeting_check_uses_the_clips_own_wake_phrase(self):
+        decide = ai_review.decide
+        self.assertEqual(decide("Hey Jamie.", phrase="Hey Jarvis", loud=True, score=0.3), (None, ai_review.CLOSE))
+        self.assertEqual(decide("Hey Mike.", phrase="Hey Mycroft", loud=True, score=0.3), (None, ai_review.CLOSE))
+        self.assertEqual(decide("Hey Jamie.", phrase="Hey Mycroft", loud=True, score=0.3), ("false", None))
+        self.assertEqual(decide("Hey Alex.", phrase="Alexa", loud=True, score=0.3), (None, ai_review.CLOSE))
+        self.assertEqual(decide("Hey Andy.", phrase="Alexa", loud=True, score=0.3), ("false", None))
+
+    def test_clean_negatives_are_still_labelled(self):
+        for heard in ("Thirty outside.", "Can you pass the salt?", "Hey, how are you?", "Hey Google.",
+                      "OK, see you tomorrow.", "Jump in the car."):
+            self.assertEqual(self.decide(heard, score=0.3, fired=False, user_turns=0), ("false", None), heard)
+
     def test_a_clip_with_sound_and_no_words_is_not_trusted_as_a_false_wake(self):
         """The class of bug: "no audio" about a clip with clear speech was trusted and labelled false."""
         for heard in ("", " ", "...", "?"):
@@ -239,7 +313,10 @@ class DecideTests(SimpleTestCase):
 
     def test_other_wake_words(self):
         self.assertEqual(ai_review.decide("Hey Jarvis.", phrase="Hey Jarvis", loud=True), ("true", None))
+        # Another wake phrase that starts like this one goes to an admin too (the greeting check is generous).
         self.assertEqual(ai_review.decide("Hey, Juniper.", phrase="Hey Jarvis", loud=True, score=0.5),
+                         (None, ai_review.CLOSE))
+        self.assertEqual(ai_review.decide("Hey, Mycroft.", phrase="Hey Jarvis", loud=True, score=0.5),
                          ("false", None))
         self.assertEqual(ai_review.decide("Alexis", phrase="Alexa", loud=True), (None, ai_review.CLOSE))
 
@@ -299,6 +376,22 @@ class ProtocolTests(SimpleTestCase):
                          ("Hey, Juniper. What's the weather?", 0.6))
         self.assertEqual(self.call("")[0], ("", None))
         self.assertEqual(self.call({"RecognitionStatus": "NoMatch"})[0], ("", None))
+        # What the service sent in a live check (format=detailed): a result, then the end-of-audio marker.
+        live = Raw((TURN_START, phrase_msg({
+            "Id": "52d6", "RecognitionStatus": "Success", "Offset": 700000, "Duration": 11600000, "Channel": 0,
+            "DisplayText": "Hey, Jarvis.",
+            "NBest": [{"Confidence": 0.8687811, "Lexical": "Hey Jarvis", "ITN": "Hey Jarvis", "MaskedITN": "",
+                       "Display": "Hey, Jarvis."}]}),
+            phrase_msg({"Id": "8011", "RecognitionStatus": "EndOfDictation", "Offset": 19800000, "Duration": 0,
+                        "Channel": 0}), TURN_END))
+        self.assertEqual(self.call(live)[0], ("Hey, Jarvis.", 0.8687811))
+        silence = Raw((TURN_START, phrase_msg({
+            "Id": "6fa6", "RecognitionStatus": "InitialSilenceTimeout", "Offset": 0, "Duration": 30000000,
+            "Channel": 0, "DisplayText": "",
+            "NBest": [{"Confidence": 0.0, "Lexical": "", "ITN": "", "MaskedITN": "", "Display": ""}]}),
+            phrase_msg({"Id": "f9df", "RecognitionStatus": "EndOfDictation", "Offset": 30000000, "Duration": 0,
+                        "Channel": 0}), TURN_END))
+        self.assertEqual(self.call(silence)[0], ("", None))
 
     def test_a_failed_recognition_is_an_error_not_silence(self):
         with self.assertRaisesRegex(ai_review.ReviewError, "BadRequest"):
@@ -310,6 +403,8 @@ class ProtocolTests(SimpleTestCase):
             self.call(BARE_TURN)
         with self.assertRaisesRegex(ai_review.ReviewError, "without a result"):  # other messages aren't results
             self.call(Raw((TURN_START, "Path: speech.hypothesis\r\n\r\n{\"Text\": \"hey\"}", b"\x00", TURN_END)))
+        with self.assertRaisesRegex(ai_review.ReviewError, "without a result"):  # nor is the end-of-audio marker
+            self.call(Raw((phrase_msg({"RecognitionStatus": "EndOfDictation"}), TURN_END)))
         self.assertEqual(self.call(Raw((phrase_msg({"RecognitionStatus": "Success", "NBest": [{"Display": ""}]}),
                                         TURN_END)))[0], ("", None))
 
@@ -317,6 +412,16 @@ class ProtocolTests(SimpleTestCase):
         for body in MALFORMED:
             with self.assertRaises(ai_review.ReviewError, msg=body):
                 self.call(Raw((phrase_msg(body), TURN_END)))
+
+    def test_a_result_without_a_trustworthy_transcript_is_an_error_not_silence(self):
+        """A missing or wrong-typed field is never read as an empty transcript."""
+        for body in SHAPELESS:
+            with self.assertRaises(ai_review.ReviewError, msg=body):
+                self.call(Raw((phrase_msg(body), TURN_END)))
+        for body in EMPTY:
+            self.assertEqual(self.call(Raw((phrase_msg(body), TURN_END)))[0], ("", None), body)
+        self.assertEqual(self.call(Raw((phrase_msg({"RecognitionStatus": "Success", "DisplayText": "Hey Juniper."}),
+                                        TURN_END)))[0], ("Hey Juniper.", None))
 
     def test_every_failure_of_a_call_is_a_review_error(self):
         """_call turns whatever the protocol throws up into a ReviewError (one clip's failure, not the run's)."""
@@ -326,6 +431,23 @@ class ProtocolTests(SimpleTestCase):
                 http_error(500)]:
             with self.assertRaises(ai_review.ReviewError, msg=repr(script)):
                 ai_review._call(wav, "k", "westus3", (), FakeSpeech(script))
+
+    def test_a_service_that_never_answers_or_never_closes_is_bounded(self):
+        wav = clips.wav_bytes(LOUD)
+        for script in (HANG, HangOnClose("Hey, Juniper.")):
+            began = time.monotonic()
+            with self.assertRaisesRegex(ai_review.ReviewError, "didn't answer within"):
+                ai_review._call(wav, "k", "westus3", (), FakeSpeech(script), timeout=0.3)
+            self.assertLess(time.monotonic() - began, 3)
+        with self.assertRaisesRegex(ai_review.ReviewError, "ConnectionClosed"):
+            ai_review._call(wav, "k", "westus3", (), FakeSpeech(CLOSED))
+
+    def test_a_rate_limit_keeps_its_retry_after(self):
+        wav = clips.wav_bytes(LOUD)
+        for header, want in (("30", 30.0), (None, None), ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("-1", None)):
+            with self.assertRaises(ai_review.ReviewError) as caught:
+                ai_review._call(wav, "k", "westus3", (), FakeSpeech(http_error(429, header)))
+            self.assertEqual(caught.exception.retry_after, want, header)
 
     def test_parse(self):
         self.assertEqual(ai_review._parse("X-RequestId: 1\r\npath:Speech.Phrase\r\n\r\n{\"a\": 1}"),
@@ -451,6 +573,77 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(decision, dataset.AI_APPLIED)
         self.assertEqual(len(speech.calls), 3)
         self.assertEqual(self.clock.sleeps, list(ai_review.RETRY_WAITS))
+
+    def test_results_without_a_trustworthy_transcript_are_never_labelled(self):
+        """A loud, low-score clip would be a false wake on "no words": a shapeless result must not get there."""
+        for i, body in enumerate(SHAPELESS):
+            clip_id = self.clip(f"201{i:02d}101T000000-0000{i:04d}", score=0.3)
+            bad = Raw((phrase_msg(body), TURN_END))
+            decision, speech = self.review(bad, bad, bad, "never", clip_id=clip_id)
+            self.assertEqual((decision, len(speech.calls)), (dataset.AI_ERROR, 1 + len(ai_review.RETRY_WAITS)), body)
+            r = dataset.get(clip_id)
+            self.assertEqual((r["label"], r["label_source"], r["ai_decision"], r["ai_version"]),
+                             (None, None, "error", None), body)
+            self.assertIn(clip_id, dataset.to_review())
+        for i, body in enumerate(EMPTY):  # an explicit "no words" is a result
+            clip_id = self.clip(f"202{i:02d}101T000000-0000{i:04d}", score=0.3)
+            decision, speech = self.review(Raw((phrase_msg(body), TURN_END)), clip_id=clip_id)
+            self.assertEqual((decision, len(speech.calls), self.row(clip_id)[0]), (dataset.AI_APPLIED, 1, "false"),
+                             body)
+
+    def test_a_rate_limit_waits_as_long_as_azure_asks(self):
+        self.clip(CLIP)
+        decision, speech = self.review(http_error(429, 30), OSError("reset"), "Hey Juniper")
+        self.assertEqual((decision, len(speech.calls)), (dataset.AI_APPLIED, 3))
+        self.assertEqual(self.clock.sleeps, [30.0, ai_review.RETRY_WAITS[1]])
+
+    def test_a_rate_limit_longer_than_a_clip_may_take_stops_the_run(self):
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(3)]
+        speech = FakeSpeech(http_error(429, 600), "Hey Juniper", "Hey Juniper")
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual((len(speech.calls), self.clock.sleeps), (1, []))  # no 10-minute sleep
+        self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+        status = ai_review.status()
+        self.assertFalse(status["running"])
+        self.assertIn("asked to wait 600 s", status["last_error"])
+        self.assertEqual(status["pending"], 3)  # all three wait for the next run, none labelled
+        self.assertEqual([self.row(i)[0] for i in ids], [None, None, None])
+
+    def test_a_service_that_never_answers_is_bounded_per_clip(self):
+        self.clip(CLIP)
+        with patch.object(ai_review, "CALL_TIMEOUT", 0.2):
+            decision, speech = self.review(HANG, HANG, HANG, "never")
+        self.assertEqual((decision, len(speech.calls)), (dataset.AI_ERROR, 3))
+        self.assertIn("didn't answer", dataset.get(CLIP)["ai_error"])
+        self.assertEqual(self.clock.sleeps, list(ai_review.RETRY_WAITS))
+
+    def test_the_clip_budget_includes_the_waits(self):
+        self.clip(CLIP)
+        with patch.object(ai_review, "CALL_TIMEOUT", 0.2), patch.object(ai_review, "CLIP_BUDGET", 4.0):
+            decision, speech = self.review(HangOnClose("Hey Juniper"), HANG, "never")
+        # A 0.2 s call that never closes, a 2 s wait, a 0.2 s call; no time for a 5 s wait and a third call.
+        self.assertEqual((decision, len(speech.calls), self.clock.sleeps), (dataset.AI_ERROR, 2, [2.0]))
+        self.assertIsNone(self.row()[0])
+
+    def test_a_clip_pruned_while_it_is_read_is_one_clips_error(self):
+        """The dataset writer can delete a clip between the checks and the read: the run goes on."""
+        ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
+        real = ai_review.read_wav
+
+        def read_wav(path):
+            if ids[0] in str(path):
+                raise FileNotFoundError(2, "No such file", str(path))
+            return real(path)
+
+        speech = FakeSpeech("Hey Juniper")
+        with patch.object(ai_review, "read_wav", read_wav):
+            tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual(tally, {"done": 2, "applied": 1, "needs_review": 0, "errors": 1})
+        self.assertIn("couldn't be read", dataset.get(ids[0])["ai_error"])
+        self.assertEqual(self.row(ids[1])[0], "true")
+        self.assertFalse(ai_review.status()["running"])
+        with patch.object(type(dataset.wav_path(ids[0])), "read_bytes", side_effect=PermissionError("denied")):
+            self.assertEqual(self.review("Hey Juniper", clip_id=ids[0])[0], dataset.AI_ERROR)
 
     def test_every_call_failed(self):
         self.clip(CLIP)
@@ -708,6 +901,69 @@ class MigrationTests(_DataDir, SimpleTestCase):
             check(name)
 
 
+class ClearRaceTests(_DataDir, SimpleTestCase):
+    """Clear in one worker while an AI review in another writes the same clip."""
+
+    class _Conn:
+        """A connection that lets ``hook`` run right after set_label reads the clip's decision."""
+
+        def __init__(self, db, hook):
+            self.db, self.hook = db, hook
+
+        def execute(self, sql, *args):
+            out = self.db.execute(sql, *args)
+            if sql.startswith("SELECT ai_decision, ai_version") and self.hook:
+                hook, self.hook = self.hook, None
+                hook()
+            return out
+
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+
+        def __enter__(self):
+            return self.db.__enter__()
+
+        def __exit__(self, *exc):
+            return self.db.__exit__(*exc)
+
+    def race(self, clip_id, verdict, label, decision, reason=None):
+        """set_label(clip_id, None) with the AI's write arriving between its read and its write."""
+        real = dataset._connect
+        writer = {}
+
+        def ai_writes():  # as the AI worker process would: its own connection, not this process's lock
+            def write():
+                with patch.object(dataset, "_db_lock", contextlib.nullcontext()):
+                    dataset.set_ai_verdict(clip_id, verdict, ai_review.MODEL, label, decision, reason)
+            writer["t"] = threading.Thread(target=write)
+            writer["t"].start()
+            writer["t"].join(0.5)
+            writer["blocked"] = writer["t"].is_alive()  # it waits for Clear's write lock
+
+        hooked = [ai_writes]
+        with patch.object(dataset, "_connect", lambda: self._Conn(real(), hooked.pop() if hooked else None)):
+            dataset.set_label(clip_id, None)
+        writer["t"].join(10)
+        return writer["blocked"]
+
+    def test_an_ai_label_landing_during_clear(self):
+        """It used to end as (no label, applied): out of Needs you, out of the queue, and in negative/."""
+        add_row(CLIP, "2026-11-28T15:44:07+00:00", fired=1, end_reason="idle", user_turns=0)  # likely false
+        self.assertTrue(self.race(CLIP, SURE_NOT, "false", dataset.AI_APPLIED))
+        r = dataset.get(CLIP)
+        self.assertEqual((r["label"], r["label_source"], r["ai_decision"]), ("false", "ai", "applied"))
+        self.assertEqual(dataset.folder(r), "negative")  # the AI's label, which an admin can see and clear
+
+    def test_clearing_a_human_label_while_the_ai_writes(self):
+        add_row(CLIP, "2026-11-28T15:44:07+00:00", label="true")
+        self.assertTrue(self.race(CLIP, SURE_NOT, None, dataset.AI_NEEDS_REVIEW, "close"))
+        r = dataset.get(CLIP)
+        self.assertEqual((r["label"], r["ai_decision"], r["ai_reason"]), (None, "needs_review", "close"))
+        self.assertEqual(dataset.folder(r), "unlabelled")
+        for row in dataset.rows(limit=10):  # never unlabelled with an "applied" decision
+            self.assertFalse(row["label"] is None and row["ai_decision"] == dataset.AI_APPLIED)
+
+
 class ExportTests(_DataDir, SimpleTestCase):
     """A clip whose old AI verdict was dropped stays out of positive/ and negative/ until labelled."""
 
@@ -775,6 +1031,17 @@ class TimeTests(SimpleTestCase):
         from django.utils import timezone as dj_timezone
 
         self.assertEqual(views._tz(), dj_timezone.get_default_timezone())
+
+    def test_a_hub_set_to_utc_stays_utc(self):
+        """An explicit UTC (or Etc/UTC) location isn't "not set": the site's Pacific default doesn't replace it."""
+        with self.settings(TIME_ZONE="America/Los_Angeles"):
+            for name in ("UTC", "Etc/UTC"):
+                hub_zone(self, name)
+                self.assertEqual(str(views._tz()), name)
+                self.assertEqual(views.tz_note(views._tz(), datetime.fromisoformat("2026-12-04T19:35:00+00:00")),
+                                 "Times are UTC.")
+            hub_zone(self, "Not/AZone")  # set but unknown: the SDK says "not set"
+            self.assertEqual(str(views._tz()), "America/Los_Angeles")
 
 
 class AiReviewPageTests(_DataDir, TestCase):

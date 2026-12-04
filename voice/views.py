@@ -25,14 +25,18 @@ def _now():
 
 
 def _tz():
-    """The hub's time zone (Settings → Location), else the site's default; UTC only if neither is set."""
+    """The hub's time zone (Settings → Location), else the site's default.
+
+    The SDK answers ``datetime.timezone.utc`` when the hub has no (known) zone; a hub
+    set to UTC gives ``ZoneInfo("UTC")``, which is kept.
+    """
     try:
         from bdh_sdk.location import tzinfo
 
         tz = tzinfo()
     except Exception:
         tz = None
-    if tz is None or tz is timezone.utc or str(tz) in ("UTC", "Etc/UTC"):
+    if tz is None or tz is timezone.utc:
         tz = dj_timezone.get_default_timezone()
     return tz
 

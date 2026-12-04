@@ -326,9 +326,11 @@ that hasn't been reviewed yet to Azure Speech (speech to text; **Azure Speech
 key** and **Azure Speech region** in the Voice settings), one at a time on a
 background thread, and shows progress. Each clip is transcribed **once**, with
 the clip's wake phrase as a hint (a phrase list: "Hey Juniper", "Juniper").
-Speech to text gives the same words for the same clip every time; a call is
-repeated only when it failed (twice more, after 2 s and 5 s), never to get
-another answer. The result is stored in its own
+A call is repeated only when it failed (twice more, after 2 s and 5 s, or as
+long as an HTTP 429's `Retry-After` asks), never to get another answer. A
+clip gets 20 s per call, connect to close, and 70 s in all, waits included;
+if Azure asks to wait longer than that, the run stops and the rest wait for
+the next one. The result is stored in its own
 columns (`ai_wake`, `ai_heard`: the transcript, `ai_confidence`: Speech's,
 not shown, `ai_intelligible`: any words, `ai_model` = `azure-speech en-US`,
 `ai_at`, `ai_decision`, `ai_reason`, `ai_error`).
@@ -338,20 +340,24 @@ app speaks the Speech service's websocket protocol itself: the one the Speech
 SDKs use (`speech.config`, `speech.context` with the phrase list, `audio`
 messages; `speech.phrase` and `turn.end` back), which Microsoft does not
 document. If Microsoft changes it, the client fails closed: only a
-well-formed `speech.phrase` result counts (words, or an explicit `NoMatch` /
-`InitialSilenceTimeout`); a turn with no result, an unknown status or an
-unreadable message is an error for that clip. The clip stays unlabelled with
+well-formed `speech.phrase` result counts (a transcript, which may be empty,
+or an explicit `NoMatch` / `InitialSilenceTimeout`); a turn with no result,
+an unknown status, a missing or wrong-typed field or an unreadable message is
+an error for that clip, never an empty transcript. The clip stays unlabelled with
 `ai_decision = error`, three failed clips in a row stop the run with the
-error on the page, and nothing is labelled until the client is fixed (the
-Speech SDK or its REST API are the fallbacks).
+error on the page, and nothing is labelled until the client is fixed. The
+fallback is the Speech SDK (a heavier image) or Speech's REST API for short
+audio; they are documented, but no client is proof against every change on
+the service's side.
 
 `ai_review.decide` labels the clip from the transcript, its level and the
 detector:
 
 - The wake phrase's words, in order: a **true wake**, unless the clip's
   loudest 100 ms stays under −40 dBFS (`quiet`).
-- A word close to the wake word's name ("Hey Jennifer", "Hey Jupiter"):
-  `close`. Those are likely real wakes, and a negative label would teach the
+- A word close to the wake word's name ("Hey Jennifer", "Hey Jupiter"), or a
+  greeting and a word that starts like it ("Hey Junebug", "Hi Juno"), both
+  judged against the wake phrase the clip was recorded for: `close`. Those are likely real wakes, and a negative label would teach the
   model to miss them.
 - No wake phrase, but the clip woke the assistant and someone spoke after, or
   the detector scored it 90 % or more: `detector`.
@@ -379,6 +385,12 @@ once and trusted "no audio" and near misses), it drops them: AI labels,
 Needs-you marks and what the model heard are cleared, and Review with AI does
 those clips again. Human labels are never touched. Until a clip is reviewed
 again or labelled (`ai_reset`), the download keeps it in `unlabelled/`.
+
+Rolling back to 0.3.0b11 after this migration is safe for the index (the
+next upgrade drops whatever 0.3.0b11 wrote), but 0.3.0b11 doesn't know
+`ai_reset`: don't train on a download made by 0.3.0b11 from a migrated
+index.
+
 ## Development
 
 ```

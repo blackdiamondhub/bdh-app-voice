@@ -10,7 +10,8 @@ detector's view into a label, or leaves the clip for an admin ("Needs you")
 with a reason (:data:`dataset.AI_REASONS`):
 
 - the wake phrase, word for word: a true wake (Needs you if the clip is very quiet);
-- a word close to the wake word ("Hey Jennifer", "Hey Jupiter"): Needs you;
+- a word close to the wake word ("Hey Jennifer", "Hey Jupiter"), or a greeting and
+  a word that starts like it ("Hey Junebug"): Needs you;
 - no wake phrase, but the detector was sure or a conversation followed: Needs you;
 - no words at all in a clip with sound: Needs you, unless the detector scored
   it under 50 %, it didn't wake and nobody spoke (then a false wake);
@@ -50,8 +51,9 @@ LOUD_DBFS = -40.0  # a clip whose loudest 100 ms reaches this has sound in it
 LOUD_WINDOW = SAMPLE_RATE // 10  # 100 ms
 CLOSE_RATIO = 0.6  # a word this similar to the wake word's name is a near miss
 GREETINGS = frozenset({"hey", "hi", "hay", "ok", "okay", "hello"})
-CALL_TIMEOUT = 20.0  # seconds for one transcription, connect to the last result
+CALL_TIMEOUT = 20.0  # seconds for one transcription, connect to the socket closed
 RETRY_WAITS = (2.0, 5.0)  # after a failed call (Speech's free tier turns calls away now and then)
+CLIP_BUDGET = 3 * CALL_TIMEOUT + sum(RETRY_WAITS)  # seconds for a clip: its calls and the waits between
 CHUNK = 3200  # bytes of WAV per audio message (100 ms)
 PAUSE = 0.0  # extra seconds between clips
 MAX_ERRORS_IN_A_ROW = 3  # then the run stops (a bad key, the service is down...)
@@ -62,13 +64,23 @@ CLOSE, DETECTOR, QUIET, NO_WORDS = dataset.AI_REASONS
 
 
 class ReviewError(Exception):
-    """The clip couldn't be transcribed."""
+    """The clip couldn't be transcribed.
+
+    ``retry_after``: seconds Azure asked us to wait (HTTP 429 ``Retry-After``), or None.
+    ``defer``: stop the run here; the clip and the rest wait for the next one.
+    """
+
+    def __init__(self, message, retry_after=None, defer=False):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.defer = defer
 
 
 class Clock:
-    """Sleep (replaced in tests)."""
+    """Sleep and a monotonic clock (replaced in tests)."""
 
     sleep = staticmethod(time.sleep)
+    now = staticmethod(time.monotonic)
 
 
 clock = Clock()
@@ -92,11 +104,23 @@ def says(heard, phrase):
 
 
 def sounds_close(heard, phrase):
-    """Does ``heard`` have a word like the wake word's name ("Hey Jennifer", "hey jupiter")?"""
+    """Does ``heard`` have a word like the wake word's name ("Hey Jennifer", "hey jupiter")?
+
+    Two checks, both on the clip's recorded wake phrase: a word spelled much like the
+    name, or a greeting followed by a word that starts like the name ("Hey Junebug",
+    "Hi Juno" for "Hey Juniper"). Generous on purpose: a near miss only costs an admin
+    a listen, while a real wake labelled negative poisons the training data.
+    """
     names = [w for w in words(phrase) if w not in GREETINGS] or words(phrase)
-    for w in words(heard):
+    got = words(heard)
+    for w in got:
         if len(w) >= 3 and any(SequenceMatcher(None, w, n).ratio() >= CLOSE_RATIO for n in names):
             return True
+    if any(w in GREETINGS for w in words(phrase)):
+        initial = names[0][0]
+        for greeting, w in zip(got, got[1:]):
+            if greeting in GREETINGS and w[0] == initial:
+                return True
     return False
 
 
@@ -175,34 +199,62 @@ def _parse(message):
 
 
 # speech.phrase statuses that are a result: words ("Success", possibly with empty text) or an explicit
-# "no words". Any other status, or a turn that ends without one of these, is a failed call.
+# "no words". EndOfDictation marks the end of the audio after the results and is skipped. Any other
+# status, or a turn that ends without one of these, is a failed call.
 RESULT_STATUSES = frozenset({"Success", "NoMatch", "InitialSilenceTimeout"})
+END_MARKER = "EndOfDictation"
+
+
+def _unreadable(why):
+    return ReviewError(f"Azure Speech sent an unreadable result ({why})")
 
 
 def _phrase(body):
-    """``(text, confidence)`` of a speech.phrase body; ReviewError unless it is a well-formed result."""
+    """``(text, confidence)`` of a speech.phrase body, or None for the end-of-audio marker;
+    ReviewError unless it is a well-formed result.
+
+    A result is words (``Success`` with a transcript, which may be "") or an explicit
+    "no words" (``NoMatch``, ``InitialSilenceTimeout``). A missing or wrong-typed field is
+    never read as an empty transcript: with this undocumented protocol, an answer the
+    client doesn't understand must fail the call, not become a label.
+    """
     try:
         result = json.loads(body)
     except ValueError as exc:
-        raise ReviewError(f"Azure Speech sent an unreadable result: {exc}") from exc
+        raise _unreadable("not JSON") from exc
     if not isinstance(result, dict):
-        raise ReviewError("Azure Speech sent an unreadable result")
+        raise _unreadable("not an object")
     status = result.get("RecognitionStatus")
+    if status == END_MARKER:
+        return None
     if status not in RESULT_STATUSES:
         raise ReviewError(f"Azure Speech: {status}"[:200])
+    nbest = result.get("NBest", [])
+    if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
+        raise _unreadable("NBest")
+    display = result.get("DisplayText", "")
+    if not isinstance(display, str):
+        raise _unreadable("DisplayText")
+    for n in nbest:
+        if not isinstance(n.get("Display", ""), str):
+            raise _unreadable("Display")
+        c = n.get("Confidence")
+        if c is not None and (isinstance(c, bool) or not isinstance(c, (int, float))):
+            raise _unreadable("Confidence")
     if status != "Success":
+        if display.strip() or any((n.get("Display") or "").strip() for n in nbest):
+            raise _unreadable(f"{status} with words")
         return "", None
-    nbest = result.get("NBest")
-    if nbest is not None and not isinstance(nbest, list):
-        raise ReviewError("Azure Speech sent an unreadable result")
-    best = nbest[0] if nbest else {}
-    if not isinstance(best, dict):
-        raise ReviewError("Azure Speech sent an unreadable result")
-    text = best.get("Display") or result.get("DisplayText") or ""
-    confidence = best.get("Confidence")
-    if not isinstance(text, str) or not (confidence is None or isinstance(confidence, (int, float))):
-        raise ReviewError("Azure Speech sent an unreadable result")
-    return text.strip(), (float(confidence) if text.strip() and confidence is not None else None)
+    if nbest:
+        if "Display" not in nbest[0]:
+            raise _unreadable("no Display")
+        text, confidence = nbest[0]["Display"], nbest[0].get("Confidence")
+    elif "DisplayText" in result:
+        text, confidence = display, None
+    else:
+        raise _unreadable("no transcript")
+    text = text.strip()
+    return text, (float(confidence) if text and confidence is not None else None)
 
 
 async def transcribe(wav, key, region, hints=(), connect=None):
@@ -233,7 +285,10 @@ async def transcribe(wav, key, region, hints=(), connect=None):
                 continue
             path, body = _parse(message)
             if path == "speech.phrase":
-                text, confidence = _phrase(body)
+                phrase = _phrase(body)
+                if phrase is None:  # the end-of-audio marker: not a result
+                    continue
+                text, confidence = phrase
                 results += 1
                 if text:
                     texts.append(text)
@@ -250,10 +305,21 @@ def _status_code(exc):
     return getattr(response, "status_code", None)
 
 
-def _call(wav, key, region, hints, connect):
-    """One transcription; :class:`ReviewError` if it failed."""
+def _retry_after(exc):
+    """The seconds of an HTTP error's ``Retry-After`` (a number of seconds), or None."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
     try:
-        return asyncio.run(asyncio.wait_for(transcribe(wav, key, region, hints, connect), CALL_TIMEOUT))
+        value = float(headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return value if 0 <= value < 86400 else None
+
+
+def _call(wav, key, region, hints, connect, timeout=None):
+    """One transcription, socket closed included, within ``timeout`` s; :class:`ReviewError` if it failed."""
+    timeout = CALL_TIMEOUT if timeout is None else timeout
+    try:
+        return asyncio.run(asyncio.wait_for(transcribe(wav, key, region, hints, connect), timeout))
     except ReviewError:
         raise
     except (OSError, asyncio.TimeoutError, ValueError, websockets.exceptions.WebSocketException) as exc:
@@ -262,7 +328,9 @@ def _call(wav, key, region, hints, connect):
             raise ReviewError("Azure Speech turned the key away (HTTP 401): check the Azure Speech "
                               "key and region, or the free tier is busy") from exc
         if code == 429:
-            raise ReviewError("Azure Speech rate limit (HTTP 429)") from exc
+            raise ReviewError("Azure Speech rate limit (HTTP 429)", retry_after=_retry_after(exc)) from exc
+        if isinstance(exc, asyncio.TimeoutError):
+            raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s") from exc
         raise ReviewError(f"{type(exc).__name__}: {exc}"[:300]) from exc
     except Exception as exc:  # anything else the protocol throws up is this clip's failure, not the run's
         raise ReviewError(f"Azure Speech: {type(exc).__name__}: {exc}"[:300]) from exc
@@ -287,19 +355,32 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
     row = row or {}
     try:
         samples = read_wav(path)
+        wav = path.read_bytes()
     except (wave.Error, EOFError) as exc:
         raise ValueError(f"not a WAV file: {exc}") from exc  # ValueError too: not 16 kHz mono
-    wav = path.read_bytes()
+    except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error...
+        raise ReviewError(f"the clip's audio couldn't be read: {exc}"[:300]) from exc
     loud = loudness_dbfs(samples) >= LOUD_DBFS
     phrase = phrase_of(row, cfg)
     problem = None
+    start = clock.now()
     for wait in (0.0,) + RETRY_WAITS:
-        if wait:
+        if problem is not None:
+            wait = max(wait, problem.retry_after or 0.0)
+            left = CLIP_BUDGET - (clock.now() - start) - wait
+            if problem.retry_after is not None and left < CALL_TIMEOUT:
+                raise ReviewError(f"Azure Speech asked to wait {problem.retry_after:.0f} s; "
+                                  "stopped, press Review with AI again later", defer=True)
+            if left <= 0:
+                break
             clock.sleep(wait)
             beat()
+        timeout = min(CALL_TIMEOUT, CLIP_BUDGET - (clock.now() - start))
+        if timeout <= 0:
+            break
         stats["calls"] = stats.get("calls", 0) + 1
         try:
-            heard, confidence = _call(wav, key, cfg.speech_region, phrases(phrase), connect)
+            heard, confidence = _call(wav, key, cfg.speech_region, phrases(phrase), connect, timeout)
         except ReviewError as exc:
             stats["failed"] = stats.get("failed", 0) + 1
             problem = exc
@@ -310,7 +391,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
                    "intelligible": bool(words(heard))}
         decision = dataset.AI_APPLIED if label else dataset.AI_NEEDS_REVIEW
         return label, decision, reason, verdict
-    raise ReviewError(str(problem))
+    raise problem or ReviewError("no time left for this clip")
 
 
 def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
@@ -322,8 +403,10 @@ def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
             raise ReviewError("the clip's audio is missing")
         label, decision, reason, verdict = review(path, cfg, key, connect, row=dataset.get(clip_id),
                                                   stats=stats, beat=beat)
-    except (ReviewError, ValueError) as exc:  # ValueError: not a 16 kHz mono WAV
+    except (ReviewError, ValueError, OSError) as exc:  # ValueError: not a 16 kHz mono WAV
         log.warning("AI review of clip %s failed: %s", clip_id, exc)
+        if getattr(exc, "defer", False):
+            stats["defer"] = True
         dataset.set_ai_error(clip_id, exc, MODEL)
         return dataset.AI_ERROR
     dataset.set_ai_verdict(clip_id, verdict, MODEL, label, decision, reason)
@@ -440,6 +523,9 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
                         tally["needs_review"] += 1
             tally["done"] += 1
             _update(last_error=last_error, **tally)
+            if stats.pop("defer", False):
+                log.warning("AI review stopped: Azure Speech asked to wait longer than a clip may take")
+                break
             if in_a_row >= MAX_ERRORS_IN_A_ROW:
                 log.warning("AI review stopped after %d errors in a row", in_a_row)
                 last_error = f"{last_error}; stopped, press Review with AI again later"
