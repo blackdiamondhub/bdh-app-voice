@@ -23,7 +23,7 @@
             {% if c.label %}<button class="hst-btn ghost vd-b vd-b-unset" name="label" value="unset" aria-label="Clear the {{ c.at_name }} clip's label"><svg class="vd-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/></svg><span>Clear</span></button>{% endif %}
         </form>
         <div class="vd-err" role="alert">{% if c.stale and c.ai_first %}Not saved: the AI labelled it {% if c.label == "true" %}True{% else %}False{% endif %} wake first. Tap Confirm to make it yours.{% elif c.stale %}Not saved: it was changed elsewhere. {% if c.label == "true" %}It's labelled True wake{% if c.label_source == "ai" %} by the AI{% endif %} now{% elif c.label == "false" %}It's labelled False wake{% if c.label_source == "ai" %} by the AI{% endif %} now{% elif c.ai_decision == "needs_review" %}It needs you now{% else %}It's unlabelled now{% endif %}.{% endif %}</div>
-        <button type="button" class="hst-btn ghost vd-dismiss" aria-label="Dismiss the message for the {{ c.at_name }} clip">Dismiss</button>
+        <button type="button" class="hst-btn ghost vd-b vd-hide" aria-label="Hide the message for the {{ c.at_name }} clip">Hide message</button>
         <div class="vd-stamp" aria-hidden="true"></div>
     </div></td>
 </tr>

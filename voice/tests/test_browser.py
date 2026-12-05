@@ -844,8 +844,8 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                    "refused", timeout=10)
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "ai"))
         self.assertNotEqual(self.snack_text(), "7:20 PM clip → False wake")
-        self.assertTrue(self.busy())  # an open conflict: settled by Dismiss
-        self.driver.find_element("css selector", f"#c-{FIRST} .vd-dismiss").click()
+        self.assertTrue(self.busy())  # an open conflict: settled by Hide message
+        self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").click()
         self.until(lambda d: not self.busy(), "idle", timeout=10)
 
     def test_a_matching_ai_label_is_not_a_saved_human_label(self):
@@ -880,8 +880,10 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         """The reviewer's repro: Unlabelled while Review with AI runs. True is pressed on two rows
         (held at the server); the AI labels both True and its run ends, so the poll is waiting to
         reload when the 409s come back. Both rows stay with their reason and Confirm; the reload
-        waits until one is confirmed (a human label) and the other dismissed, and the Undo bar
-        has gone."""
+        waits until one is confirmed (a human label) and the other's message is hidden, and the
+        Undo bar has gone. A Confirm that fails or can't tell (its reply and the status check
+        both lost) leaves the conflict open: the reload keeps waiting, during the request and
+        after it."""
         run = {"running": True}
 
         def status():
@@ -914,15 +916,72 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "saved this time")
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
         self.until(lambda d: not self.shown(FIRST), "it leaves Unlabelled")
-        self.driver.find_element("css selector", f"#c-{SECOND} .vd-dismiss").click()
+        # The reviewer's repro: Confirm during a connection drop, so the press and its status check
+        # both fail (no answer), then back before the reload's next tick.
+        self.gate.fail = self.cgate.fail = True
+        self.gate.hold()
+        sent = self.gate.calls
+        self.click(SECOND, "true")  # Confirm
+        self.until(lambda d: self.gate.calls == sent + 1, "the Confirm reaches the server")
+        time.sleep(2.5)  # past the reload's 1 s retry, with the Confirm out
+        self.assertTrue(self.busy())
+        self.assertEqual(self.js("return window.vdMark"), 1)
+        self.gate.open()
+        self.until(lambda d: self.err(SECOND) == "It may not have saved. Reload the page to check. Reload",
+                   "it can't tell", timeout=10)
+        self.gate.fail = self.cgate.fail = False
+        time.sleep(3)  # the reload would have run by now
+        self.assertEqual(self.js("return window.vdMark"), 1)  # no reload: the conflict is still open
+        self.assertTrue(self.busy())
+        self.assertTrue(self.shown(SECOND))
+        self.assertTrue(self.driver.find_element("css selector", f"#c-{SECOND} .vd-hide").is_displayed())
+        self.assertEqual((dataset.get(SECOND)["label"], dataset.get(SECOND)["label_source"]), ("true", "ai"))
+        self.driver.find_element("css selector", f"#c-{SECOND} .vd-hide").click()
         self.assertEqual(self.err(SECOND), "")
         self.assertTrue(self.js("return document.activeElement === document.querySelector("
                                 "'#c-' + arguments[0] + ' .vd-b-true')", SECOND))
         self.assertEqual(self.js("return window.vdMark"), 1)  # the Undo bar is still open
-        self.assertEqual(dataset.get(SECOND)["label_source"], "ai")  # dismissed, not confirmed
+        self.assertEqual(dataset.get(SECOND)["label_source"], "ai")  # its message hidden, not confirmed
         self.until(lambda d: self.safe_js("return document.readyState === 'complete' && !window.vdMark"),
                    "the AI-review reload, once both are settled", timeout=25)
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
+
+    def test_hide_message_is_ranked_like_clear(self):
+        """ux: an open conflict's "Hide message" reads so, is muted and as wide as Clear (kiosk and
+        phone), and on a phone the scroll that brings the message up brings it up too, 64 px clear
+        of the bottom edge."""
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                needs_you()
+                self.viewport(width, height)
+                self.open("unlabelled")
+                if width < 700:  # the buttons at the bottom edge
+                    self.js(SC + "var r = document.querySelector('#c-' + arguments[0] + ' .vd-acts')"
+                            ".getBoundingClientRect(); sc.scrollBy(0, r.bottom - innerHeight + 4);", SECOND)
+                    self.settled()
+                hide = self.driver.find_element("css selector", f"#c-{SECOND} .vd-hide")
+                self.assertFalse(hide.is_displayed())  # no message, no button
+                dataset.set_ai_verdict(SECOND, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+                self.click(SECOND, "true")
+                self.until(lambda d: self.err(SECOND) == AI_FIRST, "the AI got there first", timeout=10)
+                self.settled()
+                hide = self.driver.find_element("css selector", f"#c-{SECOND} .vd-hide")
+                clear = self.driver.find_element("css selector", f"#c-{SECOND} .vd-b-unset")
+                self.assertTrue(hide.is_displayed())
+                self.assertEqual((hide.text, hide.get_attribute("aria-label")),
+                                 ("Hide message", "Hide the message for the Yesterday, 6:15 PM clip"))
+                look = ("var s = getComputedStyle(arguments[0]); return [s.color, s.fontWeight, s.fontSize,"
+                        " arguments[0].getBoundingClientRect().width];")
+                h, c = self.js(look, hide), self.js(look, clear)
+                self.assertEqual(h[:3], c[:3], "styled like Clear")
+                self.assertAlmostEqual(h[3], c[3], delta=1, msg="as wide as Clear")
+                self.assertLessEqual(hide.size["height"], clear.size["height"] + 1, "Hide message on one line")
+                self.assertTrue(self.js("return arguments[0].scrollWidth <= arguments[0].clientWidth", hide), "clipped")
+                self.assertGreaterEqual(hide.size["height"], 48)
+                if width < 700:
+                    self.assert_clear_of_the_bottom(hide, "Hide message")
+                hide.click()
+                self.until(lambda d: not self.busy(), "idle", timeout=15)
 
     def test_keyboard_only(self):
         """Label with Enter, Undo with Ctrl+Z, dismiss with Esc; focus lands somewhere sensible."""
@@ -1241,7 +1300,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.settled()
             self.shot(f"{size}-6d-may-not-have-saved")
             self.driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {"identifier": lose["identifier"]})
-            # The AI labelled it True first: refused with why, Confirm and Dismiss under it.
+            # The AI labelled it True first: refused with why, Confirm, and Hide message under it.
             needs_you()
             self.open("unlabelled")
             dataset.set_ai_verdict(SECOND, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
@@ -1249,7 +1308,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.until(lambda d: self.err(SECOND) == AI_FIRST, "the AI got there first", timeout=10)
             self.settled()
             self.shot(f"{size}-6e-ai-first")
-            self.driver.find_element("css selector", f"#c-{SECOND} .vd-dismiss").click()
+            self.driver.find_element("css selector", f"#c-{SECOND} .vd-hide").click()
             self.until(lambda d: not self.busy(), "idle", timeout=15)
             # Every clip newer than this page left the list: Newer stays empty and offers the newest.
             needs_you()

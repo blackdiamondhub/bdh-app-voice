@@ -34,7 +34,7 @@
     .vd-acts:first-child { margin-top: 0; }
     /* An AI label: True and False side by side (one confirms the AI's label as a person's), Clear
        under them, so the column is no wider than for two buttons. */
-    .vd-acts.three { display: grid; grid-template-columns: repeat(2, max-content); }
+    .vd-acts.three { display: grid; grid-template-columns: repeat(2, minmax(136px, max-content)); }  /* Clear fits "Hide message" */
     .vd-b {
         display: inline-flex; align-items: center; justify-content: center; gap: 8px;
         min-width: 112px; height: auto; min-height: 48px; padding: 0 12px; font-size: 15px; font-weight: 600;
@@ -91,10 +91,11 @@
     .vd-err a { color: inherit; text-decoration: underline; }
     .vd-err { scroll-margin: 80px 0 16px; }
     .vd-row.err .vd-err, .vd-row.gone-clip .vd-err { display: block; }
-    /* A conflict the user settles: Dismiss under its message (48 px target). */
-    .vd-dismiss { display: none; }
-    .vd-row.conflict .vd-dismiss { display: inline-flex; align-items: center; min-height: 48px; padding: 0 16px; margin-top: 8px; font-size: 14px; font-weight: 600; border: 1px solid var(--line); color: var(--fg); }
-    .vd-row.conflict.stamp .vd-dismiss { visibility: hidden; }
+    /* An open conflict: "Hide message" under its message, ranked like Clear (muted ghost text) and
+       as wide (the script sets --vd-clear-w to Clear's width; 112 px when the row has no Clear). */
+    .vd-row .vd-hide { display: none; }
+    .vd-row.conflict.err .vd-hide { display: inline-flex; margin-top: 8px; width: var(--vd-clear-w, auto); white-space: nowrap; }
+    .vd-row.conflict.stamp .vd-hide { visibility: hidden; }
     .vd-row.err td:first-child { box-shadow: inset 3px 0 0 var(--red); }
     .vd-row.gone-clip td { opacity: .5; }
     .vd-row.gone-clip .vd-err { color: var(--mut); }
@@ -202,7 +203,8 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-acts .vd-b { flex: 1 1 0; min-width: 0; min-height: 52px; padding: 0 8px; }
     .vd-acts.three { grid-template-columns: 1fr 1fr; }
         .vd-err { order: 9; flex: 1 1 100%; margin-top: 0; }
-        .vd-row.conflict .vd-dismiss { order: 10; margin-top: 0; }
+        /* As wide as Clear: half the buttons' row. */
+        .vd-row.conflict.err .vd-hide { order: 10; margin-top: 0; width: auto; flex: 0 0 calc(50% - 6px); min-height: 52px; padding: 0 8px; }
         .vd-heard, .vd-reason { max-width: none; }
         .vd-row.err td:first-child { box-shadow: none; }
         .vd-row.err { box-shadow: inset 3px 0 0 var(--red); }
@@ -860,7 +862,11 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             var rev = same ? row.vdReq.rev : (row.getAttribute('data-rev') || '0');
             row.vdReq = {value: value, id: req, rev: rev};
             row.vdPending = true;
-            row.classList.remove('err', 'conflict');
+            // An open conflict (the AI or another screen changed the clip first) keeps holding the
+            // AI-review reload through this press and whatever happens to it, until a label saves
+            // or the message is hidden; only its message goes while the press is out.
+            var held = row.classList.contains('conflict');
+            row.classList.remove('err');
             markErrors();
             row.classList.add('busy');
             btn.classList.add('pressed');
@@ -897,14 +903,24 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 if (hadFocus && ours) focusRow(fresh);
             }
             // A press refused because the clip changed first (elsewhere, or the AI), left on the page
-            // for the user to settle (press again, Confirm or Dismiss): the page counts as busy until
-            // then, so the AI-review reload can't wipe it.
+            // for the user to settle (press again, Confirm or Hide message): the page counts as busy
+            // until then, so the AI-review reload can't wipe it.
             function conflict(text) {
-                fail(text);
-                row.classList.add('conflict');
+                fail(text, false, true);
             }
-            function fail(text, reload) {
+            // Settled: a label saved (or the clip is gone), so the conflict, if any, is over.
+            function settle() {
+                held = false;
+                row.classList.remove('conflict');
+            }
+            function fail(text, reload, isConflict) {
                 idle();
+                // A failed or uncertain attempt to settle a conflict leaves it open (still holding).
+                if (isConflict || held) {
+                    held = true;
+                    row.classList.add('conflict');
+                    fitHide(row);
+                }
                 var err = row.querySelector('.vd-err');
                 err.textContent = text;
                 if (reload) {
@@ -960,10 +976,12 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                     clearTimeout(slow);
                     btn.classList.remove('slow');
                     row.vdReq = null;
+                    settle();
                     stamp(row, value, d, hadFocus, token, viaKeyboard);
                 } else if (res.k === 'deleted') {
                     clearTimeout(slow);
                     row.vdReq = null;
+                    settle();
                     row.classList.add('gone-clip');
                     row.querySelector('.vd-err').textContent = 'This clip was deleted to make room.';
                     updateCounts(d.counts, d.seq);
@@ -1014,7 +1032,21 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                     if (d.counts) updateCounts(d.counts, d.seq);
                     fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
                 }
-            }).then(function () { pending--; changed(); }, function () { idle(); pending--; changed(); });
+            }).then(function () { pending--; changed(); }, function () {
+                idle();
+                if (held && row.isConnected) {  // still open: bring its message back
+                    row.classList.add('err', 'conflict');
+                    markErrors();
+                }
+                pending--;
+                changed();
+            });
+        }
+        // "Hide message" is as wide as the row's Clear (the kiosk; on a phone, CSS gives it half the row).
+        function fitHide(row) {
+            var clear = row.querySelector('.vd-acts .vd-b-unset');
+            if (clear && clear.offsetWidth) row.style.setProperty('--vd-clear-w', clear.offsetWidth + 'px');
+            else row.style.removeProperty('--vd-clear-w');
         }
 
         // A press refused because the clip was changed elsewhere, and that change took it out of
@@ -1024,6 +1056,12 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         // Reload link) up, clear of the bottom 64 px where the scroll hint sits.
         function bringUp(err) {
             var r = err.getBoundingClientRect(), room = window.innerHeight - 64;
+            // The message's Hide message button comes up with it.
+            var hide = err.parentNode && err.parentNode.querySelector('.vd-hide');
+            if (hide && hide.offsetHeight) {
+                var h = hide.getBoundingClientRect();
+                r = {top: Math.min(r.top, h.top), bottom: Math.max(r.bottom, h.bottom)};
+            }
             if (r.bottom > room) scroller().scrollBy({top: Math.ceil(r.bottom - room), behavior: 'auto'});
             else if (r.top < 72) err.scrollIntoView({block: 'nearest'});
         }
@@ -1107,9 +1145,9 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
 
         if (list) {
             list.addEventListener('click', function (e) {
-                var dismiss = e.target.closest && e.target.closest('.vd-dismiss');
-                if (dismiss) {  // a settled conflict: the message goes, the buttons stay
-                    var r = dismiss.closest('tr.vd-row');
+                var hide = e.target.closest && e.target.closest('.vd-hide');
+                if (hide) {  // a settled conflict: the message goes, the buttons stay
+                    var r = hide.closest('tr.vd-row');
                     r.classList.remove('err', 'conflict');
                     r.querySelector('.vd-err').textContent = '';
                     markErrors();
