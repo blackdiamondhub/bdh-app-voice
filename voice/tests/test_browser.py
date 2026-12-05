@@ -3,6 +3,8 @@
 Set ``VD_SHOTS`` to a directory to also save the screenshots bdh-ux reviews
 (kiosk 1920x1080 and phone 390x844), from fixture clips only.
 """
+import copy
+import importlib.util
 import itertools
 import os
 import pathlib
@@ -77,51 +79,91 @@ LOSE_REPLY = SHORT_TIMEOUT + """
 """
 
 
-# The page as the hub shows it: inside the hub's frame, served by the app's own runtime, whose
-# settings layout (bdh_sdk/runtime/templates/hub_settings/_layout.html, .hst-embedded) has no
-# section nav and one column. The test server renders the hub's own layout instead (with the nav),
-# so the card was a different width from the real one below 1230 px. Measured on Mercer Island
-# (2026-12-05, /apps/voice/voice/dataset/ in Chromium): see card_width.
-IN_THE_HUB = """
-document.addEventListener('DOMContentLoaded', function () {
-    var s = document.createElement('style');
-    s.textContent = '.hst-nav { display: none !important; } .hst { grid-template-columns: 1fr !important; }'
-        + ' html.vd-test-sb .hst { margin-right: 17px; }';
-    document.head.appendChild(s);
-});
-"""
+# The page as the hub shows it: in the hub's frame, served by the app's own runtime, whose layout
+# (bdh_sdk/runtime/templates: base.html and hub_settings/_layout.html, .hst-embedded) has no section
+# nav and one column. The test server renders the hub's own layout instead, with its 290 px nav, so
+# the card was a different width from the real one below 1230 px. See ClipsReviewBrowserTests.in_the_hub.
+RUNTIME = pathlib.Path(importlib.util.find_spec("bdh_sdk.runtime").submodule_search_locations[0])
 
 
 def card_width(width):
-    """The clips card's inner width in the hub's frame for a ``width`` CSS px window (MI, b14)."""
+    """The clips card's inner width in the hub's frame, ``width`` CSS px wide (the frame is as wide as
+    the window). Measured on Mercer Island, 2026-12-05, /apps/voice/voice/dataset/ in Chromium at
+    390-1920 px: the frame equals the window, and the card is width - 50 up to 760 px, then
+    min(898, width - 58)."""
     return width - 50 if width <= 760 else min(898, width - 58)
 
 
-# Whether the clips table fits its card: anything in it past the card's inner edges, sideways scroll.
+# Whether the clips table fits: anything in it past the card's inner edges, a control past its row
+# or past the window, a button whose words wrap or spill out of it, sideways scrolling.
 FITS = """
+function name(e) {
+    return (e.id ? '#' + e.id : e.tagName.toLowerCase() + '.' + String(e.className && e.className.baseVal !== undefined
+            ? e.className.baseVal : e.className).trim().split(/\\s+/).join('.'));
+}
+function past(r, l, rt) { return r.right > rt + 0.5 || r.left < l - 0.5; }
+function shown(r) { return r.width > 0 && r.height > 0; }
 var card = document.querySelector('.vd-wrap'), c = card.getBoundingClientRect();
-var left = c.left + card.clientLeft, right = left + card.clientWidth, out = [];
+var left = c.left + card.clientLeft, right = left + card.clientWidth, vw = document.documentElement.clientWidth;
+var out = [], wrapped = [];
 document.querySelectorAll('.vd-tbl, .vd-tbl *').forEach(function (e) {
     var r = e.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    if (r.right > right + 0.5 || r.left < left - 0.5)
-        out.push((e.id ? '#' + e.id : e.tagName.toLowerCase() + '.' + String(e.className).trim().split(/\\s+/).join('.'))
-                 + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (card ' + Math.round(left) + '-' + Math.round(right) + ')');
+    if (shown(r) && past(r, left, right))
+        out.push('card: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (card ' + Math.round(left) + '-' + Math.round(right) + ')');
 });
-return {card: card.clientWidth, scroll: card.scrollWidth - card.clientWidth, out: out.slice(0, 3), n: out.length,
-        buttons: [].filter.call(document.querySelectorAll('.vd-tbl button'), function (b) { return b.offsetWidth; }).length};
+document.querySelectorAll('.vd-tbl tr.vd-row').forEach(function (row) {
+    var rr = row.getBoundingClientRect();
+    row.querySelectorAll('button, audio, a, .vd-err').forEach(function (e) {
+        var r = e.getBoundingClientRect();
+        if (shown(r) && past(r, rr.left, rr.right))
+            out.push('row: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (row ' + Math.round(rr.left) + '-' + Math.round(rr.right) + ')');
+    });
+});
+document.querySelectorAll('.hst-main button, .hst-main a, .hst-main audio, .hst-main input, .hst-main select').forEach(function (e) {
+    var r = e.getBoundingClientRect();
+    if (shown(r) && past(r, 0, vw)) out.push('window: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (window 0-' + vw + ')');
+});
+var buttons = 0;
+document.querySelectorAll('.vd-tbl button').forEach(function (b) {
+    var br = b.getBoundingClientRect();
+    if (!shown(br)) return;
+    buttons++;
+    var walk = document.createTreeWalker(b, NodeFilter.SHOW_TEXT), t;
+    while ((t = walk.nextNode())) {
+        if (!t.textContent.trim()) continue;
+        var rg = document.createRange(); rg.selectNodeContents(t);
+        var rs = [].filter.call(rg.getClientRects(), shown);
+        if (rs.length > 1) wrapped.push(name(b) + ' "' + b.textContent.trim() + '" on ' + rs.length + ' lines');
+        rs.forEach(function (r) {
+            if (past(r, br.left, br.right)) wrapped.push(name(b) + ' "' + b.textContent.trim() + '" spills out of its button');
+        });
+    }
+});
+var sc = document.scrollingElement;
+return {card: card.clientWidth, scroll: card.scrollWidth - card.clientWidth, page: sc.scrollWidth - sc.clientWidth,
+        out: out.slice(0, 3), n: out.length, wrapped: wrapped.slice(0, 3), nw: wrapped.length, buttons: buttons,
+        three: document.querySelectorAll('.vd-tbl .vd-acts.three').length,
+        hide: [].filter.call(document.querySelectorAll('.vd-tbl .vd-hide'), function (b) { return b.offsetWidth; }).length,
+        runtime: !!document.querySelector('.hst.hst-embedded') && !document.querySelector('.hst-nav')};
 """
+
+REAL_AI = "20261203T190233-ffffffff"  # real-length data, labelled by the AI (three buttons)
 
 
 def real_length_clips():
     """Clips like Mercer Island's (b14 escaped with these): an end reason with no spaces, six
-    turns, the display's IP as its name, a long transcript, a word longer than a column."""
+    turns, the display's IP as its name, a long transcript, a word longer than a column. One needs
+    you, one the AI labelled (Confirm, the other label and Clear)."""
+    transcript = ("Can you show me the seasonal pies available at Pagliacci? Okay, that's how you do it. "
+                  "UW is better than Harvard for physics and computer science. "
+                  "Pneumonoultramicroscopicsilicovolcanoconiosis.")
     add_row(REAL, "2026-12-04T18:05:12+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
-            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.8,
-            transcript="Can you show me the seasonal pies available at Pagliacci? Okay, that's how you do it. "
-                       "UW is better than Harvard for physics and computer science. "
-                       "Pneumonoultramicroscopicsilicovolcanoconiosis.")
+            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.8, transcript=transcript)
     dataset.set_ai_verdict(REAL, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
+    add_row(REAL_AI, "2026-12-03T19:02:33+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
+            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.93, transcript=transcript)
+    dataset.set_ai_verdict(REAL_AI, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+
 
 def fixture_clips():
     add_row(FIRST, "2026-12-05T03:20:28+00:00", fired=1, end_reason="idle", user_turns=0,
@@ -1240,11 +1282,16 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                     "an AI row's button sticks out of the card")
 
     def in_the_hub(self):
-        """From now on, lay the page out as the hub shows it (see :data:`IN_THE_HUB`). With the
-        class vd-test-sb on <html>, as a browser with a classic 17 px scrollbar does."""
-        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": IN_THE_HUB})
-        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
-                        {"identifier": added["identifier"]})
+        """Render the page as production does: with the app runtime's own templates and static
+        files (base.html, hub_settings/_layout.html) ahead of the hub's, so the card has the real
+        container (no settings nav, one column). The window then stands for the hub's frame,
+        which is as wide as the browser window (measured on Mercer Island)."""
+        templates = copy.deepcopy(settings.TEMPLATES)
+        templates[0]["DIRS"] = [str(RUNTIME / "templates"), *templates[0].get("DIRS", [])]
+        runtime = override_settings(TEMPLATES=templates,
+                                    STATICFILES_DIRS=[str(RUNTIME / "static"), *settings.STATICFILES_DIRS])
+        runtime.enable()
+        self.addCleanup(runtime.disable)
 
     def desktop(self, width, zoom=1.0, height=1080):
         """A desktop browser ``width`` px wide at ``zoom`` (125% is 1.25): the page gets
@@ -1257,71 +1304,91 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         """b14 escaped to Mercer Island with False wake cut off at the card's right edge, on a
         1920 px window. The page sits in the hub's frame in a card at most 898 px wide, and with
         real clips ("max_seconds", 6 turns; long transcripts) the columns' minimum widths added up
-        to 926 px, so the label column was clipped; between 641 and 760 px nothing fitted. Sweep
-        the desktop widths (601-1920 px, every 80 px plus the common ones and the breakpoints) and
-        125% and 150% zoom, in the hub's real container, with real-length clips, for All, Needs
-        you, an AI label (three buttons) and an open conflict (Confirm, False, Clear, the message
-        and Hide message), with and without a classic scrollbar: nothing in the table may reach
-        past the card's edges and the card may not scroll sideways."""
+        to 926 px, so the label column was clipped; between 641 and 760 px nothing fitted.
+
+        In the runtime's real layout, with real-length clips, sweep the desktop widths (601-1920
+        px every 80 px, the common ones, both sides of each breakpoint, 17 px less for a classic
+        scrollbar) and 125% and 150% zoom, for All, Needs you, Labelled by AI (three buttons) and
+        an open conflict (Confirm, False wake, Clear, the message and Hide message, opened at 1920,
+        959 and 761 px). Nothing in the table may reach past the card, no control past its row or
+        the window, no button's words may wrap or spill, and neither the card nor the page may
+        scroll sideways."""
         real_length_clips()
         self.in_the_hub()
-        widths = sorted(set(range(601, 1921, 80)) | {640, 641, 760, 761, 800, 959, 960, 1280, 1366, 1440, 1536,
-                                                       1680, 1920})
-        sizes = [(w, 1.0) for w in widths] + [(1920, 1.25), (1920, 1.5), (1680, 1.25), (1680, 1.5),
-                                              (1440, 1.25), (1366, 1.25), (1280, 1.5)]
-        problems = []
+        widths = set(range(601, 1921, 80)) | {640, 641, 700, 760, 761, 800, 880, 958, 959, 960, 961, 1024,
+                                              1280, 1366, 1440, 1536, 1680, 1920}
+        widths |= {w - 17 for w in (777, 976, 1280, 1440, 1680, 1920)}  # a classic scrollbar
+        sizes = [(w, 1.0) for w in sorted(widths)] + [(1920, 1.25), (1920, 1.5), (1680, 1.25), (1680, 1.5),
+                                                      (1440, 1.25), (1366, 1.25), (1280, 1.25), (1280, 1.5)]
+        problems, states = [], []
 
-        def sweep(state, setup):
-            self.desktop(1920)
-            setup()
-            for scrollbar in (False, True):
-                self.js("document.documentElement.classList.toggle('vd-test-sb', arguments[0])", scrollbar)
-                for width, zoom in sizes:
-                    self.desktop(width, zoom)
-                    css = round(width / zoom)
-                    got = self.js(FITS)
-                    where = f"{state} at {width} px" + (f" {round(zoom * 100)}%" if zoom != 1 else "") + \
-                            (" with a scrollbar" if scrollbar else "")
-                    want = card_width(css) - (17 if scrollbar else 0)
-                    if abs(got["card"] - want) > 1:  # the emulation drifted from the hub's real container
-                        problems.append(f"{where}: the card is {got['card']} px, the hub's is {want} px")
-                    if got["n"] or got["scroll"] > 0:
-                        problems.append(f"{where}: card {got['card']} px, scrolls sideways {got['scroll']} px, "
-                                        f"{got['n']} elements stick out, e.g. {got['out']}")
-                    if got["buttons"] < 2:
-                        problems.append(f"{where}: no label buttons to check")
-            self.js("document.documentElement.classList.remove('vd-test-sb')")
+        def sweep(state, setup, three=0, hide=0, start=1920):
+            states.append(state)
+            self.desktop(start)
+            try:
+                setup()
+            except Exception as e:  # e.g. a button out of reach behind the card's edge
+                problems.append(f"{state}: could not set it up at {start} px: {type(e).__name__}: "
+                                f"{str(e).splitlines()[0] if str(e) else ''}")
+                return
+            for width, zoom in sizes:
+                self.desktop(width, zoom)
+                css = round(width / zoom)
+                got = self.js(FITS)
+                where = f"{state} at {width} px" + (f" {round(zoom * 100)}% ({css} CSS px)" if zoom != 1 else "")
+                if not got["runtime"]:
+                    problems.append(f"{where}: not the runtime's layout")
+                if abs(got["card"] - card_width(css)) > 1:  # the test drifted from the hub's real container
+                    problems.append(f"{where}: the card is {got['card']} px, the hub's is {card_width(css)} px")
+                if got["n"] or got["scroll"] > 0 or got["page"] > 0:
+                    problems.append(f"{where}: card {got['card']} px, scrolls sideways {got['scroll']} px "
+                                    f"(page {got['page']} px), {got['n']} things stick out, e.g. {got['out']}")
+                if got["nw"]:
+                    problems.append(f"{where}: {got['nw']} buttons' words wrap or spill, e.g. {got['wrapped']}")
+                if got["buttons"] < 2 or got["three"] < three or got["hide"] < hide:
+                    problems.append(f"{where}: missing what it checks ({got['buttons']} buttons, "
+                                    f"{got['three']} three-button rows, {got['hide']} Hide message)")
 
         sweep("All", lambda: self.open(""))
         sweep("Needs you", lambda: self.open())
-        sweep("Labelled by AI", lambda: self.open("ai"))
+        sweep("Labelled by AI", lambda: self.open("ai"), three=2)
 
         def conflict():
+            needs_you()
             self.open("unlabelled")
             dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
             self.click(FIRST, "true")
             self.until(lambda d: self.err(FIRST) == AI_FIRST, "the AI got there first", timeout=10)
             self.settled()
-        sweep("An open conflict", conflict)
-        self.assertEqual(problems, [], "\n".join(problems[:40]) + f"\n({len(problems)} in all)")
+        sweep("An open conflict", conflict, three=1, hide=1)
+        # Hide message takes Clear's width when the message appears: open it where Clear is
+        # widest (stacked) and narrowest, then sweep.
+        sweep("A conflict opened at 959 px", conflict, three=1, hide=1, start=959)
+        sweep("A conflict opened at 761 px", conflict, three=1, hide=1, start=761)
+        if problems:
+            summary = [f"{s}: {len({p.split(':')[0] for p in problems if p.startswith(s + ' at ')})} of "
+                       f"{len(sizes)} sizes fail" for s in states]
+            shown = [p for p in problems if ": could not set it up at " in p]
+            shown += [p for s in states for p in [q for q in problems if q.startswith(s + " at ")][:8]]
+            self.fail("\n".join(summary + shown) + f"\n({len(problems)} problems in all)")
 
     def test_width_screenshots(self):
-        """For bdh-ux: the page as the hub shows it at 1280, 1440, 1680 and 1920 px and on a
-        phone, with real-length clips: All, an AI label and an open conflict."""
+        """For bdh-ux: the page as the hub shows it at 760, 761, 959, 960, 1280, 1440, 1680 and
+        1920 px and on a phone, with real-length clips: All, an AI label and an open conflict."""
         if not SHOTS:
             self.skipTest("set VD_SHOTS to save screenshots")
         real_length_clips()
         self.in_the_hub()
-        for width in (1280, 1440, 1680, 1920, 390):
+        for width in (1920, 1680, 1440, 1280, 960, 959, 761, 760, 390):
             if width == 390:
                 self.viewport(390, 844)
             else:
                 self.desktop(width)
             self.open("")
-            self.js("document.getElementById('vd-tbl').scrollIntoView()")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL)
             self.shot(f"w{width}-all")
             self.open("ai")
-            self.js("document.getElementById('vd-tbl').scrollIntoView()")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL_AI)
             self.shot(f"w{width}-ai")
             needs_you()
             self.open("unlabelled")
@@ -1333,6 +1400,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.shot(f"w{width}-conflict")
             self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").click()
             self.until(lambda d: not self.busy(), "idle", timeout=15)
+
     def test_screenshots(self):
         """For bdh-ux: idle, pressed, stamp, exit, Undo bar, Undo restored, errors, empty, phone and
         reduced motion."""

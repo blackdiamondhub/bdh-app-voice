@@ -171,11 +171,19 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-filters a.pulse { animation: none; }
         .vd-b.pressed { transform: none; }
     }
+    /* The table: a label button's words stay on one line (the label column takes the buttons'
+       width, not the other way round). */
+    @media (min-width: 761px) {
+        .vd-acts .vd-b { white-space: nowrap; }
+    }
     /* Narrower windows (the card under its full 898 px): the label buttons stack, one per line,
        and the player narrows, so the table still fits the card. */
     @media (min-width: 761px) and (max-width: 959px) {
         .vd-acts { flex-direction: column; align-items: stretch; }
-        .vd-acts.three { grid-template-columns: minmax(136px, max-content); }
+        /* Every stacked button as wide as the column; Hide message its own width (not Clear's
+           width from whenever the message appeared, which could widen the column). */
+        .vd-acts.three { grid-template-columns: minmax(136px, 1fr); }
+        .vd-row.conflict.err .vd-hide { width: auto; }
         .vd-tbl audio { width: 136px; }
     }
     /* Phones and narrow windows (as the hub's settings, from 760 px): one card per clip,
