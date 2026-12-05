@@ -247,8 +247,12 @@ def folder(row):
             NEAR_MISS: "negative"}.get(row.get("auto_label"), "unlabelled")
 
 
-def set_label(clip_id, label):
+def set_label(clip_id, label, rev=None):
     """Set the human label (``"true"``, ``"false"`` or None to clear); False if no such clip.
+
+    ``rev``: the clip's ``label_rev`` the request was made on (compare-and-set).
+    When given and the clip has changed since, nothing is written and the
+    result is :data:`STALE`.
 
     Clearing a label the AI set sends the clip to "needs review" rather than
     back to the AI. Clearing a label over an AI verdict that can't be trusted
@@ -264,6 +268,8 @@ def set_label(clip_id, label):
                 # The write lock first: an AI review in another worker can't land between reading
                 # the clip's decision and writing the label (_db_lock only covers this process).
                 db.execute("BEGIN IMMEDIATE")
+                if rev is not None and _rev(db, clip_id) not in (None, rev):
+                    return STALE
                 return _set_label(db, clip_id, label)
         finally:
             db.close()
@@ -306,10 +312,10 @@ DELETED = "deleted"  # the clip is gone (pruned to make room)
 CHANGED = "changed"  # the clip changed after the label (another label, a Clear, an AI review): not undone
 EXPIRED = "expired"  # no such token: already used, too old, or never issued
 
-# label_undo.used: 0 (the label's Undo is open), 1 (used: undone or refused), or FENCED: a
-# check() found no label under that request id and recorded that it never will be, so the
-# request, if it is still on its way, changes nothing when it arrives.
-FENCED = 2
+# set_label / label_undoable: the clip changed after the page drew it (its label_rev isn't the
+# one the request carries), so nothing was written. Every label, Clear and Undo is
+# compare-and-set on label_rev: a delayed request can never overwrite a newer change.
+STALE = "stale"
 
 
 def _label_state(db, clip_id):
@@ -349,15 +355,17 @@ def _snapshot(db, clip_id, label_filter):
             "counts": _counts(db), "seq": time.time_ns()}
 
 
-def label_undoable(clip_id, label, label_filter="", req=None, now=None):
+def label_undoable(clip_id, label, label_filter="", req=None, now=None, rev=None):
     """:func:`set_label` for the page: a dict with ``token`` (for :func:`restore`) and a
     :func:`_snapshot` taken in the same transaction; None if there is no such clip.
 
     ``req`` is the page's id for this press (32 hex digits). It becomes the
     Undo token, and a repeat of the same request (a retry after a lost
     reply) changes nothing: it is answered from the record (``replay``).
-    The clip's labelling fields before and after, and its ``label_rev``
-    after, are kept for :data:`UNDO_SECONDS`.
+    ``rev`` is the clip's ``label_rev`` the page drew (compare-and-set): if
+    the clip has changed since, nothing is written and the snapshot comes
+    back with ``stale`` (and no token). The clip's labelling fields before
+    and after, and its ``label_rev`` after, are kept for :data:`UNDO_SECONDS`.
     """
     if label not in ("true", "false", None):
         raise ValueError(f"bad label {label!r}")
@@ -373,12 +381,13 @@ def label_undoable(clip_id, label, label_filter="", req=None, now=None):
             snap = _snapshot(db, clip_id, label_filter)
             if snap["row"] is None:
                 return None
-            if done["used"] == FENCED:  # a check() gave up on this request: it never applies
-                return dict(snap, token=None, replay=True, used=True, fenced=True)
             return dict(snap, token=token, replay=True, used=bool(done["used"]))
         before = _label_state(db, clip_id)
-        if before is None or not _set_label(db, clip_id, label):
+        if before is None:
             return None
+        if rev is not None and _rev(db, clip_id) != rev:
+            return dict(_snapshot(db, clip_id, label_filter), token=None, replay=False, used=False, stale=True)
+        _set_label(db, clip_id, label)
         db.execute("INSERT INTO label_undo (token, clip_id, before, after, created, rev, used) "
                    "VALUES (?, ?, ?, ?, ?, ?, 0)",
                    (token, clip_id, json.dumps(before), json.dumps(_label_state(db, clip_id)), now,
@@ -394,35 +403,34 @@ def set_label_undoable(clip_id, label, now=None):
     return done and done["token"]
 
 
-def check(clip_id, req, label_filter=""):
+def check(clip_id, req, label_filter="", rev=None):
     """Did the page's label request ``req`` reach the clip? For a reply that never came.
 
     A dict: ``applied`` and a :func:`_snapshot`, plus ``token`` when it
     was applied; None if there is no such clip.
 
-    "Not applied" is final: when there is no label under ``req`` yet, the
-    request may still be on its way (waiting for the write lock), so this
-    records ``req`` as :data:`FENCED` in the same transaction. If the
-    request then arrives it changes nothing, and can't overwrite a label
-    made after this answer. A record for another clip, or a malformed
-    ``req``, is "not applied" and fences nothing.
+    "Not applied" is final. The request carried ``rev`` (the clip's
+    ``label_rev`` when it was pressed); if the clip is still at ``rev``,
+    this moves ``label_rev`` on (and changes nothing else) in the same
+    transaction, so the request, if it is still on its way, fails its
+    compare-and-set when it arrives. If the clip is past ``rev`` already,
+    the request can't land anyway. Without ``rev`` the answer is only
+    "not yet" (``final`` False).
     """
-    now = time.time()
     ok = isinstance(req, str) and TOKEN.match(req)
+    rev = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
 
     def write(db):
-        snap = _snapshot(db, clip_id, label_filter)
-        if snap["row"] is None:
+        if _rev(db, clip_id) is None:
             return None
         done = ok and db.execute("SELECT clip_id, used FROM label_undo WHERE token = ?", (req,)).fetchone()
-        if not done:
-            if ok:
-                db.execute("INSERT INTO label_undo (token, clip_id, before, after, created, rev, used) "
-                           "VALUES (?, ?, NULL, NULL, ?, NULL, ?)", (req, clip_id, now, FENCED))
-            return dict(snap, applied=False, token=None, used=False)
-        if done["clip_id"] != clip_id or done["used"] == FENCED:
-            return dict(snap, applied=False, token=None, used=False)
-        return dict(snap, applied=True, token=req, used=bool(done["used"]))
+        if done and done["clip_id"] == clip_id:
+            return dict(_snapshot(db, clip_id, label_filter), applied=True, token=req,
+                        used=bool(done["used"]), final=True)
+        if rev is not None and _rev(db, clip_id) == rev:
+            db.execute("UPDATE clips SET label_rev = COALESCE(label_rev, 0) + 1 WHERE id = ?", (clip_id,))
+        return dict(_snapshot(db, clip_id, label_filter), applied=False, token=None, used=False,
+                    final=rev is not None)
 
     return _write(write)
 

@@ -199,6 +199,15 @@ def _cursor(value):
     return value if dataset.parse_cursor(value) else ""
 
 
+def _rev(value):
+    """The clip revision a page drew (``label_rev``), or None if missing or malformed."""
+    try:
+        rev = int(value)
+    except (TypeError, ValueError):
+        return None
+    return rev if 0 <= rev < 2 ** 62 else None
+
+
 def _clip_id(value):
     """A clip id (a form's ``id``, ``next``), else ""."""
     return value if isinstance(value, str) and dataset.CLIP_ID.match(value) else ""
@@ -265,8 +274,9 @@ def dataset_page(request):
     labelled out of the filter on this page, or brought back by Undo, never
     make another clip skip a page or show twice. Newer shows only clips newer
     than its cursor, even when there are fewer than a page of them; when
-    there are none, the newest page. ``?page=N`` (older links) is answered
-    with a redirect to the same place as a cursor, so its forms keep it.
+    there are none it says so, with a link to the newest (it never shows
+    clips from the other side of its cursor). ``?page=N`` (older links) is
+    answered with a redirect to the same place as a cursor, so its forms keep it.
     """
     _admin_only(request)
     label = _filter(request.GET.get("label", ""))
@@ -283,12 +293,12 @@ def dataset_page(request):
     if before or after:
         found, newer, older = dataset.page(label, PAGE_SIZE, before=dataset.parse_cursor(before) if before else None,
                                            after=dataset.parse_cursor(after) if after else None)
-        if after and not found:  # nothing newer: the top of the list
-            before = after = ""
-            found, newer, older = dataset.page(label, PAGE_SIZE)
     else:
         found, newer, older = dataset.page(label, PAGE_SIZE)
     items = [_row(row, tz, header, today) for row in found]
+    stale = _clip_id(request.GET.get("stale", ""))
+    for row in items:  # a no-JS label that arrived after the clip changed
+        row["stale"] = row["id"] == stale
     # Without JS a label reloads the page: it goes back to the next row when the clip leaves
     # the filter (the previous one for the last row).
     for i, row in enumerate(items):
@@ -305,6 +315,8 @@ def dataset_page(request):
         "first_url": _qs(label=label) or "?",
         "empty_text": EMPTY_TEXT.get(label, EMPTY_TEXT[""]),
         "more": 0 if items else total,
+        # An empty Newer page: every clip newer than its cursor has left this list.
+        "newer_gone": bool(after and not items and total),
         "cfg": cfg, "tz_note": tz_note(tz),
         "word_label": WAKE_WORDS.get(cfg.word, ("", ai_review.WAKE_PHRASE))[1],
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
@@ -345,13 +357,19 @@ def dataset_label(request, clip_id):
     _admin_only(request)
     value = request.POST.get("label", "")
     label = {"true": "true", "false": "false", "": None, "unset": None}.get(value, "bad")
-    if label == "bad" or not dataset.set_label(clip_id, label):
+    rev = _rev(request.POST.get("rev"))
+    # Compare-and-set on the revision the page drew; a form without one (a page from before
+    # revisions) is refused the same way, so it can't overwrite a newer label.
+    done = dataset.set_label(clip_id, label, rev=-1 if rev is None else rev) if label != "bad" else False
+    if not done:
         raise Http404
     label_filter = _filter(request.POST.get("filter", ""))
+    stale = done == dataset.STALE
     url = reverse("voice_dataset") + _qs(label=label_filter, before=_cursor(request.POST.get("before")),
-                                         after=_cursor(request.POST.get("after")))
+                                         after=_cursor(request.POST.get("after")),
+                                         stale=clip_id if stale else "")
     near = _clip_id(request.POST.get("next", ""))
-    if not dataset.matches(clip_id, label_filter) and near:
+    if not stale and not dataset.matches(clip_id, label_filter) and near:
         clip_id = near
     return HttpResponseRedirect(f"{url}#c-{clip_id}")
 
@@ -397,6 +415,7 @@ def _reply(request, snap, label_filter, status=200, **extra):
         **extra, "id": row and row["id"], "name": f"{row['at_name']} clip" if row else "",
         "stays": bool(snap.get("stays")), "dest": _dest(row), "counts": snap.get("counts"),
         "seq": snap.get("seq"), "row_html": html, "undo_seconds": dataset.UNDO_SECONDS,
+        "rev": row and row.get("label_rev", 0),
     }, status=status)
 
 def _label_reply(request, done, label_filter):
@@ -411,7 +430,10 @@ def dataset_label_json(request, clip_id):
     """Label a clip from the page: the clip as it is now, the counts and an Undo token.
 
     ``req`` (32 hex digits, made by the page per press) makes a repeat harmless:
-    the same request again is answered without labelling twice. Errors:
+    the same request again is answered without labelling twice. ``rev`` is
+    the clip revision the page drew: if the clip has changed since (or
+    ``rev`` is missing), nothing is written and the reply is 409 ``stale``
+    with the clip as it is now. Errors:
     403 ``signed_out`` / ``forbidden``, 404 ``deleted`` (no such clip, e.g.
     pruned to make room), 400 ``bad_label`` / ``bad_request``.
     """
@@ -422,14 +444,16 @@ def dataset_label_json(request, clip_id):
         return _json_error("bad_label", 400)
     label = None if value == "unset" else value
     label_filter = _filter(request.POST.get("filter", ""))
+    rev = _rev(request.POST.get("rev"))
     try:
-        done = dataset.label_undoable(clip_id, label, label_filter, req=request.POST.get("req"))
+        done = dataset.label_undoable(clip_id, label, label_filter, req=request.POST.get("req"),
+                                      rev=-1 if rev is None else rev)
     except ValueError:
         return _json_error("bad_request", 400)
     if done is None:
         return _json_error("deleted", 404, counts=dataset.counts(), seq=time.time_ns())
-    if done.get("fenced"):  # the page was told this press didn't save: it never does
-        return _reply(request, done, label_filter, status=409, error="not_applied")
+    if done.get("stale"):  # changed since the page drew it: nothing written
+        return _reply(request, done, label_filter, status=409, error="stale")
     return _label_reply(request, done, label_filter)
 
 
@@ -438,18 +462,20 @@ def dataset_check_json(request, clip_id):
     """Did label request ``req`` reach the clip? For the page when a reply never came.
 
     ``applied``: true with the label's reply (token and all), else false with
-    the clip as it is. 404 ``deleted``; 403 as for labelling.
+    the clip as it is; that "no" is final when ``rev`` (the revision the press
+    carried) is given (see :func:`voice.dataset.check`). 404 ``deleted``;
+    403 as for labelling.
     """
     if not is_admin(request):
         return _deny(request)
     label_filter = _filter(request.POST.get("filter", ""))
-    done = dataset.check(clip_id, request.POST.get("req"), label_filter)
+    done = dataset.check(clip_id, request.POST.get("req"), label_filter, rev=_rev(request.POST.get("rev")))
     if done is None:
         return _json_error("deleted", 404, counts=dataset.counts(), seq=time.time_ns())
     if done["applied"]:
         return _label_reply(request, done, label_filter) if not done["used"] else _reply(
             request, done, label_filter, applied=True, used=True)
-    return _reply(request, done, label_filter, applied=False)
+    return _reply(request, done, label_filter, applied=False, final=done["final"])
 
 
 @require_POST

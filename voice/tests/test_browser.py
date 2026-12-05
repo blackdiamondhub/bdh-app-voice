@@ -50,6 +50,13 @@ LOSE_REPLY = SHORT_TIMEOUT + """
     var real = window.fetch;
     window.fetch = function (url) {
         var mode = window.vdLose;
+        if (window.vdCheck && String(url).indexOf('/check.json') >= 0) {
+            // The status check is refused: a CSRF-style 403 (not JSON), or the app's signed_out.
+            var json = window.vdCheck === 'signed_out';
+            window.vdCheck = null;
+            return Promise.resolve(new Response(json ? '{"error": "signed_out"}' : 'Forbidden', {status: 403,
+                headers: {'Content-Type': json ? 'application/json' : 'text/html'}}));
+        }
         if (!mode || String(url).indexOf('/label.json') < 0) return real.apply(this, arguments);
         window.vdLose = null;
         return real.apply(this, arguments).then(function () {
@@ -93,14 +100,17 @@ class Gate:
         self.real = real
         self.lock = threading.Lock()
         self.calls = self.active = self.most = 0
+        self.next_held = None  # an Event: holds only the next call
+        self.held = []
 
     def __call__(self, *args, **kwargs):
         with self.lock:
             self.calls += 1
             self.active += 1
             self.most = max(self.most, self.active)
+            wait, self.next_held = self.next_held or self.go, None
         try:
-            self.go.wait(20)
+            wait.wait(20)
             if self.fail:
                 raise RuntimeError("the hub went away")
             return self.real(*args, **kwargs)
@@ -111,8 +121,15 @@ class Gate:
     def hold(self):
         self.go.clear()
 
+    def hold_next(self):
+        """Hold the next call only (until :meth:`open`); later ones go straight through."""
+        self.next_held = threading.Event()
+        self.held.append(self.next_held)
+
     def open(self):
         self.go.set()
+        for ev in self.held:
+            ev.set()
 
 
 @tag("selenium")
@@ -149,7 +166,8 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         fixture_clips()
         self.gate = Gate(dataset.label_undoable)  # label requests
         self.rgate = Gate(dataset.restore)  # Undo requests
-        for name, gate in (("label_undoable", self.gate), ("restore", self.rgate)):
+        self.cgate = Gate(dataset.check)  # status checks
+        for name, gate in (("label_undoable", self.gate), ("restore", self.rgate), ("check", self.cgate)):
             p = patch.object(dataset, name, side_effect=gate)
             p.start()
             self.addCleanup(p.stop)
@@ -363,8 +381,9 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.open()
         self.gate.fail = True
         self.click(SECOND, "false")
+        # The page re-reads the clip and draws it as it is (a new row), with the message.
+        self.until(lambda d: d.find_element("css selector", f"#c-{SECOND} .vd-err").is_displayed(), "inline error")
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
-        self.until(lambda d: err.is_displayed(), "inline error")
         # A 500 is no clear answer: the page asked the server, which said it wasn't saved.
         self.assertEqual(err.text, "Not saved. It still needs you; try again.")
         self.assertTrue(self.shown(SECOND))
@@ -399,8 +418,9 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.settled()
         self.gate.fail = True
         self.click(SECOND, "false")
+        # The page re-reads the clip and draws it as it is (a new row), with the message.
+        self.until(lambda d: d.find_element("css selector", f"#c-{SECOND} .vd-err").is_displayed(), "inline error")
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
-        self.until(lambda d: err.is_displayed(), "inline error")
         self.settled()
         self.assert_clear_of_the_bottom(err, "the error")
         # Signed out: the message and its Reload link, clear of the scroll hint too.
@@ -620,6 +640,75 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.snack().find_element("css selector", ".vd-undo").click()
         self.until(lambda d: self.shown(SECOND), "the row comes back")
         self.assertIsNone(dataset.get(SECOND)["label"])
+
+    def short_timeout(self, script=SHORT_TIMEOUT):
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+
+    def test_a_press_with_no_answer_at_all_never_overwrites_the_next_one(self):
+        """The reviewer's repro: True's request and its status check are both held before the
+        write (no answer at all), the page says it isn't sure, the admin presses False, then the
+        held True arrives. Compare-and-set: False stands, with its Undo."""
+        self.short_timeout()
+        self.open()
+        self.gate.hold_next()
+        self.cgate.hold_next()
+        self.click(FIRST, "true")
+        self.until(lambda d: self.err(FIRST) == "Not sure it saved. Reload the page to check. Reload",
+                   "not sure", timeout=10)
+        self.assertEqual((self.gate.active, self.cgate.active), (1, 1))  # both still on their way
+        self.click(FIRST, "false")
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → False wake", "the newer label's Undo", timeout=10)
+        self.assertEqual(dataset.get(FIRST)["label"], "false")
+        self.gate.open()
+        self.cgate.open()
+        self.until(lambda d: self.gate.active == 0 and self.cgate.active == 0, "the held requests arrive")
+        self.assertEqual(dataset.get(FIRST)["label"], "false")  # the old True changed nothing
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.snack_text() == "Back in Needs you", "its Undo works")
+        self.assertIsNone(dataset.get(FIRST)["label"])
+
+    def test_a_refused_status_check_leaves_it_unknown(self):
+        """The label saved but its reply was lost, and the status check got a 403 (a stale CSRF
+        token, or signed out): the page says it isn't sure, never "Not saved"."""
+        self.short_timeout(LOSE_REPLY)
+        for check, clip_id, text in (
+                ("forbidden", FIRST, "Not sure it saved. Reload the page to check. Reload"),
+                ("signed_out", SECOND, "Signed out, so not sure it saved. Reload the page and sign in to check. Reload")):
+            with self.subTest(check):
+                self.open()
+                self.js("window.vdLose = 'drop'; window.vdCheck = arguments[0];", check)
+                self.click(clip_id, "true")
+                self.until(lambda d: self.err(clip_id) == text, "not sure", timeout=10)
+                self.assertEqual(dataset.get(clip_id)["label"], "true")  # it did save
+                self.assertIsNone(self.snack_text())
+        # Reload shows the truth: both have left Needs you.
+        self.driver.find_element("css selector", f"#c-{SECOND} .vd-err a").click()
+        self.ids_become([THIRD], "the page as it is")
+
+    def test_a_press_on_a_clip_that_changed_shows_it_as_it_is(self):
+        """Another screen labels the clip first: the press is refused (409) and the row is redrawn
+        as the clip is now, with why; if it already is what was pressed, nothing to complain of."""
+        self.open("")
+        dataset.set_label(FIRST, "false")  # another screen
+        self.click(FIRST, "true")
+        self.until(lambda d: self.err(FIRST) == "Not saved: this clip changed first. It's labelled False wake now.",
+                   "changed first")
+        self.assertEqual(dataset.get(FIRST)["label"], "false")
+        self.assertIsNone(self.snack_text())  # nothing to undo
+        self.assertEqual(self.js("return document.querySelector('#c-' + arguments[0]).dataset.key", FIRST), "false")
+        self.click(FIRST, "true")  # pressed again on the redrawn row (its new revision): saved
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "saved this time")
+        self.assertEqual(dataset.get(FIRST)["label"], "true")
+        self.until(lambda d: not self.busy(), "idle", timeout=10)
+        # Already what was pressed (another screen got there first): no error, no Undo.
+        self.open()
+        dataset.set_label(SECOND, "false")
+        self.click(SECOND, "false")
+        self.until(lambda d: not self.shown(SECOND), "it leaves Needs you")
+        self.assertEqual(self.err(SECOND), "")
+        self.assertIsNone(self.snack_text())
 
     def test_keyboard_only(self):
         """Label with Enter, Undo with Ctrl+Z, dismiss with Esc; focus lands somewhere sensible."""
@@ -879,6 +968,27 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.settled()
             self.shot(f"{size}-6b-signed-out")
             self.sign_in()
+            # Another screen labelled the clip first: the press is refused and the row says how it is now.
+            needs_you()
+            self.open()
+            dataset.set_label(SECOND, "false")
+            self.click(SECOND, "true")
+            self.until(lambda d: "changed first" in self.err(SECOND), "stale")
+            self.settled()
+            self.shot(f"{size}-6c-changed-first")
+            # Every clip newer than this page left the list: Newer stays empty and offers the newest.
+            needs_you()
+            with patch.object(views, "PAGE_SIZE", 1):
+                self.open()
+                self.driver.find_element("id", "vd-older").click()
+                self.until(lambda d: self.shown(SECOND), "older page")
+                dataset.set_label(FIRST, "true")
+                self.driver.find_element("id", "vd-newer").click()
+                self.until(lambda d: d.find_element("css selector", ".vd-gone").is_displayed(), "nothing newer")
+                self.assertFalse(self.shown(SECOND))
+                self.js("document.querySelector('.vd-gone').scrollIntoView({block: 'center'})")
+                time.sleep(0.3)
+                self.shot(f"{size}-7c-nothing-newer")
             # The last clip leaves: the empty text; a page labelled empty with more in the list.
             needs_you()
             for clip_id in (SECOND, THIRD):

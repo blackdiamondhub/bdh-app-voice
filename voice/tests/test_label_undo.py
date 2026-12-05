@@ -28,6 +28,12 @@ def state(clip_id):
     return None if row is None else {k: row[k] for k in dataset.LABEL_FIELDS}
 
 
+def rev_of(clip_id):
+    """The clip's revision as a freshly drawn row carries it (``data-rev``, the form's ``rev``)."""
+    row = dataset.get(clip_id)
+    return (row and row["label_rev"]) or 0
+
+
 def fixtures():
     add_row(NEEDS, "2026-12-01T03:20:28+00:00", fired=1)
     add_row(AI_TRUE, "2026-12-01T04:00:00+00:00", fired=1)
@@ -175,7 +181,9 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.assertNotEqual(a, dataset.label_undoable(PLAIN, "false", req="nope")["token"])
 
     def test_check_tells_whether_a_request_got_through(self):
-        self.assertFalse(dataset.check(NEEDS, REQ2)["applied"])
+        rev = rev_of(NEEDS)
+        seen = dataset.check(NEEDS, REQ2)  # without the press's revision: "not yet", nothing written
+        self.assertEqual((seen["applied"], seen["final"], rev_of(NEEDS)), (False, False, rev))
         self.assertFalse(dataset.check(NEEDS, "../x")["applied"])
         self.assertIsNone(dataset.check(GONE, REQ))
         dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ)
@@ -185,33 +193,69 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.assertFalse(dataset.check(PLAIN, REQ)["applied"])  # another clip's request
         self.assertEqual(dataset.label_undoable(NEEDS, "true", req=REQ)["row"]["label"], "false")  # replayed
 
-    def test_a_check_that_says_no_fences_the_request(self):
-        """The reviewer's order: the check runs while the label request still waits for the write
-        lock, a newer label is saved, then the old request gets the lock. The newer label wins."""
+    def _late(self, label, req, rev):
+        """A label request on its way: started, and held before its transaction (the caller
+        holds the write lock). Returns (thread, result dict)."""
         import threading
 
         arrived = {}
-        dataset._db_lock.acquire()  # the original request is on its way, before its transaction
+        late = threading.Thread(target=lambda: arrived.update(done=dataset.label_undoable(
+            NEEDS, label, label_filter=dataset.AI_NEEDS_REVIEW, req=req, rev=rev)))
+        late.start()
+        time.sleep(0.2)
+        self.assertTrue(late.is_alive())
+        return late, arrived
+
+    def test_a_press_whose_check_never_ran_cant_overwrite_a_newer_label(self):
+        """The reviewer's repro: the label and its status check both time out before reaching the
+        write transaction (no check ever commits); the admin presses False on the same row (the
+        same revision); then the old True gets the lock. Compare-and-set: the newer False stands."""
+        rev = dataset.get(NEEDS)["label_rev"] or 0
+        dataset._db_lock.acquire()
         try:
-            late = threading.Thread(target=lambda: arrived.update(
-                done=dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ)))
-            late.start()
-            time.sleep(0.2)
-            self.assertTrue(late.is_alive())
-            seen = dataset.check(NEEDS, REQ, dataset.AI_NEEDS_REVIEW)  # the page asks: no
-            self.assertFalse(seen["applied"])
-            newer = dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ2)
-            self.assertEqual(newer["row"]["label"], "false")
+            late, arrived = self._late("true", REQ, rev)
+            newer = dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ2, rev=rev)
+            self.assertEqual((newer["row"]["label"], newer["token"]), ("false", REQ2))
         finally:
             dataset._db_lock.release()
         late.join(5)
-        self.assertTrue(arrived["done"]["fenced"])
+        self.assertTrue(arrived["done"]["stale"])
         self.assertIsNone(arrived["done"]["token"])  # no Undo for a label that never happened
+        self.assertEqual(arrived["done"]["row"]["label"], "false")  # the clip as it is, for the page
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
         self.assertEqual(dataset.get(NEEDS)["label_rev"], newer["row"]["label_rev"])
-        self.assertFalse(dataset.check(NEEDS, REQ)["applied"])  # still no, and stays no
-        self.assertEqual(self.restore(REQ), (dataset.EXPIRED, NEEDS))  # nothing to undo
+        self.assertEqual(dataset.undo_records(), 1)
         self.assertEqual(self.restore(REQ2)[0], dataset.RESTORED)  # the newer label's Undo still works
+
+    def test_a_check_that_says_no_is_final(self):
+        """The check reaches the transaction first: its "no" moves the revision on, so the press
+        (still on its way) fails its compare-and-set; a press made on the check's revision works."""
+        rev = dataset.get(NEEDS)["label_rev"] or 0
+        dataset._db_lock.acquire()
+        try:
+            late, arrived = self._late("true", REQ, rev)
+            seen = dataset.check(NEEDS, REQ, dataset.AI_NEEDS_REVIEW, rev=rev)  # the page asks: no
+            self.assertEqual((seen["applied"], seen["final"]), (False, True))
+            self.assertEqual(seen["row"]["label_rev"], rev + 1)  # what the page redraws with
+            self.assertIsNone(seen["row"]["label"])  # nothing else changed
+        finally:
+            dataset._db_lock.release()
+        late.join(5)
+        self.assertTrue(arrived["done"]["stale"])
+        self.assertIsNone(dataset.get(NEEDS)["label"])
+        self.assertFalse(dataset.check(NEEDS, REQ, rev=rev)["applied"])  # still no; past rev, no bump
+        self.assertEqual(dataset.get(NEEDS)["label_rev"], rev + 1)
+        again = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ2, rev=rev + 1)
+        self.assertEqual(again["row"]["label"], "true")
+        self.assertTrue(dataset.check(NEEDS, REQ2, rev=rev + 1)["applied"])  # a "yes" writes nothing
+        self.assertEqual(dataset.get(NEEDS)["label_rev"], rev + 2)
+
+    def test_the_form_path_is_compare_and_set_too(self):
+        rev = dataset.get(NEEDS)["label_rev"] or 0
+        self.assertTrue(dataset.set_label(NEEDS, "false", rev=rev))
+        self.assertEqual(dataset.set_label(NEEDS, "true", rev=rev), dataset.STALE)  # an older page's form
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        self.assertFalse(dataset.set_label(GONE, "true", rev=0))
 
     def test_the_snapshot_is_one_read(self):
         done = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW)
@@ -347,8 +391,11 @@ class LabelJsonTests(_DataDir, TestCase):
         self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         self.client.force_login(self.admin)
 
-    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None, req=None):
-        data = {"label": value, "filter": flt}
+    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None, req=None, rev=None):
+        """A press on the page; ``rev`` defaults to the clip's revision now (a freshly drawn row)."""
+        data = {"label": value, "filter": flt, "rev": rev_of(clip_id) if rev is None else rev}
+        if rev is False:
+            del data["rev"]
         if req:
             data["req"] = req
         return (client or self.client).post(reverse("voice_dataset_label_json", args=(clip_id,)), data)
@@ -359,8 +406,11 @@ class LabelJsonTests(_DataDir, TestCase):
             data["id"] = clip_id
         return (client or self.client).post(reverse("voice_dataset_restore_json"), data)
 
-    def check(self, clip_id, req, flt=dataset.AI_NEEDS_REVIEW):
-        return self.client.post(reverse("voice_dataset_check_json", args=(clip_id,)), {"req": req, "filter": flt})
+    def check(self, clip_id, req, flt=dataset.AI_NEEDS_REVIEW, rev=None):
+        data = {"req": req, "filter": flt}
+        if rev is not None:
+            data["rev"] = rev
+        return self.client.post(reverse("voice_dataset_check_json", args=(clip_id,)), data)
 
     def test_label_a_needs_you_clip(self):
         before = dataset.counts()
@@ -415,12 +465,29 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertEqual(self.restore(REQ, clip_id=NEEDS).status_code, 200)
 
     def test_a_label_that_arrives_after_check_said_no_changes_nothing(self):
-        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
-        self.label(NEEDS, "false", req=REQ2)  # the admin's next press
-        resp = self.label(NEEDS, "true", req=REQ)  # the first press, late
-        self.assertEqual((resp.status_code, resp.json()["error"]), (409, "not_applied"))
+        rev = rev_of(NEEDS)
+        seen = self.check(NEEDS, REQ, rev=rev).json()
+        self.assertEqual((seen["applied"], seen["final"]), (False, True))
+        self.assertIn(f'data-rev="{rev + 1}"', seen["row_html"])  # the page redraws the row with it
+        self.label(NEEDS, "false", req=REQ2, rev=rev + 1)  # the admin's next press
+        resp = self.label(NEEDS, "true", req=REQ, rev=rev)  # the first press, late
+        self.assertEqual((resp.status_code, resp.json()["error"]), (409, "stale"))
+        self.assertIn('data-key="false"', resp.json()["row_html"])  # with the clip as it is
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
-        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
+        self.assertEqual(self.check(NEEDS, REQ, rev=rev).json()["applied"], False)
+
+    def test_a_late_press_never_overwrites_a_newer_label(self):
+        """No status check at all: two presses made on the same revision; the later-arriving one
+        is refused with the clip's current state, whichever order they're sent in."""
+        rev = rev_of(NEEDS)
+        self.assertEqual(self.label(NEEDS, "false", req=REQ2, rev=rev).status_code, 200)
+        resp = self.label(NEEDS, "true", req=REQ, rev=rev)
+        self.assertEqual((resp.status_code, resp.json()["error"], resp.json().get("token")), (409, "stale", None))
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        # A page from before revisions (no rev) can't write either.
+        resp = self.label(NEEDS, "unset", rev=False)
+        self.assertEqual((resp.status_code, resp.json()["error"]), (409, "stale"))
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
 
     def test_undo(self):
         before = state(NEEDS)
@@ -487,24 +554,40 @@ class LabelJsonTests(_DataDir, TestCase):
         page = client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
         token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)
         resp = client.post(reverse("voice_dataset_label_json", args=(NEEDS,)),
-                           {"label": "true", "filter": dataset.AI_NEEDS_REVIEW}, HTTP_X_CSRFTOKEN=token)
+                           {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "rev": rev_of(NEEDS)}, HTTP_X_CSRFTOKEN=token)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(client.post(reverse("voice_dataset_restore_json"), {"token": resp.json()["token"]}).status_code, 403)
         self.assertEqual(dataset.get(NEEDS)["label"], "true")
 
     def test_without_js_the_form_returns_to_the_next_row_on_the_same_page(self):
         url = reverse("voice_dataset_label", args=(NEEDS,))
-        resp = self.client.post(url, {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN})
+        post = lambda **form: self.client.post(url, {"rev": rev_of(NEEDS), **form})  # noqa: E731
+        resp = post(label="true", filter=dataset.AI_NEEDS_REVIEW, next=PLAIN)
         self.assertTrue(resp["Location"].endswith(f"?label=needs_review#c-{PLAIN}"), resp["Location"])
-        resp = self.client.post(url, {"label": "false", "filter": "", "next": PLAIN})  # still listed
+        resp = post(label="false", filter="", next=PLAIN)  # still listed
         self.assertTrue(resp["Location"].endswith(f"#c-{NEEDS}"), resp["Location"])
-        resp = self.client.post(url, {"label": "unset", "filter": "true", "next": "../x"})
+        resp = post(label="unset", filter="true", next="../x")
         self.assertTrue(resp["Location"].endswith(f"#c-{NEEDS}"), resp["Location"])
         # The page's position goes back with it.
-        resp = self.client.post(url, {"label": "true", "filter": "", "before": AI_TRUE, "after": "x"})
+        resp = post(label="true", filter="", before=AI_TRUE, after="x")
         self.assertTrue(resp["Location"].endswith(f"?before={AI_TRUE}#c-{NEEDS}"), resp["Location"])
-        resp = self.client.post(url, {"label": "true", "filter": "true", "after": PLAIN})
+        resp = post(label="true", filter="true", after=PLAIN)
         self.assertTrue(resp["Location"].endswith(f"?label=true&after={PLAIN}#c-{NEEDS}"), resp["Location"])
+
+    def test_without_js_a_form_from_before_a_change_is_refused_and_says_so(self):
+        url = reverse("voice_dataset_label", args=(NEEDS,))
+        old = rev_of(NEEDS)
+        self.label(NEEDS, "false")  # another screen
+        resp = self.client.post(url, {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN,
+                                      "rev": old})
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        self.assertTrue(resp["Location"].endswith(f"?label=needs_review&stale={NEEDS}#c-{NEEDS}"), resp["Location"])
+        body = self.client.get(reverse("voice_dataset") + f"?stale={NEEDS}").content.decode()
+        row = body.split(f'id="c-{NEEDS}"')[1].split("</tr>")[0]
+        self.assertIn("Not saved: this clip changed first. It's labelled False wake now.", row)
+        self.assertIn(f'name="rev" value="{rev_of(NEEDS)}"', row)  # pressing again works
+        self.assertEqual(self.client.post(url, {"label": "unset"}).status_code, 302)  # no rev: refused too
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
 
     def test_page_markup(self):
         body = self.client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
@@ -600,10 +683,32 @@ class LabelJsonTests(_DataDir, TestCase):
             self.assertEqual(rows(body), [b])  # strictly newer than C, even though it's short
             self.assertNotIn('id="vd-newer"', body)
             self.assertIn('id="vd-older"', body)
-            # Nothing newer at all: the top of the list.
-            self.label(b, "true")
-            body = self.client.get(page + "?" + newer).content.decode()
+
+    def test_an_empty_newer_page_stays_on_its_side_of_the_cursor(self):
+        """The reviewer's repro: two a page, A/B then Older to C/D; A and B are labelled
+        elsewhere; the Newer link (and a reload of it) shows no clips and offers the newest,
+        never C/D again under Newer's cursor."""
+        a, b, c, d = needs_you(4)
+        dataset.set_label(NEEDS, "true")
+        page = reverse("voice_dataset")
+        rows = lambda body: re.findall(r'<tr id="c-([^"]+)"', body)  # noqa: E731
+        with patch.object(views, "PAGE_SIZE", 2):
+            older = re.search(r'id="vd-older"[^>]*href="\?([^"]+)"', self.client.get(page + "?label=needs_review")
+                              .content.decode()).group(1).replace("&amp;", "&")
+            body = self.client.get(page + "?" + older).content.decode()
             self.assertEqual(rows(body), [c, d])
+            newer = re.search(r'id="vd-newer"[^>]*href="\?([^"]+)"', body).group(1).replace("&amp;", "&")
+            self.label(a, "true")
+            self.label(b, "false")
+            for _ in range(2):  # the click, then the page's reload of the same URL
+                body = self.client.get(page + "?" + newer).content.decode()
+                self.assertEqual(rows(body), [])
+                self.assertIn('<span class="vd-gone"><b>Nothing newer here.</b> The clips newer than this page '
+                              'have left this list. <a href="?label=needs_review">Show newest</a></span>', body)
+                self.assertIn('<span class="vd-none" hidden>', body)  # not "Nothing needs you"
+                self.assertIn('<span class="vd-more" hidden>', body)
+            top = self.client.get(page + "?label=needs_review").content.decode()
+            self.assertEqual(rows(top), [c, d])  # where Show newest goes
 
     def test_page_n_links_become_a_cursor_so_the_form_keeps_its_place(self):
         """A legacy ?page=2 link: the page is served by position, and a label posted from it (no
@@ -618,8 +723,9 @@ class LabelJsonTests(_DataDir, TestCase):
             resp = self.client.get(resp["Location"])
             self.assertEqual(rows(resp.content.decode()), [c, d])
             body = resp.content.decode()
-            form = dict(re.findall(r'<input type="hidden" name="(filter|before|after|next)" value="([^"]*)"',
-                                   body.split(f'id="c-{c}"')[1])[:4])
+            form = dict(re.findall(r'<input type="hidden" name="(filter|before|after|next|rev)" value="([^"]*)"',
+                                   body.split(f'id="c-{c}"')[1])[:5])
+            self.assertEqual(form["rev"], str(rev_of(c)))
             done = self.client.post(reverse("voice_dataset_label", args=(c,)), {"label": "true", **form})
             self.assertEqual(dataset.get(c)["label"], "true")
             back = self.client.get(done["Location"].split("#")[0])
@@ -673,6 +779,6 @@ class PageDatesTests(_DataDir, TestCase):
                 self.assertIn('<span class="vd-day">Mon, Nov 30</span>', body)
                 self.assertIn(f'aria-label="Mark the {name} as true wake"', body)
                 d = self.client.post(reverse("voice_dataset_label_json", args=("20261204T073000-aaaaaaaa",)),
-                                     {"label": "true"}).json()
+                                     {"label": "true", "rev": rev_of("20261204T073000-aaaaaaaa")}).json()
                 self.assertEqual(d["name"], name)
                 dataset.set_label("20261204T073000-aaaaaaaa", None)
