@@ -32,6 +32,9 @@
     /* Label buttons: side by side, 12 px apart, told apart by icon and tint before anything is pressed. */
     .vd-acts { display: flex; flex-wrap: nowrap; gap: 12px; margin-top: 8px; }
     .vd-acts:first-child { margin-top: 0; }
+    /* An AI label: True and False side by side (one confirms the AI's label as a person's), Clear
+       under them, so the column is no wider than for two buttons. */
+    .vd-acts.three { display: grid; grid-template-columns: repeat(2, max-content); }
     .vd-b {
         display: inline-flex; align-items: center; justify-content: center; gap: 8px;
         min-width: 112px; height: auto; min-height: 48px; padding: 0 12px; font-size: 15px; font-weight: 600;
@@ -193,6 +196,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-stamp { left: 14px; right: 14px; bottom: auto; }
         .vd-acts { order: 8; flex: 1 1 100%; flex-wrap: nowrap; margin-top: 4px; }
         .vd-acts .vd-b { flex: 1 1 0; min-width: 0; min-height: 52px; padding: 0 8px; }
+    .vd-acts.three { grid-template-columns: 1fr 1fr; }
         .vd-err { order: 9; flex: 1 1 100%; margin-top: 0; }
         .vd-heard, .vd-reason { max-width: none; }
         .vd-row.err td:first-child { box-shadow: none; }

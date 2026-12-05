@@ -1005,6 +1005,29 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                             "return [].every.call(document.querySelectorAll('.vd-acts .vd-b'), function (b) {"
                             "  var r = b.getBoundingClientRect(); return r.right <= w.right && r.left >= w.left; });"),
                             f"a label button sticks out of the card ({label or 'all'})")
+                # An AI label has three buttons (True, False, Clear): True and False side by side,
+                # Clear under True, and the column no wider than for two.
+                self.open("ai")
+                ai_row = self.js("return document.querySelector('tr.vd-row').id")
+                t, f, c = self.js(
+                    "var r = document.querySelector('tr.vd-row');"
+                    "return ['.vd-b-true', '.vd-b-false', '.vd-b-unset'].map(function (s) {"
+                    "  var b = r.querySelector(s).getBoundingClientRect();"
+                    "  return {x: b.left, y: b.top, w: b.width, h: b.height}; });")
+                self.assertEqual(round(t["y"]), round(f["y"]), ai_row)
+                self.assertAlmostEqual(f["x"] - (t["x"] + t["w"]), 12, delta=0.5)
+                self.assertAlmostEqual(c["x"], t["x"], delta=0.5)
+                self.assertAlmostEqual(c["y"], t["y"] + t["h"] + 12, delta=0.5)
+                for b in (t, f, c):
+                    self.assertGreaterEqual(b["w"], 112)
+                    self.assertGreaterEqual(b["h"], 48)
+                self.assertLessEqual(self.js("var w = document.querySelector('.vd-wrap');"
+                                             "return w.scrollWidth - w.clientWidth;"), 0, "ai")
+                self.assertTrue(self.js(
+                    "var w = document.querySelector('.vd-wrap').getBoundingClientRect();"
+                    "return [].every.call(document.querySelectorAll('.vd-acts .vd-b'), function (b) {"
+                    "  var r = b.getBoundingClientRect(); return r.right <= w.right && r.left >= w.left; });"),
+                    "an AI row's button sticks out of the card")
 
     def test_screenshots(self):
         """For bdh-ux: idle, pressed, stamp, exit, Undo bar, Undo restored, errors, empty, phone and
@@ -1030,6 +1053,9 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.js("var s = [].filter.call(document.querySelectorAll('.vd-sec'), function (e) {"
                     "return /About/.test(e.textContent); })[0]; s.scrollIntoView();")
             self.shot(f"{size}-1c-about")
+            self.open("ai")  # an AI label: True and False (confirm), Clear under them
+            self.js("document.querySelector('tr.vd-row').scrollIntoView({block: 'center'})")
+            self.shot(f"{size}-1d-ai-label")
             # Pressed (server held), stamp, exit start, mid-exit and the Undo bar: one row, slowed 12x.
             self.open()
             if size == "phone":  # the row at the bottom, so the bar would cover the next card
