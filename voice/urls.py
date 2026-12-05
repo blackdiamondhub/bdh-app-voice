@@ -14,6 +14,7 @@ urlpatterns = [
     path("dataset/<str:clip_id>.wav", views.dataset_clip, name="voice_dataset_clip"),
     path("dataset/<str:clip_id>/label", views.dataset_label, name="voice_dataset_label"),
     path("dataset/<str:clip_id>/label.json", views.dataset_label_json, name="voice_dataset_label_json"),
+    path("dataset/<str:clip_id>/check.json", views.dataset_check_json, name="voice_dataset_check_json"),
     path("conversations/", views.conversations_page, name="voice_conversations"),
     path("conversations/<str:conversation_id>/", views.conversation_page, name="voice_conversation"),
 ]

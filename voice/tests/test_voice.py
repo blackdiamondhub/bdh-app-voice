@@ -665,7 +665,8 @@ class DatasetPageTests(_DataDir, TestCase):
         body = page.content.decode()
         self.assertContains(page, "What&#x27;s the snow like?")
         self.assertContains(page, reverse("voice_dataset_clip", args=("20261122T180000-cccccccc",)))
-        self.assertContains(page, "Nov 20, 10:00:00 AM<")  # the hub's zone (PST), no suffix
+        self.assertContains(page, '<span class="vd-day">Fri, Nov 20</span><br>'
+                                  '<span class="vd-time">10:00:00 AM</span>')  # the hub's zone (PST), no suffix
         self.assertContains(page, "Times are PST (UTC-8).")
         self.assertContains(page, f'href="{reverse("voice_status")}" aria-label="Back to Voice"')
         self.assertLess(body.index("cccccccc"), body.index("aaaaaaaa"))  # newest first

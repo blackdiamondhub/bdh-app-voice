@@ -1,7 +1,9 @@
-"""Labelling from the review page without a reload: the JSON label and Undo requests (#26)."""
+"""Labelling from the review page without a reload: the JSON label, check and Undo requests (#26)."""
 import re
 import time
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import User
 from django.test import Client, SimpleTestCase, TestCase
@@ -11,10 +13,13 @@ from voice import ai_review, dataset, views
 from voice.tests.test_ai_review import SURE_WAKE, raw, reopen, v1_verdict
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
-NEEDS = "20261201T032028-aac0ae3d"  # Needs you (7:20 PM Pacific)
+NEEDS = "20261201T032028-aac0ae3d"  # Needs you (Nov 30, 7:20 PM Pacific)
 AI_TRUE = "20261201T040000-bbbbbbbb"  # labelled True wake by the AI
 PLAIN = "20261201T050000-cccccccc"  # unlabelled, not reviewed
+GONE = "20261201T000000-00000000"
 NO_WORDS = {"wake": False, "confidence": None, "heard": "", "intelligible": False}
+NOW = "2026-12-01T05:30:00+00:00"  # Nov 30, 9:30 PM Pacific: the fixtures are from "Today"
+REQ = "0123456789abcdef0123456789abcdef"
 
 
 def state(clip_id):
@@ -30,6 +35,17 @@ def fixtures():
     dataset.set_ai_verdict(AI_TRUE, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
 
 
+def needs_you(n):
+    """``n`` clips under Needs you, newest first: ids ending in a, b, c, ..."""
+    ids = []
+    for i in range(n):
+        clip_id = f"2026120{5 - i // 10}T0{9 - i % 10}0000-{chr(97 + i) * 8}"
+        add_row(clip_id, f"2026-12-0{5 - i // 10}T0{9 - i % 10}:00:00+00:00", fired=1)
+        dataset.set_ai_verdict(clip_id, NO_WORDS, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "no_words")
+        ids.append(clip_id)
+    return ids
+
+
 class UndoStoreTests(_DataDir, SimpleTestCase):
     """voice.dataset's undoable label and compare-and-set restore."""
 
@@ -37,12 +53,20 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         super().setUp()
         fixtures()
 
+    def undoable(self, clip_id, label, **kw):
+        done = dataset.label_undoable(clip_id, label, **kw)
+        return done and done["token"]
+
+    def restore(self, token, **kw):
+        done = dataset.restore(token, **kw)
+        return done["result"], done["clip_id"]
+
     def roundtrip(self, clip_id, label):
         before = state(clip_id)
-        token = dataset.set_label_undoable(clip_id, label)
+        token = self.undoable(clip_id, label)
         self.assertIsNotNone(token)
         self.assertNotEqual(state(clip_id), before)
-        self.assertEqual(dataset.restore(token), (dataset.RESTORED, clip_id))
+        self.assertEqual(self.restore(token), (dataset.RESTORED, clip_id))
         self.assertEqual(state(clip_id), before)  # every field, not a generic "clear"
 
     def test_undo_restores_exactly(self):
@@ -51,8 +75,9 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.roundtrip(PLAIN, "true")
         self.roundtrip(AI_TRUE, "false")  # back to the AI's label: label_source "ai", its labelled_at
         self.roundtrip(AI_TRUE, None)  # Clear sent it to Needs you; Undo gives the AI label back
-        self.assertEqual(state(AI_TRUE)["label_source"], "ai")
-        self.assertEqual(dataset.get(AI_TRUE)["ai_decision"], dataset.AI_APPLIED)
+        row = dataset.get(AI_TRUE)
+        self.assertEqual((row["label_source"], row["ai_decision"]), ("ai", dataset.AI_APPLIED))
+        self.assertEqual(row["ai_confidence"], SURE_WAKE["confidence"])  # kept and put back
 
     def test_undo_restores_a_verdict_that_clear_dropped(self):
         # An admin's label, then the AI's verdict arrived (skipped); Clear drops that verdict.
@@ -60,18 +85,20 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         dataset.set_ai_verdict(PLAIN, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
         self.assertEqual(dataset.get(PLAIN)["ai_decision"], dataset.AI_SKIPPED)
         before = state(PLAIN)
-        token = dataset.set_label_undoable(PLAIN, None)
+        token = self.undoable(PLAIN, None)
         self.assertIsNone(dataset.get(PLAIN)["ai_heard"])
-        self.assertEqual(dataset.restore(token)[0], dataset.RESTORED)
+        self.assertIsNone(dataset.get(PLAIN)["ai_confidence"])
+        self.assertEqual(self.restore(token)[0], dataset.RESTORED)
         self.assertEqual(state(PLAIN), before)
+        self.assertEqual(dataset.get(PLAIN)["ai_confidence"], SURE_WAKE["confidence"])
 
     def test_undo_restores_an_old_release_verdict(self):
         v1_verdict(PLAIN, "false", source="human")
         reopen()  # a human label over a v1 verdict survives the migration
         before = state(PLAIN)
-        token = dataset.set_label_undoable(PLAIN, None)  # Clear drops the stale verdict
+        token = self.undoable(PLAIN, None)  # Clear drops the stale verdict
         self.assertEqual(dataset.get(PLAIN)["ai_reset"], 1)
-        self.assertEqual(dataset.restore(token)[0], dataset.RESTORED)
+        self.assertEqual(self.restore(token)[0], dataset.RESTORED)
         self.assertEqual(state(PLAIN), before)
 
     def test_a_stale_restore_is_rejected(self):
@@ -79,80 +106,224 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         cases = {
             "another label": lambda: dataset.set_label(NEEDS, "false"),
             "a clear": lambda: dataset.set_label(NEEDS, None),
+            "the same label again (the form, no JS)": lambda: dataset.set_label(NEEDS, "true"),
             "an AI verdict": lambda: dataset.set_ai_verdict(NEEDS, SURE_WAKE, ai_review.MODEL, "true",
                                                             dataset.AI_APPLIED),
             "an AI error": lambda: raw("UPDATE clips SET ai_error = 'x' WHERE id = ?", (NEEDS,)),
         }
         for name, change in cases.items():
             with self.subTest(name):
-                token = dataset.set_label_undoable(NEEDS, "true")
+                token = self.undoable(NEEDS, "true")
                 change()
                 after = state(NEEDS)
-                self.assertEqual(dataset.restore(token), (dataset.CHANGED, NEEDS))
+                self.assertEqual(self.restore(token), (dataset.CHANGED, NEEDS))
                 self.assertEqual(state(NEEDS), after)
                 raw("UPDATE clips SET label = NULL, labelled_at = NULL, label_source = NULL, ai_error = NULL, "
                     "ai_decision = ? WHERE id = ?", (dataset.AI_NEEDS_REVIEW, NEEDS))
 
+    def test_an_old_undo_never_overwrites_a_later_change_that_looks_the_same(self):
+        """Clear, mark False, Clear again, then the first Clear's Undo.
+
+        After both Clears the clip's fields are identical, so only the
+        revision tells them apart. The old Undo must not bring back the AI's
+        True wake over the admin's later False wake; the newer Undo restores
+        the admin's False wake.
+        """
+        first = self.undoable(AI_TRUE, None)
+        dataset.set_label(AI_TRUE, "false")  # the form path counts too
+        false_wake = state(AI_TRUE)
+        second = self.undoable(AI_TRUE, None)
+        self.assertEqual(json_fields(dataset._query("SELECT after FROM label_undo WHERE token = ?", (first,))),
+                         json_fields(dataset._query("SELECT after FROM label_undo WHERE token = ?", (second,))))
+        cleared = state(AI_TRUE)
+        self.assertEqual(self.restore(first), (dataset.CHANGED, AI_TRUE))
+        self.assertEqual(state(AI_TRUE), cleared)  # nothing written
+        self.assertEqual(self.restore(second), (dataset.RESTORED, AI_TRUE))
+        self.assertEqual(state(AI_TRUE), false_wake)
+        self.assertEqual(dataset.get(AI_TRUE)["label_source"], "human")
+        self.assertEqual(self.restore(first), (dataset.EXPIRED, AI_TRUE))  # spent
+
+    def test_every_label_clear_and_undo_bumps_the_revision(self):
+        def rev():
+            return dataset.get(NEEDS)["label_rev"] or 0
+        steps = [lambda: dataset.set_label(NEEDS, "true"), lambda: dataset.set_label(NEEDS, None),
+                 lambda: self.undoable(NEEDS, "false")]
+        for step in steps:
+            before = rev()
+            step()
+            self.assertEqual(rev(), before + 1)
+        token = self.undoable(NEEDS, "true")
+        before = rev()
+        self.assertEqual(self.restore(token)[0], dataset.RESTORED)
+        self.assertEqual(rev(), before + 1)
+
+    def test_a_repeated_request_labels_once(self):
+        """A retry after a lost reply carries the same request id: answered, not applied again."""
+        first = dataset.label_undoable(NEEDS, "true", req=REQ)
+        rev = dataset.get(NEEDS)["label_rev"]
+        again = dataset.label_undoable(NEEDS, "true", req=REQ)
+        self.assertEqual((first["token"], first["replay"]), (REQ, False))
+        self.assertEqual((again["token"], again["replay"]), (REQ, True))
+        self.assertEqual(dataset.get(NEEDS)["label_rev"], rev)
+        self.assertEqual(dataset.undo_records(), 1)
+        self.assertEqual(again["row"]["label"], "true")
+        with self.assertRaises(ValueError):  # one request id, one clip
+            dataset.label_undoable(PLAIN, "true", req=REQ)
+        # Not a request id: a fresh token each time.
+        a = dataset.label_undoable(PLAIN, "true", req="nope")["token"]
+        self.assertNotEqual(a, dataset.label_undoable(PLAIN, "false", req="nope")["token"])
+
+    def test_check_tells_whether_a_request_got_through(self):
+        self.assertFalse(dataset.check(NEEDS, REQ)["applied"])
+        self.assertFalse(dataset.check(NEEDS, "../x")["applied"])
+        self.assertIsNone(dataset.check(GONE, REQ))
+        dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ)
+        seen = dataset.check(NEEDS, REQ, dataset.AI_NEEDS_REVIEW)
+        self.assertEqual((seen["applied"], seen["token"], seen["stays"]), (True, REQ, False))
+        self.assertEqual(seen["row"]["label"], "false")
+        self.assertFalse(dataset.check(PLAIN, REQ)["applied"])  # another clip's request
+
+    def test_the_snapshot_is_one_read(self):
+        done = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW)
+        self.assertEqual(done["counts"], dataset.counts())
+        self.assertEqual(done["row"], dataset.get(NEEDS))
+        self.assertFalse(done["stays"])
+        later = dataset.label_undoable(PLAIN, "true")
+        self.assertGreater(later["seq"], done["seq"])
+
     def test_a_token_works_once(self):
-        token = dataset.set_label_undoable(NEEDS, "true")
-        self.assertEqual(dataset.restore(token)[0], dataset.RESTORED)
-        self.assertEqual(dataset.restore(token), (dataset.EXPIRED, None))
+        token = self.undoable(NEEDS, "true")
+        self.assertEqual(self.restore(token)[0], dataset.RESTORED)
+        self.assertEqual(self.restore(token), (dataset.EXPIRED, NEEDS))
         self.assertEqual(dataset.get(NEEDS)["label"], None)
 
-    def test_tokens_expire(self):
-        token = dataset.set_label_undoable(NEEDS, "true")
-        self.assertEqual(dataset.restore(token, now=time.time() + dataset.UNDO_SECONDS + 1)[0], dataset.EXPIRED)
+    def test_tokens_expire_and_are_deleted(self):
+        token = self.undoable(NEEDS, "true")
+        self.assertEqual(self.restore(token, now=time.time() + dataset.UNDO_SECONDS + 1)[0], dataset.EXPIRED)
         self.assertEqual(dataset.get(NEEDS)["label"], "true")
-        # Old tokens are pruned on the next label.
-        old = dataset.set_label_undoable(PLAIN, "true", now=time.time() - dataset.UNDO_SECONDS - 1)
-        dataset.set_label_undoable(AI_TRUE, "false")
-        self.assertEqual(dataset.restore(old), (dataset.EXPIRED, None))
+        self.assertEqual(dataset.undo_records(), 0)  # an expired record is deleted, not kept
+        # Old records are deleted by the next label...
+        old = self.undoable(PLAIN, "true", now=time.time() - dataset.UNDO_SECONDS - 1)
+        self.undoable(AI_TRUE, "false")
+        self.assertEqual(self.restore(old)[0], dataset.EXPIRED)
+        self.assertEqual(dataset.undo_records(), 1)
+        # ...and by the routine clean-up.
+        self.undoable(PLAIN, "false", now=time.time() - dataset.UNDO_SECONDS - 1)
+        self.assertEqual(dataset.undo_records(), 2)
+        self.assertEqual(dataset.prune(max_clips=100), 0)
+        self.assertEqual(dataset.undo_records(), 1)
         for bad in ("", "nope", None, 5, "../" * 11):
-            self.assertEqual(dataset.restore(bad), (dataset.EXPIRED, None))
+            self.assertEqual(self.restore(bad), (dataset.EXPIRED, None))
 
     def test_deleted(self):
-        self.assertIsNone(dataset.set_label_undoable("20261201T000000-00000000", "true"))
-        token = dataset.set_label_undoable(NEEDS, "true")
-        raw("DELETE FROM clips WHERE id = ?", (NEEDS,))  # pruned to make room
-        self.assertEqual(dataset.restore(token), (dataset.DELETED, NEEDS))
+        self.assertIsNone(dataset.label_undoable(GONE, "true"))
+        token = self.undoable(NEEDS, "true")
+        raw("DELETE FROM clips WHERE id = ?", (NEEDS,))
+        self.assertEqual(self.restore(token), (dataset.DELETED, NEEDS))
+
+    def test_pruning_a_clip_deletes_its_undo(self):
+        token = self.undoable(PLAIN, None)  # still unlabelled: pruned first
+        keep = self.undoable(NEEDS, "true")
+        self.assertEqual(dataset.prune(max_clips=2), 1)
+        self.assertIsNone(dataset.get(PLAIN))
+        self.assertEqual(dataset.undo_records(), 1)
+        # The page names the clip, so a gone clip says "deleted" (404), not "too late" (410).
+        self.assertEqual(self.restore(token, clip_id=PLAIN), (dataset.DELETED, PLAIN))
+        self.assertEqual(self.restore(token), (dataset.EXPIRED, None))
+        self.assertEqual(self.restore(keep, clip_id=PLAIN), (dataset.EXPIRED, NEEDS))  # not that clip's
+        self.assertEqual(self.restore(keep, clip_id=NEEDS)[0], dataset.RESTORED)
+
+    def test_old_indexes_gain_the_new_columns(self):
+        db = dataset._connect()
+        db.execute("DROP TABLE label_undo")
+        db.execute("CREATE TABLE label_undo (token TEXT PRIMARY KEY, clip_id TEXT, before TEXT, after TEXT, "
+                   "created REAL)")
+        db.commit()
+        db.close()
+        reopen()
+        token = self.undoable(NEEDS, "true")
+        self.assertEqual(self.restore(token)[0], dataset.RESTORED)
 
     def test_matches(self):
         self.assertTrue(dataset.matches(NEEDS, dataset.AI_NEEDS_REVIEW))
         self.assertFalse(dataset.matches(AI_TRUE, dataset.AI_NEEDS_REVIEW))
         self.assertTrue(dataset.matches(AI_TRUE, "ai"))
         self.assertTrue(dataset.matches(PLAIN, ""))
-        self.assertFalse(dataset.matches("20261201T000000-00000000", ""))
+        self.assertFalse(dataset.matches(GONE, ""))
+
+
+def json_fields(rows):
+    import json
+
+    return json.loads(rows[0]["after"])
+
+
+class PageByPositionTests(_DataDir, SimpleTestCase):
+    """dataset.page: Older and Newer by position, whatever was labelled out meanwhile."""
+
+    def test_cursor_pages(self):
+        a, b, c, d, e, f = needs_you(6)
+        key = dataset.AI_NEEDS_REVIEW
+        ids = lambda found: [r["id"] for r in found[0]]  # noqa: E731
+        self.assertEqual(dataset.page(key, 2), ([dataset.get(a), dataset.get(b)], False, True))
+        dataset.set_label(a, "true")  # labelled out of the filter on page 1
+        self.assertEqual(ids(dataset.page(key, 2, before=b)), [c, d])  # C isn't skipped
+        dataset.set_label(c, "true")
+        self.assertEqual(ids(dataset.page(key, 2, before=d)), [e, f])
+        self.assertEqual(dataset.page(key, 2, before=d)[1:], (True, False))
+        self.assertEqual(ids(dataset.page(key, 2, after=e)), [b, d])
+        self.assertEqual(dataset.page(key, 2, after=e)[1:], (False, True))
+        raw("DELETE FROM clips WHERE id = ?", (d,))  # the cursor clip itself was pruned
+        self.assertEqual(ids(dataset.page(key, 2, before=d)), [e, f])
+        dataset.set_label(e, "false")
+        dataset.set_label(f, "false")
+        self.assertEqual(dataset.page(key, 2, before=d), ([], True, False))  # empty, but B is newer
 
 
 class LabelJsonTests(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
-        hub_zone(self, "America/Los_Angeles")
+        hub_zone(self, "America/Los_Angeles", now=NOW)
         fixtures()
         self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         self.client.force_login(self.admin)
 
-    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None):
-        return (client or self.client).post(reverse("voice_dataset_label_json", args=(clip_id,)),
-                                            {"label": value, "filter": flt})
+    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None, req=None):
+        data = {"label": value, "filter": flt}
+        if req:
+            data["req"] = req
+        return (client or self.client).post(reverse("voice_dataset_label_json", args=(clip_id,)), data)
 
-    def restore(self, token, flt=dataset.AI_NEEDS_REVIEW, client=None):
-        return (client or self.client).post(reverse("voice_dataset_restore_json"), {"token": token, "filter": flt})
+    def restore(self, token, flt=dataset.AI_NEEDS_REVIEW, client=None, clip_id=None):
+        data = {"token": token, "filter": flt}
+        if clip_id:
+            data["id"] = clip_id
+        return (client or self.client).post(reverse("voice_dataset_restore_json"), data)
+
+    def check(self, clip_id, req, flt=dataset.AI_NEEDS_REVIEW):
+        return self.client.post(reverse("voice_dataset_check_json", args=(clip_id,)), {"req": req, "filter": flt})
 
     def test_label_a_needs_you_clip(self):
         before = dataset.counts()
         resp = self.label(NEEDS, "true")
         self.assertEqual(resp.status_code, 200)
         d = resp.json()
-        self.assertEqual((d["label"], d["label_name"], d["name"]), ("true", "True wake", "7:20 PM clip"))
+        self.assertEqual((d["id"], d["label"], d["label_name"], d["name"]), (NEEDS, "true", "True wake", "7:20 PM clip"))
         self.assertFalse(d["stays"])  # it leaves "Needs you"...
         self.assertEqual(d["dest"], "true")  # ...for "True wake"
         self.assertEqual(d["counts"][dataset.AI_NEEDS_REVIEW], before[dataset.AI_NEEDS_REVIEW] - 1)
         self.assertEqual(d["counts"]["true"], before["true"] + 1)
+        self.assertEqual(d["undo_seconds"], dataset.UNDO_SECONDS)
+        self.assertIsInstance(d["seq"], int)
         self.assertIn(f'id="c-{NEEDS}"', d["row_html"])
         row = dataset.get(NEEDS)
         self.assertEqual((row["label"], row["label_source"]), ("true", "human"))  # a human label
         self.assertEqual(row["ai_decision"], dataset.AI_NEEDS_REVIEW)  # the verdict is kept apart
+
+    def test_replies_are_ordered(self):
+        seqs = [self.label(c, "true", flt="").json()["seq"] for c in (NEEDS, PLAIN, AI_TRUE)]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len(set(seqs)), 3)
 
     def test_human_label_semantics(self):
         d = self.label(AI_TRUE, "false", flt="").json()
@@ -168,19 +339,36 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertEqual(self.label(NEEDS, "").status_code, 400)
         self.assertIsNone(dataset.get(NEEDS)["label"])
 
+    def test_a_retried_label_is_harmless_and_check_finds_it(self):
+        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
+        first = self.label(NEEDS, "true", req=REQ).json()
+        rev = dataset.get(NEEDS)["label_rev"]
+        again = self.label(NEEDS, "true", req=REQ).json()
+        self.assertEqual((first["token"], again["token"], again["replay"]), (REQ, REQ, True))
+        self.assertEqual(dataset.get(NEEDS)["label_rev"], rev)
+        seen = self.check(NEEDS, REQ)
+        self.assertEqual(seen.status_code, 200)
+        d = seen.json()
+        self.assertEqual((d["token"], d["label_name"], d["stays"], d["name"]), (REQ, "True wake", False, "7:20 PM clip"))
+        self.assertEqual(self.label(PLAIN, "true", req=REQ).status_code, 400)  # another clip's id
+        self.assertIsNone(dataset.get(PLAIN)["label"])
+        self.assertEqual(self.check(GONE, REQ).json()["error"], "deleted")
+        self.assertEqual(self.restore(REQ, clip_id=NEEDS).status_code, 200)
+
     def test_undo(self):
         before = state(NEEDS)
         counts = dataset.counts()
         token = self.label(NEEDS, "false").json()["token"]
-        resp = self.restore(token)
+        resp = self.restore(token, clip_id=NEEDS)
         self.assertEqual(resp.status_code, 200)
         d = resp.json()
         self.assertEqual((d["id"], d["dest"], d["stays"]), (NEEDS, dataset.AI_NEEDS_REVIEW, True))
         self.assertEqual(d["counts"], counts)
         self.assertIn('class="vd-badge you"', d["row_html"])
         self.assertEqual(state(NEEDS), before)
-        self.assertEqual(self.restore(token).json(), {"error": "expired"})
-        self.assertEqual(self.restore(token).status_code, 410)
+        resp = self.restore(token, clip_id=NEEDS)
+        self.assertEqual(resp.status_code, 410)
+        self.assertEqual(resp.json(), {"error": "expired", "undo_seconds": 600})
 
     def test_stale_undo_is_rejected(self):
         token = self.label(NEEDS, "true").json()["token"]
@@ -188,38 +376,46 @@ class LabelJsonTests(_DataDir, TestCase):
         resp = self.restore(token)
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.json()["error"], "changed")
+        self.assertIn("counts", resp.json())
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
 
-    def test_deleted_and_signed_out_are_told_apart(self):
-        gone = "20261201T000000-00000000"
-        resp = self.label(gone, "true")
+    def test_deleted_expired_and_forbidden_are_told_apart(self):
+        resp = self.label(GONE, "true")
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(resp.json()["error"], "deleted")
         self.assertIn("counts", resp.json())
         token = self.label(NEEDS, "true").json()["token"]
         raw("DELETE FROM clips WHERE id = ?", (NEEDS,))
-        resp = self.restore(token)
+        resp = self.restore(token, clip_id=NEEDS)
         self.assertEqual((resp.status_code, resp.json()["error"]), (404, "deleted"))
+        dataset.prune(max_clips=0)  # the clip and its Undo are gone: still "deleted"
+        self.assertEqual(self.restore(token, clip_id=NEEDS).status_code, 404)
 
-        token = self.label(PLAIN, "true").json()["token"]
-        for who in ("signed out", "not an admin"):
+    def test_signed_out_and_not_an_admin(self):
+        fixtures_token = self.label(PLAIN, "true").json()["token"]
+        for who, error in (("signed out", "signed_out"), ("not an admin", "forbidden")):
             with self.subTest(who):
                 client = Client()
                 if who == "not an admin":
                     client.force_login(User.objects.create_user("dash", password="pw"))
-                for resp in (self.label(PLAIN, "false", client=client), self.restore(token, client=client),
-                             self.label(gone, "false", client=client)):  # a missing clip says nothing either
+                for resp in (self.label(PLAIN, "false", client=client),
+                             self.restore(fixtures_token, client=client),
+                             client.post(reverse("voice_dataset_check_json", args=(PLAIN,)), {"req": REQ}),
+                             self.label(GONE, "false", client=client)):  # a missing clip says nothing either
                     self.assertEqual(resp.status_code, 403)
-                    self.assertEqual(resp.json(), {"error": "signed_out"})
+                    self.assertEqual(resp.json(), {"error": error})
         self.assertEqual(dataset.get(PLAIN)["label"], "true")  # nothing written
-        self.assertEqual(self.restore(token).status_code, 200)  # the token still works for the admin
+        self.assertEqual(self.restore(fixtures_token).status_code, 200)  # the token still works for the admin
 
     def test_post_only_and_csrf(self):
         self.assertEqual(self.client.get(reverse("voice_dataset_label_json", args=(NEEDS,))).status_code, 405)
         self.assertEqual(self.client.get(reverse("voice_dataset_restore_json")).status_code, 405)
+        self.assertEqual(self.client.get(reverse("voice_dataset_check_json", args=(NEEDS,))).status_code, 405)
         client = Client(enforce_csrf_checks=True)
         client.force_login(self.admin)
-        self.assertEqual(self.label(NEEDS, "true", client=client).status_code, 403)
+        resp = self.label(NEEDS, "true", client=client)
+        self.assertEqual(resp.status_code, 403)  # not JSON: the page says "reload and try again"
+        self.assertNotEqual(resp.get("Content-Type", ""), "application/json")
         self.assertIsNone(dataset.get(NEEDS)["label"])
         page = client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
         token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)
@@ -229,7 +425,7 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertEqual(client.post(reverse("voice_dataset_restore_json"), {"token": resp.json()["token"]}).status_code, 403)
         self.assertEqual(dataset.get(NEEDS)["label"], "true")
 
-    def test_without_js_the_form_returns_to_the_next_row(self):
+    def test_without_js_the_form_returns_to_the_next_row_on_the_same_page(self):
         url = reverse("voice_dataset_label", args=(NEEDS,))
         resp = self.client.post(url, {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN})
         self.assertTrue(resp["Location"].endswith(f"?label=needs_review#c-{PLAIN}"), resp["Location"])
@@ -237,16 +433,25 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertTrue(resp["Location"].endswith(f"#c-{NEEDS}"), resp["Location"])
         resp = self.client.post(url, {"label": "unset", "filter": "true", "next": "../x"})
         self.assertTrue(resp["Location"].endswith(f"#c-{NEEDS}"), resp["Location"])
+        # The page's position goes back with it.
+        resp = self.client.post(url, {"label": "true", "filter": "", "before": AI_TRUE, "after": "x"})
+        self.assertTrue(resp["Location"].endswith(f"?before={AI_TRUE}#c-{NEEDS}"), resp["Location"])
+        resp = self.client.post(url, {"label": "true", "filter": "true", "after": PLAIN})
+        self.assertTrue(resp["Location"].endswith(f"?label=true&after={PLAIN}#c-{NEEDS}"), resp["Location"])
 
     def test_page_markup(self):
         body = self.client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
         self.assertIn('aria-label="Mark the 7:20 PM clip as true wake"', body)
         self.assertIn('aria-label="Mark the 7:20 PM clip as false wake"', body)
         self.assertIn(f'data-json="{reverse("voice_dataset_label_json", args=(NEEDS,))}"', body)
+        self.assertIn(f'data-check="{reverse("voice_dataset_check_json", args=(NEEDS,))}"', body)
         self.assertIn('name="next" value=""', body)  # the only row
         self.assertIn('data-key="needs_review" class="on" aria-current="page">Needs you <small>1</small>', body)
         self.assertIn("window.voiceDatasetBusy", body)
         self.assertRegex(body, r'id="vd-empty" tabindex="-1" hidden')
+        self.assertIn('<span class="vd-day">Today</span><br><span class="vd-time">7:20:28 PM</span>', body)
+        self.assertIn('id="vd-live" role="status" aria-live="polite"', body)
+        self.assertIn('aria-keyshortcuts="Control+Z Meta+Z">Undo</button>', body)
         # The words after the wake are the conversation, not the clip (Stefan, #26).
         self.assertIn("<th>Then you said</th>", body)
         self.assertNotIn("What was said", body)
@@ -261,24 +466,93 @@ class LabelJsonTests(_DataDir, TestCase):
                 heading, line = views.EMPTY_TEXT[key]
                 texts.add(heading)
                 if dataset.count(key):
-                    self.assertRegex(body, r'id="vd-empty" tabindex="-1" hidden><b>')
+                    self.assertRegex(body, r'id="vd-empty" tabindex="-1" hidden>')
                 else:
-                    self.assertIn(f'id="vd-empty" tabindex="-1"><b>', body)
+                    self.assertRegex(body, r'id="vd-empty" tabindex="-1">\s*<span class="vd-none"><b>')
                 self.assertIn(heading, body)
         self.assertEqual(len(texts), len(views.FILTERS))  # each filter says its own thing
         body = self.client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
         self.assertIn("<b>Nothing needs you.</b> Every clip is labelled, or the AI was sure of it.", body)
 
-    def test_older_page_after_in_place_removals(self):
+    def test_older_and_newer_by_position(self):
+        a, b, c, d, e, f = needs_you(6)
+        dataset.set_label(NEEDS, "true")  # only the six
+        page = reverse("voice_dataset")
         with patch.object(views, "PAGE_SIZE", 2):
-            body = self.client.get(reverse("voice_dataset")).content.decode()
-            self.assertIn('data-shift="0" href="?page=2"', body)
-            self.assertNotIn(f"c-{NEEDS}", body)  # the oldest, on page 2
-            body = self.client.get(reverse("voice_dataset") + "?page=2").content.decode()
-            self.assertIn(f"c-{NEEDS}", body)
-            # Page 1 removed one row in place: page 2 starts one earlier, so nothing is skipped.
-            body = self.client.get(reverse("voice_dataset") + "?page=2&shift=1").content.decode()
-            self.assertIn(f"c-{AI_TRUE}", body)
-            self.assertIn(f"c-{NEEDS}", body)
-            body = self.client.get(reverse("voice_dataset") + "?page=2&shift=-5").content.decode()
-            self.assertNotIn(f"c-{AI_TRUE}", body)
+            body = self.client.get(page + "?label=needs_review").content.decode()
+            self.assertIn(f'id="vd-older" style="text-decoration:none" href="?label=needs_review&amp;before={b}"', body)
+            self.assertNotIn('id="vd-newer"', body)
+            self.label(a, "true")  # labelled out of the filter in place
+            body = self.client.get(page + f"?label=needs_review&before={b}").content.decode()
+            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [c, d])  # C isn't skipped
+            self.assertIn(f'href="?label=needs_review&amp;after={c}">‹ Newer', body)
+            self.assertIn(f'name="before" value="{b}"', body)  # the form goes back to this page
+            self.label(c, "true")
+            body = self.client.get(page + f"?label=needs_review&before={d}").content.decode()
+            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [e, f])
+            self.assertNotIn('id="vd-older"', body)
+            # ?page=N still works (old links).
+            body = self.client.get(page + "?label=needs_review&page=2").content.decode()
+            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [e, f])
+            body = self.client.get(page + f"?label=needs_review&after={e}").content.decode()
+            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [b, d])  # back at the top
+            # Everything on a page labelled: not "Nothing needs you", but what's left.
+            dataset.set_label(e, "false")
+            dataset.set_label(f, "false")
+            body = self.client.get(page + f"?label=needs_review&before={d}").content.decode()
+            self.assertNotIn("<tr id=", body)
+            self.assertRegex(body, r'<span class="vd-none" hidden>')
+            self.assertIn('<b>Nothing more on this page.</b> <span class="vd-more-n">2</span> '
+                          '<span class="vd-more-w">clips</span> left in this list. '
+                          '<a href="?label=needs_review">Show them</a>', body)
+            # Junk cursors are ignored.
+            body = self.client.get(page + "?label=needs_review&before=../x").content.decode()
+            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [b, d])
+
+
+class DatesTests(SimpleTestCase):
+    """Rule 16: "Today", "Yesterday", "Mon, Nov 30" in the hub's zone, in the row and the Undo bar."""
+
+    def when(self, iso, zone, now="2026-12-05T05:00:00+00:00"):
+        tz = ZoneInfo(zone)
+        today = datetime.fromisoformat(now).astimezone(tz).date()
+        return views._when(iso, tz, views._zone(datetime.fromisoformat(now).astimezone(tz)), today)
+
+    def test_days_at_both_sites(self):
+        la, sun_peaks = "America/Los_Angeles", "America/Phoenix"  # Sun Peaks is UTC-7 in winter
+        cases = [  # (UTC time, zone) -> (day, time, name)
+            ("2026-12-05T03:20:28+00:00", la, ("Today", "7:20:28 PM", "7:20 PM")),
+            ("2026-12-04T02:15:00+00:00", la, ("Yesterday", "6:15:00 PM", "Yesterday, 6:15 PM")),
+            ("2026-12-01T01:05:00+00:00", la, ("Mon, Nov 30", "5:05:00 PM", "Mon, Nov 30, 5:05 PM")),
+            ("2025-12-01T01:05:00+00:00", la, ("Sun, Nov 30, 2025", "5:05:00 PM", "Sun, Nov 30, 2025, 5:05 PM")),
+            ("2026-07-01T03:20:28+00:00", la, ("Tue, Jun 30", "8:20:28 PM PDT", "Tue, Jun 30, 8:20 PM PDT")),
+            # The same instant falls on different days at the two sites.
+            ("2026-12-04T07:30:00+00:00", la, ("Yesterday", "11:30:00 PM", "Yesterday, 11:30 PM")),
+            ("2026-12-04T07:30:00+00:00", sun_peaks, ("Today", "12:30:00 AM", "12:30 AM")),
+            ("2026-12-05T03:20:28+00:00", sun_peaks, ("Today", "8:20:28 PM", "8:20 PM")),
+            ("2026-12-01T01:05:00+00:00", sun_peaks, ("Mon, Nov 30", "6:05:00 PM", "Mon, Nov 30, 6:05 PM")),
+        ]
+        for iso, zone, want in cases:
+            with self.subTest(iso=iso, zone=zone):
+                self.assertEqual(self.when(iso, zone), want)
+        self.assertEqual(self.when("junk", la), ("", "junk", ""))
+
+
+class PageDatesTests(_DataDir, TestCase):
+    def test_rows_and_undo_name_use_the_hubs_day(self):
+        admin = User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.force_login(admin)
+        add_row("20261204T073000-aaaaaaaa", "2026-12-04T07:30:00+00:00", fired=1)
+        add_row("20261201T010500-bbbbbbbb", "2026-12-01T01:05:00+00:00", fired=1)
+        for zone, first, name in (("America/Los_Angeles", "Yesterday", "Yesterday, 11:30 PM clip"),
+                                  ("America/Phoenix", "Today", "12:30 AM clip")):
+            with self.subTest(zone):
+                hub_zone(self, zone, now="2026-12-05T05:00:00+00:00")
+                body = self.client.get(reverse("voice_dataset")).content.decode()
+                self.assertIn(f'<span class="vd-day">{first}</span>', body)
+                self.assertIn('<span class="vd-day">Mon, Nov 30</span>', body)
+                self.assertIn(f'aria-label="Mark the {name} as true wake"', body)
+                d = self.client.post(reverse("voice_dataset_label_json", args=("20261204T073000-aaaaaaaa",)),
+                                     {"label": "true"}).json()
+                self.assertEqual(d["name"], name)
+                dataset.set_label("20261204T073000-aaaaaaaa", None)

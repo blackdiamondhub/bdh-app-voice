@@ -6,6 +6,7 @@ Set ``VD_SHOTS`` to a directory to also save the screenshots bdh-ux reviews
 import os
 import pathlib
 import threading
+import time
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -13,26 +14,51 @@ from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import tag
 from django.urls import reverse
 
-from voice import ai_review, dataset
+from voice import ai_review, dataset, views
 from voice.tests.test_ai_review import SURE_WAKE
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
 SHOTS = os.environ.get("VD_SHOTS")
 NO_WORDS = {"wake": False, "confidence": None, "heard": "", "intelligible": False}
 CLOSE = {"wake": False, "confidence": 0.62, "heard": "Hey Jennifer, turn it up.", "intelligible": True}
-FIRST = "20261201T032028-aac0ae3d"  # newest Needs-you clip: 7:20 PM Pacific
-SECOND = "20261201T021500-bbbbbbbb"  # 6:15 PM
-THIRD = "20261201T010500-cccccccc"  # 5:05 PM
-LABELLED = "20261201T000100-dddddddd"  # the AI's True wake
+NOW = "2026-12-05T05:00:00+00:00"  # Dec 4, 9 PM Pacific
+FIRST = "20261205T032028-aac0ae3d"  # newest Needs-you clip: today, 7:20 PM Pacific
+SECOND = "20261204T021500-bbbbbbbb"  # yesterday, 6:15 PM
+THIRD = "20261201T010500-cccccccc"  # Mon, Nov 30, 5:05 PM
+LABELLED = "20261130T000100-dddddddd"  # the AI's True wake
+
+# The element that scrolls the page (the hub scrolls <body> or a box, not always the window).
+SC = ("var sc = (function () { for (var n = document.getElementById('vd-pad').parentElement; n; n = n.parentElement) {"
+      " var o = getComputedStyle(n).overflowY; if ((o === 'auto' || o === 'scroll') && n.scrollHeight > n.clientHeight)"
+      " return n; } return document.scrollingElement; })();")
+
+# Lets a test drop or stall the reply to a label request after the server has carried it out.
+LOSE_REPLY = """
+window.vdTestTimeoutMs = 1500;
+(function () {
+    var real = window.fetch;
+    window.fetch = function (url) {
+        var mode = window.vdLose;
+        if (!mode || String(url).indexOf('/label.json') < 0) return real.apply(this, arguments);
+        window.vdLose = null;
+        return real.apply(this, arguments).then(function () {
+            if (mode === 'drop') throw new TypeError('Failed to fetch');
+            // 'stall': the headers arrive, then part of the body, then nothing.
+            var body = new ReadableStream({start: function (c) { c.enqueue(new TextEncoder().encode('{"id": "')); }});
+            return new Response(body, {status: 200, headers: {'Content-Type': 'application/json'}});
+        });
+    };
+})();
+"""
 
 
 def fixture_clips():
-    add_row(FIRST, "2026-12-01T03:20:28+00:00", fired=1, end_reason="idle", user_turns=0,
+    add_row(FIRST, "2026-12-05T03:20:28+00:00", fired=1, end_reason="idle", user_turns=0,
             transcript="")
-    add_row(SECOND, "2026-12-01T02:15:00+00:00", fired=1, end_reason="model", user_turns=2, replies=1,
+    add_row(SECOND, "2026-12-04T02:15:00+00:00", fired=1, end_reason="model", user_turns=2, replies=1,
             transcript="Turn it up a bit.")
     add_row(THIRD, "2026-12-01T01:05:00+00:00", score=0.93)
-    add_row(LABELLED, "2026-12-01T00:01:00+00:00", fired=1, end_reason="model", user_turns=1, replies=1,
+    add_row(LABELLED, "2026-11-30T00:01:00+00:00", fired=1, end_reason="model", user_turns=1, replies=1,
             transcript="What's the weather?")
     dataset.set_ai_verdict(FIRST, NO_WORDS, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "no_words")
     dataset.set_ai_verdict(SECOND, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
@@ -46,19 +72,30 @@ def state(clip_id):
 
 
 class Gate:
-    """Holds the label request on the server until :meth:`open` (or makes it fail)."""
+    """Holds label requests on the server until :meth:`open` (or makes them fail), and counts
+    how many are being handled at once."""
 
     def __init__(self):
         self.go = threading.Event()
         self.go.set()
         self.fail = False
-        self.real = dataset.set_label_undoable
+        self.real = dataset.label_undoable
+        self.lock = threading.Lock()
+        self.calls = self.active = self.most = 0
 
     def __call__(self, *args, **kwargs):
-        self.go.wait(20)
-        if self.fail:
-            raise RuntimeError("the hub went away")
-        return self.real(*args, **kwargs)
+        with self.lock:
+            self.calls += 1
+            self.active += 1
+            self.most = max(self.most, self.active)
+        try:
+            self.go.wait(20)
+            if self.fail:
+                raise RuntimeError("the hub went away")
+            return self.real(*args, **kwargs)
+        finally:
+            with self.lock:
+                self.active -= 1
 
     def hold(self):
         self.go.clear()
@@ -97,14 +134,16 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         super().setUp()
         from selenium.webdriver.support.ui import WebDriverWait
 
-        hub_zone(self, "America/Los_Angeles")
+        hub_zone(self, "America/Los_Angeles", now=NOW)
         fixture_clips()
         self.gate = Gate()
-        p = patch.object(dataset, "set_label_undoable", side_effect=self.gate)
+        p = patch.object(dataset, "label_undoable", side_effect=self.gate)
         p.start()
         self.addCleanup(p.stop)
         self.addCleanup(self.gate.open)
         self.wait = WebDriverWait(self.driver, 15)
+        self.driver.execute_cdp_cmd("Animation.enable", {})
+        self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
         self.viewport(1920, 1080)
         self.motion(reduce=False)
         self.sign_in()
@@ -138,10 +177,15 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
 
     def open(self, label="needs_review"):
         self.driver.get(self.live_server_url + reverse("voice_dataset") + (f"?label={label}" if label else ""))
-        self.until(lambda d: d.execute_script("return document.readyState") == "complete", "page loaded")
+        self.loaded()
+        self.until(lambda d: d.execute_script("return !!document.getElementById('vd-filters')"),
+                   f"the clips page (at {self.driver.current_url}, titled {self.driver.title!r})")
         # Phones show the settings menu first; start at the clip list, as someone reviewing would.
         self.js("if (innerWidth < 700) { document.getElementById('vd-filters').scrollIntoView();"
                 " scrollBy(0, -64); }")  # below the sticky header
+
+    def loaded(self):
+        self.until(lambda d: d.execute_script("return document.readyState") == "complete", "page loaded")
 
     def js(self, script, *args):
         return self.driver.execute_script(script, *args)
@@ -159,6 +203,25 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                                  f"{d.find_element('tag name', 'body').text[:2000]}\n"
                                  f"(timed out waiting for {what})") from None
 
+    def safe_js(self, script, *args):
+        """None while the page is navigating."""
+        from selenium.common.exceptions import WebDriverException
+
+        try:
+            return self.js(script, *args)
+        except WebDriverException:
+            return None
+
+    def ids_become(self, expected, what):
+        from selenium.common.exceptions import WebDriverException
+
+        def ok(d):
+            try:
+                return d.execute_script("return document.readyState") == "complete" and self.visible_ids() == expected
+            except WebDriverException:  # mid-navigation
+                return False
+        self.until(ok, what)
+
     def shown(self, clip_id):
         """The row is on the page; False once it has left (hidden), not merely mid-collapse."""
         return self.js("var r = document.getElementById('c-' + arguments[0]); return !!r && !r.hidden;", clip_id)
@@ -173,6 +236,36 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
     def chip(self, key):
         return self.js("return document.querySelector('#vd-filters a[data-key=\"' + arguments[0] + '\"] small')"
                        ".textContent;", key)
+
+    def snack(self):
+        return self.driver.find_element("id", "vd-snack")
+
+    def snack_text(self):
+        return self.js("var s = document.getElementById('vd-snack'); return s.hidden ? null :"
+                       " s.querySelector('.t').textContent;")
+
+    def live(self):
+        return self.js("return document.getElementById('vd-live').textContent")
+
+    def focused_row(self):
+        return self.js("var a = document.activeElement, r = a && a.closest && a.closest('tr.vd-row');"
+                       "return r ? [r.dataset.id, a.tagName] : null;")
+
+    def err(self, clip_id):
+        return self.js("return document.querySelector('#c-' + arguments[0] + ' .vd-err').textContent", clip_id)
+
+    def busy(self):
+        return self.js("return window.voiceDatasetBusy()")
+
+    def settled(self):
+        """Wait until the page has stopped scrolling."""
+        last = [None]
+
+        def still(d):
+            y = self.js(SC + "return sc.scrollTop")
+            same, last[0] = y == last[0], y
+            return same
+        self.until(lambda d: (time.sleep(0.3), still(d))[1], "scrolling stops")
 
     def slow_motion(self, factor):
         """Stretch the page's timers and CSS transitions, so a screenshot can catch a moment."""
@@ -195,6 +288,18 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             "  var p = m ? m[1].split(',') : []; return p.length == 4 && +p[3] >= 0.12; });",
             f"c-{clip_id}"), "tint")
 
+    def keys(self, *keys, ctrl=False):
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+
+        chain = ActionChains(self.driver)
+        if ctrl:
+            chain = chain.key_down(Keys.CONTROL)
+        chain = chain.send_keys(*keys)
+        if ctrl:
+            chain = chain.key_up(Keys.CONTROL)
+        chain.perform()
+
     # --- tests ---------------------------------------------------------------------------
 
     def test_label_leaves_only_after_the_server_confirms_and_undo_restores_it(self):
@@ -211,7 +316,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.until(lambda d: "slow" in d.find_element("css selector", f"#c-{FIRST} .vd-b-true").get_attribute("class"),
                    "spinner after 250 ms")
         self.assertTrue(self.shown(FIRST))
-        self.assertTrue(self.js("return window.voiceDatasetBusy()"))  # the AI-review reload waits
+        self.assertTrue(self.busy())  # the AI-review reload waits
         self.assertIsNone(dataset.get(FIRST)["label"])
         self.assertEqual(self.chip("needs_review"), "3")
         self.gate.open()
@@ -222,22 +327,24 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.assertEqual(self.visible_ids(), [SECOND, THIRD])
         self.assertEqual(dataset.get(FIRST)["label"], "true")
         self.assertEqual(dataset.get(FIRST)["label_source"], "human")
-        self.until(lambda d: self.js("var a = document.activeElement; return a && a.tagName === 'AUDIO' && "
-                                     "a.closest('tr').dataset.id") == SECOND, "focus on the next clip's player")
-        snack = self.driver.find_element("id", "vd-snack")
+        self.until(lambda d: self.focused_row() == [SECOND, "AUDIO"], "focus on the next clip's player")
+        snack = self.snack()
         self.until(lambda d: snack.is_displayed(), "Undo bar")
-        self.assertEqual(snack.find_element("css selector", ".t").text, "7:20 PM clip → True wake")
-        self.assertTrue(self.js("return window.voiceDatasetBusy()"))  # an open Undo holds the reload too
+        self.assertEqual(self.snack_text(), "7:20 PM clip → True wake")
+        self.until(lambda d: self.live() == "7:20 PM clip labelled True wake. Undo with Control Z.", "announced")
+        self.assertIsNone(snack.get_attribute("aria-live"))  # one live region, not two
+        self.assertTrue(self.busy())  # an open Undo holds the reload too
         # Undo: the clip is back where it was, exactly as it was.
         snack.find_element("css selector", ".vd-undo").click()
         self.until(lambda d: self.shown(FIRST), "the row comes back")
         self.assertEqual(self.visible_ids(), [FIRST, SECOND, THIRD])
         self.assertEqual(state(FIRST), before)
-        self.until(lambda d: snack.find_element("css selector", ".t").text == "Back in Needs you", "Back in Needs you")
+        self.until(lambda d: self.snack_text() == "Back in Needs you", "Back in Needs you")
+        self.until(lambda d: self.live() == "Undone. 7:20 PM clip is back in Needs you.", "Undo announced")
         self.assertEqual(self.chip("needs_review"), "3")
         self.assertEqual(self.chip("true"), "1")
         self.until(lambda d: not snack.is_displayed(), "the bar closes", timeout=6)
-        self.until(lambda d: not self.js("return window.voiceDatasetBusy()"), "idle")
+        self.until(lambda d: not self.busy(), "idle")
 
     def test_failures_keep_the_row(self):
         self.open()
@@ -245,11 +352,12 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.click(SECOND, "false")
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
         self.until(lambda d: err.is_displayed(), "inline error")
+        # A 500 is no clear answer: the page asked the server, which said it wasn't saved.
         self.assertEqual(err.text, "Not saved. It still needs you; try again.")
         self.assertTrue(self.shown(SECOND))
         self.assertFalse(self.js("return document.querySelector('#c-' + arguments[0] + ' .vd-b-false').disabled", SECOND))
         self.assertEqual(self.chip("needs_review"), "3")
-        self.assertFalse(self.driver.find_element("id", "vd-snack").is_displayed())
+        self.assertFalse(self.snack().is_displayed())
         self.gate.fail = False
         # Deleted meanwhile (pruned): said so, and the row goes.
         dataset._query("DELETE FROM clips WHERE id = ?", (THIRD,))
@@ -258,13 +366,266 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.until(lambda d: err.text == "This clip was deleted to make room.", "deleted")
         self.until(lambda d: not self.shown(THIRD), "the deleted row leaves")
         self.assertEqual(self.chip("needs_review"), "2")
-        # Signed out: its own message, and nothing written.
+        self.until(lambda d: not self.busy(), "not left busy by the missing row")
+        # Signed out: its own message with a Reload link, and nothing written.
         self.driver.delete_cookie("sessionid")
         self.click(SECOND, "true")
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
-        self.until(lambda d: err.text == "Signed out. Reload the page and sign in.", "signed out")
+        self.until(lambda d: err.text == "Signed out. Reload the page and sign in. Reload", "signed out")
+        self.assertTrue(self.js("var a = document.querySelector('#c-' + arguments[0] + ' .vd-err a');"
+                                "return a.href === location.href", SECOND))
         self.assertTrue(self.shown(SECOND))
         self.assertIsNone(dataset.get(SECOND)["label"])
+
+    def test_an_error_below_the_fold_scrolls_into_view(self):
+        """Phone: the buttons sit at the bottom edge, so the message under them must be brought up."""
+        self.viewport(390, 844)
+        self.open()
+        self.js(SC + "var r = document.querySelector('#c-' + arguments[0] + ' .vd-acts').getBoundingClientRect();"
+                "sc.scrollBy(0, r.bottom - innerHeight + 4);", SECOND)
+        self.settled()
+        self.gate.fail = True
+        self.click(SECOND, "false")
+        err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
+        self.until(lambda d: err.is_displayed(), "inline error")
+        self.settled()
+        r = self.js("var b = arguments[0].getBoundingClientRect(); return {top: b.top, bottom: b.bottom};", err)
+        self.assertLessEqual(r["bottom"], self.js("return innerHeight"), "the error is below the fold")
+        self.assertGreaterEqual(r["top"], 72, "the error is under the header")
+
+    def test_a_403_that_is_not_a_sign_out(self):
+        """An expired form token (CSRF): a neutral reload message, not "Signed out"."""
+        self.open()
+        self.js("document.querySelector('#c-' + arguments[0] + ' input[name=csrfmiddlewaretoken]').value"
+                " = 'x'.repeat(64)", FIRST)
+        self.click(FIRST, "true")
+        self.until(lambda d: self.err(FIRST) == "Not saved. Reload the page and try again. Reload", "403 message")
+        self.assertTrue(self.shown(FIRST))
+        self.assertIsNone(dataset.get(FIRST)["label"])
+
+    def test_a_stale_undo_is_refused(self):
+        self.open()
+        self.click(FIRST, "true")
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "Undo bar")
+        dataset.set_label(FIRST, "false")  # changed since (another screen, or the no-script form)
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.snack_text() == "Not undone: the clip changed since.", "refused")
+        self.assertEqual(dataset.get(FIRST)["label"], "false")  # the later change stands
+        self.assertFalse(self.shown(FIRST))
+
+    def test_one_request_at_a_time_and_the_ai_reload_waits(self):
+        run = {"running": True}
+
+        def status():
+            return {"running": run["running"], "done": 1, "total": 4, "pending": 3, "started_at": 1764900000,
+                    "finished_at": None, "applied": 0, "needs_review": 1, "errors": 0, "last_error": None}
+        p = patch.object(ai_review, "status", side_effect=status)
+        p.start()
+        self.addCleanup(p.stop)
+        self.open()
+        self.js("window.vdMark = 1")
+        self.gate.hold()
+        self.click(FIRST, "true")
+        self.click(SECOND, "false")
+        dataset._query("DELETE FROM clips WHERE id = ?", (THIRD,))  # pruned meanwhile
+        self.click(THIRD, "true")
+        self.until(lambda d: self.gate.calls == 1, "the first request reaches the server")
+        time.sleep(1)
+        self.assertEqual(self.gate.calls, 1)  # the others wait their turn
+        for clip_id, value in ((SECOND, "false"), (THIRD, "true")):
+            self.assertIn("pressed", self.driver.find_element(
+                "css selector", f"#c-{clip_id} .vd-b-{value}").get_attribute("class"))
+        # The AI run ends while the first label is still with the server: no reload yet.
+        run["running"] = False
+        time.sleep(4)  # the poll runs every 3 s
+        self.assertEqual(self.js("return window.vdMark"), 1)
+        self.gate.open()
+        self.until(lambda d: self.chip("needs_review") == "0", "counts after all three", timeout=20)
+        self.until(lambda d: not self.visible_ids(), "every row left", timeout=20)
+        self.assertEqual((self.chip("true"), self.chip("false")), ("2", "1"))  # never an older reply's counts
+        self.assertEqual(self.gate.most, 1)
+        self.assertEqual(self.gate.calls, 3)
+        self.assertEqual(dataset.get(FIRST)["label"], "true")
+        self.assertEqual(dataset.get(SECOND)["label"], "false")
+        self.assertEqual(self.js("return window.vdMark"), 1)  # the Undo bar is still open
+        # Once the bar has gone (and the missing row didn't leave it busy), the page reloads.
+        self.until(lambda d: self.safe_js("return document.readyState === 'complete' && !window.vdMark"),
+                   "the AI-review reload", timeout=25)
+
+    def test_paging_by_position_while_rows_leave(self):
+        p = patch.object(views, "PAGE_SIZE", 2)
+        p.start()
+        self.addCleanup(p.stop)
+        self.open()
+        self.assertEqual(self.visible_ids(), [FIRST, SECOND])
+        older = self.driver.find_element("id", "vd-older")
+        self.gate.hold()
+        self.click(FIRST, "true")
+        self.until(lambda d: older.get_attribute("aria-disabled") == "true", "Older waits")
+        self.gate.open()
+        self.until(lambda d: not self.shown(FIRST), "the row leaves")
+        self.until(lambda d: older.get_attribute("aria-disabled") is None, "Older usable again")
+        older.click()
+        self.ids_become([THIRD], "the next page, nothing skipped")
+        self.driver.find_element("id", "vd-newer").click()
+        self.ids_become([SECOND, THIRD], "back to the top")
+        # The page empties, but the list doesn't: say so.
+        needs_you()
+        self.open()
+        for clip_id in (FIRST, SECOND):
+            self.click(clip_id, "false")
+            self.until(lambda d: not self.shown(clip_id), "the row leaves")
+        empty = self.driver.find_element("id", "vd-empty")
+        self.until(lambda d: empty.is_displayed(), "empty page")
+        self.assertEqual(" ".join(empty.text.split()), "Nothing more on this page. 1 clip left in this list. Show them")
+        empty.find_element("link text", "Show them").click()
+        self.ids_become([THIRD], "the clip that was left")
+
+    def test_a_lost_reply_is_checked_not_reported_as_not_saved(self):
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": LOSE_REPLY})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+        for mode, clip_id, name in (("drop", FIRST, "7:20 PM clip"), ("stall", SECOND, "Yesterday, 6:15 PM clip")):
+            with self.subTest(mode=mode):
+                self.open()
+                self.js("window.vdLose = arguments[0]; window.vdErrs = [];"
+                        "new MutationObserver(function () {"
+                        "  document.querySelectorAll('.vd-err').forEach(function (e) {"
+                        "    if (e.textContent) vdErrs.push(e.textContent); });"
+                        "}).observe(document.body, {subtree: true, childList: true, characterData: true});", mode)
+                self.click(clip_id, "true")
+                self.until(lambda d: not self.shown(clip_id), "the row leaves", timeout=15)
+                self.assertEqual(dataset.get(clip_id)["label"], "true")
+                self.assertEqual(self.js("return window.vdErrs"), [])  # never "Not saved"
+                self.assertEqual(self.snack_text(), f"{name} → True wake")
+        self.assertEqual(self.gate.calls, 2)  # the check asked; it didn't label again
+        # Undo works from the token the check returned.
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.shown(SECOND), "the row comes back")
+        self.assertIsNone(dataset.get(SECOND)["label"])
+
+    def test_keyboard_only(self):
+        """Label with Enter, Undo with Ctrl+Z, dismiss with Esc; focus lands somewhere sensible."""
+        from selenium.webdriver.common.keys import Keys
+
+        self.open()
+        self.js("document.querySelector('#c-' + arguments[0] + ' .vd-b-true').focus()", FIRST)
+        self.keys(Keys.ENTER)
+        self.until(lambda d: (self.snack_text() or "").startswith("7:20 PM clip → True wake"), "Undo bar")
+        self.assertEqual(self.snack().find_element("css selector", "kbd").get_attribute("textContent"), "Ctrl+Z")
+        self.until(lambda d: self.live() == "7:20 PM clip labelled True wake. Undo with Control Z.", "announced")
+        self.until(lambda d: self.focused_row() == [SECOND, "AUDIO"], "focus on the next clip")
+        self.keys("z", ctrl=True)
+        self.until(lambda d: self.shown(FIRST), "Undo from the keyboard")
+        self.assertIsNone(dataset.get(FIRST)["label"])
+        self.until(lambda d: self.live() == "Undone. 7:20 PM clip is back in Needs you.", "Undo announced")
+        self.until(lambda d: (self.focused_row() or [None])[0] == FIRST, "focus on the clip put back")
+        # Label again, Tab to the Undo bar, Esc: the bar goes and focus returns to where it was.
+        self.until(lambda d: self.snack_text() is None, "the bar closes", timeout=6)
+        self.js("document.querySelector('#c-' + arguments[0] + ' .vd-b-false').focus()", FIRST)
+        self.keys(Keys.ENTER)
+        self.until(lambda d: (self.snack_text() or "").startswith("7:20 PM clip → False wake"), "Undo bar")
+        self.until(lambda d: self.focused_row() == [SECOND, "AUDIO"], "focus on the next clip")
+        last = None
+        for _ in range(60):
+            if self.js("return document.activeElement.classList.contains('vd-undo')"):
+                break
+            last = self.js("var a = document.activeElement; return a.closest('tr.vd-row') ? a : null")
+            self.keys(Keys.TAB)
+        self.assertTrue(self.js("return document.activeElement.classList.contains('vd-undo')"), "Tab reaches Undo")
+        time.sleep(7)  # focus on the bar holds it open
+        self.assertIsNotNone(self.snack_text())
+        self.keys(Keys.ESCAPE)
+        self.until(lambda d: self.snack_text() is None, "Esc dismisses")
+        self.assertTrue(self.js("return document.activeElement === arguments[0]", last), "focus went back")
+        self.assertEqual(dataset.get(FIRST)["label"], "false")
+
+    def test_hover_and_focus_pause_the_undo_bar_separately(self):
+        from selenium.webdriver.common.action_chains import ActionChains
+
+        self.open()
+        self.click(FIRST, "true")
+        self.until(lambda d: self.snack_text(), "Undo bar")
+        bar, filters = self.snack(), self.driver.find_element("id", "vd-filters")
+        undo = bar.find_element("css selector", ".vd-undo")
+        self.js("arguments[0].focus()", undo)  # while the row is still leaving
+        self.until(lambda d: not self.shown(FIRST), "the row left")
+        self.assertTrue(self.js("return document.activeElement === arguments[0]", undo),
+                        "the row leaving took focus away from Undo")
+        ActionChains(self.driver).move_to_element(bar).perform()
+        ActionChains(self.driver).move_to_element(filters).perform()  # hover ends; focus still holds it
+        time.sleep(7)
+        self.assertIsNotNone(self.snack_text())
+        self.js("document.querySelector('#c-' + arguments[0] + ' audio').focus()", SECOND)
+        ActionChains(self.driver).move_to_element(bar).perform()  # focus ends; hover holds it
+        time.sleep(7)
+        self.assertIsNotNone(self.snack_text())
+        ActionChains(self.driver).move_to_element(filters).perform()
+        self.until(lambda d: self.snack_text() is None, "the bar closes once neither holds it", timeout=8)
+
+    def test_the_row_stamps_then_leaves_smoothly(self):
+        """At normal speed: the stamp shows first and the row keeps its height; then the rows below
+        move up over several frames, without a reload. Kiosk table and phone cards."""
+        for width, height in ((390, 844), (1920, 1080)):
+            with self.subTest(width=width):
+                needs_you()
+                self.viewport(width, height)
+                self.open()
+                self.js(SC + "window.vdMark = 1; window.vdFrames = [];"
+                        "var a = document.getElementById('c-' + arguments[0]),"
+                        "    b = document.getElementById('c-' + arguments[1]);"
+                        "(function tick() {"
+                        "  vdFrames.push({t: performance.now(), c: a.className, h: a.hidden,"
+                        "                 y: b.getBoundingClientRect().top + sc.scrollTop});"
+                        "  if (!a.hidden || vdFrames.length < 3) requestAnimationFrame(tick);"
+                        "})();", FIRST, SECOND)
+                self.click(FIRST, "true")
+                self.until(lambda d: not self.shown(FIRST), "the row leaves")
+                frames = self.js("return vdFrames")
+                self.assertEqual(self.js("return window.vdMark"), 1)  # never reloaded
+
+                def first(word):
+                    return next(i for i, f in enumerate(frames) if word in f["c"].split())
+                pressed, stamped, out = first("busy"), first("stamp"), first("out")
+                self.assertGreaterEqual(frames[out]["t"] - frames[stamped]["t"], 400, "the stamp shows before the exit")
+                start = frames[pressed]["y"]
+                for f in frames[pressed:out]:
+                    self.assertAlmostEqual(f["y"], start, delta=0.5, msg="nothing moves until the collapse")
+                end = frames[-1]["y"]
+                self.assertLess(end, start - 40)
+                between = {round(f["y"]) for f in frames[out:] if end + 1 < f["y"] < start - 1}
+                trace = [(round(f["t"] - frames[0]["t"]), f["c"].replace("vd-row", "").strip(), round(f["y"], 1))
+                         for f in frames]
+                self.assertGreaterEqual(len(between), 3, f"the next row moves smoothly: {trace}")
+
+    def test_phone_undo_bar_never_covers_the_next_card(self):
+        self.viewport(390, 844)
+        self.open()
+        # The first card at the bottom of the screen: once it has gone, the next would sit under the bar.
+        self.js(SC + "var r = document.getElementById('c-' + arguments[0]).getBoundingClientRect();"
+                "sc.scrollBy(0, r.bottom - innerHeight + 4);", FIRST)
+        self.settled()
+        self.until(lambda d: self.js("return [].some.call(document.querySelectorAll('.hub-scroll-hint.on'),"
+                                     "function (h) { return getComputedStyle(h).display !== 'none'; })"),
+                   "the scroll hint shows (more below)")
+        y0 = self.js(SC + "return sc.scrollTop")
+        self.click(FIRST, "true")
+        self.until(lambda d: not self.shown(FIRST) and self.snack_text(), "the row left, Undo bar")
+        self.until(lambda d: not self.js("return document.getElementById('vd-list').classList.contains('moving')"),
+                   "rows settled")
+        self.settled()
+        bar, acts, card = self.js(
+            "var r = document.getElementById('c-' + arguments[0]);"
+            "return [document.getElementById('vd-snack'), r.querySelector('.vd-acts'), r].map(function (e) {"
+            "  var b = e.getBoundingClientRect(); return {top: b.top, bottom: b.bottom}; });", SECOND)
+        self.assertGreater(self.js(SC + "return sc.scrollTop"), y0, "it had to scroll")
+        gap = bar["top"] - acts["bottom"]
+        self.assertGreaterEqual(gap, 11, "the bar covers the next card's buttons")
+        self.assertLessEqual(gap, 14, "scrolled further than the overlap")
+        self.assertGreaterEqual(card["top"], 0)
+        self.assertTrue(self.js("return [].every.call(document.querySelectorAll('.hub-scroll-hint'),"
+                                "function (h) { return getComputedStyle(h).display === 'none'; })"),
+                        "the scroll hint steps aside for the bar")
 
     def test_last_clip_leaves_an_empty_state(self):
         dataset.set_label(SECOND, "false")
@@ -301,10 +662,21 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                     self.assertGreaterEqual(b["w"], 112)
                     self.assertGreaterEqual(b["h"], 48)
                 self.assertEqual(round(audio["h"]), 48)
+                chips = self.js("return [].map.call(document.querySelectorAll('#vd-filters a'),"
+                                "function (a) { return a.getBoundingClientRect().height; })")
+                self.assertTrue(all(h >= 48 for h in chips), chips)
                 if width < 700:  # the pair spans the card (14 px padding each side)
                     self.assertAlmostEqual(t["w"] + 12 + f["w"], row["w"] - 28, delta=1)
                     self.assertAlmostEqual(audio["w"], row["w"] - 28, delta=1)
                 else:
+                    # "Then you said" on one line; "7:20:28 PM" never broken.
+                    heights = self.js("return [].map.call(document.querySelectorAll('.vd-tbl th'), function (t) {"
+                                      "  return [t.textContent, t.getBoundingClientRect().height]; });")
+                    heights = dict(heights)
+                    self.assertAlmostEqual(heights["Then you said"], heights["Time"], delta=1)
+                    self.assertTrue(self.js(
+                        "return [].every.call(document.querySelectorAll('.vd-time'), function (e) {"
+                        "  return e.getClientRects().length === 1; });"))
                     for label in ("needs_review", ""):  # every column filled: the widest table
                         self.open(label)
                         self.assertLessEqual(self.js("var w = document.querySelector('.vd-wrap');"
@@ -316,24 +688,33 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                             f"a label button sticks out of the card ({label or 'all'})")
 
     def test_screenshots(self):
-        """For bdh-ux: idle, pressed, stamp, mid-exit, Undo bar, error, empty, phone and reduced motion."""
-        import time
-
+        """For bdh-ux: idle, pressed, stamp, exit, Undo bar, Undo restored, errors, empty, phone and
+        reduced motion."""
         if not SHOTS:
             self.skipTest("set VD_SHOTS to save screenshots")
         for width, height, size in ((1920, 1080, "kiosk"), (390, 844, "phone")):
             self.viewport(width, height)
             self.motion(reduce=False)
+            self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
             needs_you()
             self.open()
+            self.js(SC + "sc.scrollTo(0, 0)")
+            self.shot(f"{size}-0-top")
+            self.open()
             self.shot(f"{size}-1-idle")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", THIRD)
+            self.shot(f"{size}-1a-not-today")
             self.open("")
             self.shot(f"{size}-1b-idle-all")
             self.js("var s = [].filter.call(document.querySelectorAll('.vd-sec'), function (e) {"
                     "return /About/.test(e.textContent); })[0]; s.scrollIntoView();")
             self.shot(f"{size}-1c-about")
-            # Pressed (server held), stamp, mid-exit and the Undo bar, slowed down 12x.
+            # Pressed (server held), stamp, exit start, mid-exit and the Undo bar: one row, slowed 12x.
             self.open()
+            if size == "phone":  # the row at the bottom, so the bar would cover the next card
+                self.js(SC + "var r = document.getElementById('c-' + arguments[0]).getBoundingClientRect();"
+                        "sc.scrollBy(0, r.bottom - innerHeight + 4);", FIRST)
+                self.settled()
             self.slow_motion(12)
             self.gate.hold()
             self.click(FIRST, "true")
@@ -344,14 +725,25 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.until(lambda d: "stamp" in d.find_element("id", f"c-{FIRST}").get_attribute("class"), "stamp")
             self.tinted(FIRST)
             self.shot(f"{size}-3-stamp")
-            self.until(lambda d: "out" in d.find_element("id", f"c-{FIRST}").get_attribute("class"), "exit", timeout=20)
+            self.until(lambda d: "out" in d.find_element("id", f"c-{FIRST}").get_attribute("class").split(),
+                       "exit", timeout=20)
+            time.sleep(0.5)
+            self.shot(f"{size}-4-exit-start")
             time.sleep(1.2)
-            self.shot(f"{size}-4-mid-exit")
+            self.shot(f"{size}-4b-mid-exit")
             self.until(lambda d: not self.shown(FIRST), "gone", timeout=30)
-            self.until(lambda d: d.find_element("id", "vd-snack").is_displayed(), "snack", timeout=20)
-            time.sleep(0.6)
+            self.until(lambda d: self.snack_text(), "snack", timeout=20)
+            self.until(lambda d: not self.js("return document.getElementById('vd-list').classList.contains('moving')"),
+                       "settled", timeout=20)
+            self.settled()
             self.shot(f"{size}-5-undo-bar")
-            # Errors: not saved, then signed out.
+            self.snack().find_element("css selector", ".vd-undo").click()
+            self.until(lambda d: self.snack_text() == "Back in Needs you", "undone", timeout=20)
+            self.until(lambda d: not self.js("return document.getElementById('vd-list').classList.contains('moving')"
+                                             " || !!document.querySelector('tr.coming')"), "arrived", timeout=30)
+            self.shot(f"{size}-5b-undo-restored")
+            # Errors: not saved, signed out, then a stale page (403).
+            self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
             needs_you()
             self.open()
             self.gate.fail = True
@@ -361,11 +753,10 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.shot(f"{size}-6-error")
             self.driver.delete_cookie("sessionid")
             self.click(SECOND, "false")
-            self.until(lambda d: "Signed out" in d.find_element("css selector", f"#c-{SECOND} .vd-err").text,
-                       "signed out")
+            self.until(lambda d: "Signed out" in self.err(SECOND), "signed out")
             self.shot(f"{size}-6b-signed-out")
             self.sign_in()
-            # The last clip leaves: the empty text.
+            # The last clip leaves: the empty text; a page labelled empty with more in the list.
             needs_you()
             for clip_id in (SECOND, THIRD):
                 dataset.set_label(clip_id, "false")
@@ -374,6 +765,15 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.until(lambda d: d.find_element("id", "vd-empty").is_displayed(), "empty")
             time.sleep(0.4)
             self.shot(f"{size}-7-empty")
+            needs_you()
+            with patch.object(views, "PAGE_SIZE", 1):
+                self.open()
+                self.click(FIRST, "false")
+                self.until(lambda d: d.find_element("id", "vd-empty").is_displayed(), "empty page")
+                self.until(lambda d: self.js("return document.getElementById('vd-older').getAttribute('aria-disabled')") is None,
+                           "Older is enabled again once the row has gone")
+                time.sleep(0.4)
+                self.shot(f"{size}-7b-more-in-list")
             # Reduced motion: the colour stamp, then the row goes in one step.
             needs_you()
             self.motion(reduce=True)
@@ -385,6 +785,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.shot(f"{size}-8-reduced-motion-stamp")
             self.until(lambda d: not self.shown(FIRST), "gone", timeout=20)
             self.shot(f"{size}-8b-reduced-motion-after")
+            self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
 
 
 def needs_you():

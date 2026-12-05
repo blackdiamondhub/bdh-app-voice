@@ -69,6 +69,9 @@ _COLUMNS = (
     # 1: an older version's AI verdict was dropped (see _drop_stale_ai) and no current one
     # has replaced it yet; such a clip stays out of the export's positive/negative folders.
     ("ai_reset", "INTEGER"),
+    # Goes up by one on every human label, Clear and Undo (any path), so an Undo can tell
+    # whether anything happened since its label even when the fields look the same again.
+    ("label_rev", "INTEGER"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 
@@ -125,14 +128,19 @@ def _connect():
                "running INTEGER, heartbeat REAL, started_at TEXT, finished_at TEXT, "
                "total INTEGER, done INTEGER, applied INTEGER, needs_review INTEGER, "
                "errors INTEGER, last_error TEXT)")
-    # A label's Undo (set_label_undoable / restore): the clip's labelling fields before and
-    # after the label, so Undo can put back exactly what was there if nothing changed since.
-    db.execute("CREATE TABLE IF NOT EXISTS label_undo (token TEXT PRIMARY KEY, clip_id TEXT, "
-               "before TEXT, after TEXT, created REAL)")
+    # A label's Undo (label_undoable / restore): the clip's labelling fields before and after
+    # the label and its label_rev after it, so Undo can put back exactly what was there if
+    # nothing happened since. The token is the page's request id, so a repeated request is
+    # answered from here instead of labelling twice. ``used``: Undo has spent it.
+    db.execute(_UNDO_TABLE)
     if str(path) not in _migrated:
         _migrate(db)
         _migrated.add(str(path))
     return db
+
+
+_UNDO_TABLE = ("CREATE TABLE IF NOT EXISTS label_undo (token TEXT PRIMARY KEY, clip_id TEXT, "
+               "before TEXT, after TEXT, created REAL, rev INTEGER, used INTEGER)")
 
 
 def _migrate(db):
@@ -154,6 +162,11 @@ def _migrate(db):
                     db.execute(f"ALTER TABLE clips ADD COLUMN {name} {kind}")
             if "label_source" not in have:
                 db.execute("UPDATE clips SET label_source = 'human' WHERE label IS NOT NULL")
+            db.execute(_UNDO_TABLE)  # another process may be opening an index from before it
+            undo_cols = {r[1] for r in db.execute("PRAGMA table_info(label_undo)")}
+            for name in ("rev", "used"):
+                if name not in undo_cols:
+                    db.execute(f"ALTER TABLE label_undo ADD COLUMN {name} INTEGER")
             _drop_stale_ai(db)
             db.execute("COMMIT")
         except BaseException:
@@ -269,7 +282,8 @@ def _set_label(db, clip_id, label):
             extra = ", " + _AI_CLEAR
         elif decision == AI_APPLIED:
             extra, args = ", ai_decision = ?", (AI_NEEDS_REVIEW,)
-    db.execute(f"UPDATE clips SET label = ?, labelled_at = ?, label_source = ?{extra} "
+    db.execute(f"UPDATE clips SET label = ?, labelled_at = ?, label_source = ?, "
+               f"label_rev = COALESCE(label_rev, 0) + 1{extra} "
                "WHERE id = ?", (label, at, "human" if label else None, *args, clip_id))
     return True
 
@@ -280,12 +294,16 @@ def _set_label(db, clip_id, label):
 LABEL_FIELDS = ("label", "labelled_at", "label_source", "ai_wake", "ai_confidence", "ai_heard",
                 "ai_intelligible", "ai_model", "ai_at", "ai_decision", "ai_error", "ai_reason",
                 "ai_version", "ai_reset")
-UNDO_SECONDS = 600  # how long a label's Undo token is kept (the page offers it for 6 s)
+# How long the server honours a label's Undo. The page offers Undo for 6 s (longer while the
+# bar is hovered or focused) and closes the bar before this runs out; a record older than
+# this is deleted by the next label, Undo or clean-up (prune).
+UNDO_SECONDS = 600
+TOKEN = re.compile(r"^[0-9a-f]{32}$")
 
 # restore() results
 RESTORED = "restored"
 DELETED = "deleted"  # the clip is gone (pruned to make room)
-CHANGED = "changed"  # the clip changed after the label (an AI review, another tab): not undone
+CHANGED = "changed"  # the clip changed after the label (another label, a Clear, an AI review): not undone
 EXPIRED = "expired"  # no such token: already used, too old, or never issued
 
 
@@ -294,70 +312,150 @@ def _label_state(db, clip_id):
     return None if row is None else {k: row[k] for k in LABEL_FIELDS}
 
 
-def set_label_undoable(clip_id, label, now=None):
-    """:func:`set_label`, and a token for :func:`restore`; None if there is no such clip.
+def _rev(db, clip_id):
+    row = db.execute("SELECT COALESCE(label_rev, 0) AS r FROM clips WHERE id = ?", (clip_id,)).fetchone()
+    return None if row is None else row["r"]
 
-    The clip's labelling fields before and after are kept for
-    :data:`UNDO_SECONDS`, in the same transaction as the label, so no other
-    write can fall between the label and its record.
+
+def _prune_undo(db, now):
+    db.execute("DELETE FROM label_undo WHERE created < ? OR clip_id NOT IN (SELECT id FROM clips)",
+               (now - UNDO_SECONDS,))
+
+
+def _write(fn):
+    """Run ``fn(db)`` in one write transaction (BEGIN IMMEDIATE: no other writer in between)."""
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                return fn(db)
+        finally:
+            db.close()
+
+
+def _snapshot(db, clip_id, label_filter):
+    """The clip's row, whether ``label_filter`` lists it, and every count, from one read
+    inside the caller's transaction (so they agree with each other). ``seq`` orders
+    snapshots for the page: taken under the write lock, so a later write's is larger."""
+    found = db.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
+    row = dict(found) if found else None
+    return {"row": row, "stays": bool(row) and _matches(db, clip_id, label_filter),
+            "counts": _counts(db), "seq": time.time_ns()}
+
+
+def label_undoable(clip_id, label, label_filter="", req=None, now=None):
+    """:func:`set_label` for the page: a dict with ``token`` (for :func:`restore`) and a
+    :func:`_snapshot` taken in the same transaction; None if there is no such clip.
+
+    ``req`` is the page's id for this press (32 hex digits). It becomes the
+    Undo token, and a repeat of the same request (a retry after a lost
+    reply) changes nothing: it is answered from the record (``replay``).
+    The clip's labelling fields before and after, and its ``label_rev``
+    after, are kept for :data:`UNDO_SECONDS`.
     """
     if label not in ("true", "false", None):
         raise ValueError(f"bad label {label!r}")
     now = time.time() if now is None else now
-    token = uuid.uuid4().hex
-    with _db_lock:
-        db = _connect()
-        try:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                before = _label_state(db, clip_id)
-                if before is None or not _set_label(db, clip_id, label):
-                    return None
-                after = _label_state(db, clip_id)
-                db.execute("DELETE FROM label_undo WHERE created < ?", (now - UNDO_SECONDS,))
-                db.execute("INSERT INTO label_undo (token, clip_id, before, after, created) "
-                           "VALUES (?, ?, ?, ?, ?)",
-                           (token, clip_id, json.dumps(before), json.dumps(after), now))
-                return token
-        finally:
-            db.close()
+    token = req if isinstance(req, str) and TOKEN.match(req) else uuid.uuid4().hex
+
+    def write(db):
+        _prune_undo(db, now)
+        done = db.execute("SELECT clip_id, used FROM label_undo WHERE token = ?", (token,)).fetchone()
+        if done is not None:
+            if done["clip_id"] != clip_id:
+                raise ValueError("request id reused for another clip")
+            snap = _snapshot(db, clip_id, label_filter)
+            if snap["row"] is None:
+                return None
+            return dict(snap, token=token, replay=True, used=bool(done["used"]))
+        before = _label_state(db, clip_id)
+        if before is None or not _set_label(db, clip_id, label):
+            return None
+        db.execute("INSERT INTO label_undo (token, clip_id, before, after, created, rev, used) "
+                   "VALUES (?, ?, ?, ?, ?, ?, 0)",
+                   (token, clip_id, json.dumps(before), json.dumps(_label_state(db, clip_id)), now,
+                    _rev(db, clip_id)))
+        return dict(_snapshot(db, clip_id, label_filter), token=token, replay=False, used=False)
+
+    return _write(write)
 
 
-def restore(token, now=None):
-    """Undo the label behind ``token``: ``(result, clip_id)``, result one of :data:`RESTORED`,
-    :data:`DELETED`, :data:`CHANGED` or :data:`EXPIRED` (clip_id None).
+def set_label_undoable(clip_id, label, now=None):
+    """:func:`label_undoable`'s token alone (None if there is no such clip)."""
+    done = label_undoable(clip_id, label, now=now)
+    return done and done["token"]
 
-    Compare-and-set: the clip gets its exact earlier fields back (label,
-    who set it, when, and the AI verdict) only if they are still what the
-    label left; otherwise nothing is written. A token works once.
+
+def check(clip_id, req, label_filter=""):
+    """Did the page's label request ``req`` reach the clip? For a reply that never came.
+
+    A dict: ``applied`` and a :func:`_snapshot`, plus ``token`` when it
+    was applied; None if there is no such clip. Writes nothing.
+    """
+    def read(db):
+        snap = _snapshot(db, clip_id, label_filter)
+        if snap["row"] is None:
+            return None
+        done = None
+        if isinstance(req, str) and TOKEN.match(req):
+            done = db.execute("SELECT used FROM label_undo WHERE token = ? AND clip_id = ?",
+                              (req, clip_id)).fetchone()
+        return dict(snap, applied=done is not None, token=req if done is not None else None,
+                    used=bool(done and done["used"]))
+
+    return _write(read)
+
+
+def restore(token, label_filter="", now=None, clip_id=None):
+    """Undo the label behind ``token``: a dict with ``result`` (:data:`RESTORED`,
+    :data:`DELETED`, :data:`CHANGED` or :data:`EXPIRED`), ``clip_id`` (None if
+    the token is unknown) and, unless expired, a :func:`_snapshot`.
+
+    Compare-and-set: the clip gets its exact earlier fields back (label, who
+    set it, when, and the AI verdict) only if its ``label_rev`` is still the
+    one the label left and its fields are unchanged; otherwise nothing is
+    written. Undo is itself a change (``label_rev`` goes up), so an older
+    token can't undo past it. A token works once. ``clip_id`` (the clip the page
+    asked about) tells a clip that has since been deleted from an unknown token.
     """
     now = time.time() if now is None else now
-    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-        return EXPIRED, None
-    with _db_lock:
-        db = _connect()
-        try:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                undo = db.execute("SELECT clip_id, before, after, created FROM label_undo WHERE token = ?",
-                                  (token,)).fetchone()
-                if undo is None:
-                    return EXPIRED, None
-                db.execute("DELETE FROM label_undo WHERE token = ?", (token,))
-                clip_id = undo["clip_id"]
-                if undo["created"] < now - UNDO_SECONDS:
-                    return EXPIRED, clip_id
-                current = _label_state(db, clip_id)
-                if current is None:
-                    return DELETED, clip_id
-                if current != json.loads(undo["after"]):
-                    return CHANGED, clip_id
-                before = json.loads(undo["before"])
-                db.execute(f"UPDATE clips SET {', '.join(f'{k} = ?' for k in LABEL_FIELDS)} WHERE id = ?",
-                           (*(before[k] for k in LABEL_FIELDS), clip_id))
-                return RESTORED, clip_id
-        finally:
-            db.close()
+    if not isinstance(token, str) or not TOKEN.match(token):
+        return {"result": EXPIRED, "clip_id": None}
+
+    asked = clip_id
+
+    def write(db):
+        undo = db.execute("SELECT clip_id, before, after, created, rev, used FROM label_undo WHERE token = ?",
+                          (token,)).fetchone()
+        _prune_undo(db, now)
+        if undo is not None and asked and undo["clip_id"] != asked:
+            return {"result": EXPIRED, "clip_id": undo["clip_id"]}
+        # A deleted clip is "deleted" whatever became of its record (records go with their clip).
+        target = undo["clip_id"] if undo is not None else asked
+        if target and _label_state(db, target) is None:
+            return dict(_snapshot(db, target, label_filter), result=DELETED, clip_id=target)
+        if undo is None or undo["used"]:
+            return {"result": EXPIRED, "clip_id": undo and undo["clip_id"]}
+        clip_id = undo["clip_id"]
+        if undo["created"] < now - UNDO_SECONDS:
+            return {"result": EXPIRED, "clip_id": clip_id}
+        db.execute("UPDATE label_undo SET used = 1 WHERE token = ?", (token,))
+        current = _label_state(db, clip_id)
+        if undo["rev"] is None or _rev(db, clip_id) != undo["rev"] or current != json.loads(undo["after"]):
+            return dict(_snapshot(db, clip_id, label_filter), result=CHANGED, clip_id=clip_id)
+        before = json.loads(undo["before"])
+        db.execute(f"UPDATE clips SET {', '.join(f'{k} = ?' for k in LABEL_FIELDS)}, "
+                   "label_rev = COALESCE(label_rev, 0) + 1 WHERE id = ?",
+                   (*(before[k] for k in LABEL_FIELDS), clip_id))
+        return dict(_snapshot(db, clip_id, label_filter), result=RESTORED, clip_id=clip_id)
+
+    return _write(write)
+
+
+def undo_records():
+    """How many Undo records are kept (for tests and clean-up checks)."""
+    return _query("SELECT COUNT(*) AS n FROM label_undo")[0]["n"]
 
 
 def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
@@ -453,26 +551,107 @@ def get(clip_id):
     return found[0] if found else None
 
 
-def matches(clip_id, label_filter=""):
-    """True if the clip is listed under ``label_filter`` (a page filter key)."""
+def _matches(db, clip_id, label_filter):
     where, args = _where(label_filter)
     where = f"{where} AND id = ?" if where else "WHERE id = ?"
-    return bool(_query(f"SELECT COUNT(*) AS n FROM clips {where}", (*args, clip_id))[0]["n"])
+    return bool(db.execute(f"SELECT COUNT(*) AS n FROM clips {where}", (*args, clip_id)).fetchone()["n"])
 
 
-def counts():
-    """Clips per human label, per suggestion (for unlabelled clips) and per AI outcome."""
+def matches(clip_id, label_filter=""):
+    """True if the clip is listed under ``label_filter`` (a page filter key)."""
+    with _db_lock:
+        db = _connect()
+        try:
+            return _matches(db, clip_id, label_filter)
+        finally:
+            db.close()
+
+
+def _counts(db):
     out = {"all": 0, "true": 0, "false": 0, "unlabelled": 0}
-    for r in _query("SELECT label, auto_label, COUNT(*) AS n FROM clips GROUP BY label, auto_label"):
+    for r in db.execute("SELECT label, auto_label, COUNT(*) AS n FROM clips GROUP BY label, auto_label"):
         out["all"] += r["n"]
         if r["label"] in ("true", "false"):
             out[r["label"]] += r["n"]
         else:
             out["unlabelled"] += r["n"]
             out[r["auto_label"] or UNKNOWN] = out.get(r["auto_label"] or UNKNOWN, 0) + r["n"]
-    out[AI_NEEDS_REVIEW] = count(AI_NEEDS_REVIEW)
-    out["ai"] = count("ai")
+    for key in (AI_NEEDS_REVIEW, "ai"):
+        where, args = _where(key)
+        out[key] = db.execute(f"SELECT COUNT(*) AS n FROM clips {where}", args).fetchone()["n"]
     return out
+
+
+def counts():
+    """Clips per human label, per suggestion (for unlabelled clips) and per AI outcome."""
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                db.execute("BEGIN")  # one read: the counts agree with each other
+                return _counts(db)
+        finally:
+            db.close()
+
+
+def _key(db, clip_id):
+    """``(at, id)``, where a clip sorts in the list; for a clip that's gone, from its id."""
+    if not isinstance(clip_id, str) or not CLIP_ID.match(clip_id):
+        return None
+    row = db.execute("SELECT at FROM clips WHERE id = ?", (clip_id,)).fetchone()
+    if row is not None and row["at"]:
+        return row["at"], clip_id
+    t = clip_id[:15]
+    return f"{t[:4]}-{t[4:6]}-{t[6:8]}T{t[9:11]}:{t[11:13]}:{t[13:15]}+00:00", clip_id
+
+
+def page(label_filter="", limit=100, before=None, after=None):
+    """One page of the list, newest first, by position rather than by offset.
+
+    ``before``: the clips after (older than) that clip; ``after``: the ones
+    just before (newer than) it; neither: the newest. A clip labelled out of
+    the filter, or put back by Undo, doesn't move any other clip to another
+    page, so following Older or Newer never skips or repeats one. Returns
+    ``(rows, newer, older)``: the rows and whether there are clips before
+    the first and after the last (for an empty page, around the cursor).
+    """
+    where, args = _where(label_filter)
+    joiner = f"{where} AND" if where else "WHERE"
+    older_than = "(at < ? OR (at = ? AND id < ?))"
+    newer_than = "(at > ? OR (at = ? AND id > ?))"
+
+    def exists(db, cond, key):
+        return bool(db.execute(f"SELECT 1 FROM clips {joiner} {cond} LIMIT 1",
+                               (*args, key[0], key[0], key[1])).fetchone())
+
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                db.execute("BEGIN")
+                key = _key(db, before or after)
+                if key is None:
+                    found = db.execute(f"SELECT * FROM clips {where} ORDER BY at DESC, id DESC LIMIT ?",
+                                       (*args, int(limit))).fetchall()
+                elif before:
+                    found = db.execute(f"SELECT * FROM clips {joiner} {older_than} "
+                                       "ORDER BY at DESC, id DESC LIMIT ?",
+                                       (*args, key[0], key[0], key[1], int(limit))).fetchall()
+                else:
+                    found = db.execute(f"SELECT * FROM clips {joiner} {newer_than} "
+                                       "ORDER BY at, id LIMIT ?",
+                                       (*args, key[0], key[0], key[1], int(limit))).fetchall()[::-1]
+                rows_ = [dict(r) for r in found]
+                if rows_:
+                    first, last = (rows_[0]["at"], rows_[0]["id"]), (rows_[-1]["at"], rows_[-1]["id"])
+                    return rows_, exists(db, newer_than, first), exists(db, older_than, last)
+                if key is None:
+                    return [], False, False
+                if before:  # nothing older: everything left is newer than the cursor
+                    return [], exists(db, newer_than, key), False
+                return [], False, exists(db, older_than, key)
+        finally:
+            db.close()
 
 
 # --- writing ----------------------------------------------------------------------------
@@ -517,19 +696,20 @@ def prune(max_clips=DEFAULT_MAX_CLIPS):
     """Delete the oldest clips until ``max_clips`` remain; returns the number deleted.
 
     Unlabelled clips go first; labelled ones only when they alone are over the cap.
+    Also deletes Undo records that have run out, and those of the deleted clips.
     """
-    extra = count() - max_clips
-    if extra <= 0:
-        return 0
-    doomed = [r["id"] for r in _query(
-        "SELECT id FROM clips ORDER BY (label IS NOT NULL), at, id LIMIT ?", (extra,))]
-    with _db_lock:
-        db = _connect()
-        try:
-            with db:
-                db.executemany("DELETE FROM clips WHERE id = ?", [(i,) for i in doomed])
-        finally:
-            db.close()
+    def write(db):
+        _prune_undo(db, time.time())
+        extra = db.execute("SELECT COUNT(*) AS n FROM clips").fetchone()["n"] - max_clips
+        if extra <= 0:
+            return []
+        ids = [r["id"] for r in db.execute(
+            "SELECT id FROM clips ORDER BY (label IS NOT NULL), at, id LIMIT ?", (extra,))]
+        db.executemany("DELETE FROM clips WHERE id = ?", [(i,) for i in ids])
+        db.executemany("DELETE FROM label_undo WHERE clip_id = ?", [(i,) for i in ids])
+        return ids
+
+    doomed = _write(write)
     for clip_id in doomed:
         path = wav_path(clip_id)
         if path:
