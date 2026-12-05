@@ -202,6 +202,10 @@ for (var i = 0; i < all.length; i++) {
 var walk = document.createTreeWalker(main, NodeFilter.SHOW_TEXT), t;
 while ((t = walk.nextNode())) {
     if (!t.data.trim() || !t.parentElement || skip(t.parentElement)) continue;
+    // Text cut off on purpose, with an ellipsis (a long display name): its box is checked, not the
+    // letters it hides.
+    var pcs = getComputedStyle(t.parentElement);
+    if (pcs.textOverflow === 'ellipsis' && pcs.overflowX !== 'visible') continue;
     var rg = document.createRange(); rg.selectNodeContents(t);
     [].forEach.call(rg.getClientRects(), function (r) { check('text "' + t.data.trim().slice(0, 24) + '"', r, t.parentElement); });
 }
@@ -251,6 +255,27 @@ HOLD_SNACK = """
 })();
 """
 REAL_AI = "20261203T190233-ffffffff"  # real-length data, labelled by the AI (three buttons)
+# Displays with long names (listen.py keeps up to 64 letters of a display's name): the reviewer's
+# 27-letter one, 64 letters with spaces (labelled by the AI) and 64 letters with none.
+NAMED = "20261204T171101-a1a1a1a1"
+NAMED_AI = "20261203T171202-b2b2b2b2"
+NAMED_LONG = "20261204T161303-c3c3c3c3"
+NAME_27 = "UpstairsGuestBedroomDisplay"
+NAME_64 = "Upstairs guest bedroom display, by the window over the back yard"
+NAME_64_UNBROKEN = "UpstairsGuestBedroomDisplayByTheWindowOverlookingTheBackGardenXY"
+assert len(NAME_27) == 27 and len(NAME_64) == len(NAME_64_UNBROKEN) == 64
+# Whether each display name shows whole or stops with an ellipsis, with the whole name as its
+# tooltip, and how many are cut short.
+NAMES = """
+var out = {names: 0, cut: 0, bad: []};
+document.querySelectorAll('.vd-tbl .vd-scr').forEach(function (s) {
+    if (!s.getClientRects().length || s.closest('tr.out, tr.vd-shut, tr.coming')) return;
+    out.names++;
+    if (s.scrollWidth > s.clientWidth + 0.5) out.cut++;
+    if (s.getAttribute('title') !== s.textContent) out.bad.push(s.textContent.slice(0, 24) + ' (title "' + s.getAttribute('title') + '")');
+});
+return out;
+"""
 # An AI service's error as it comes: one long unbroken word (a URL with its query).
 LONG_ERROR = ("ServiceRequestError: https://westus2.stt.speech.microsoft.com/speech/recognition/conversation/"
               "cognitiveservices/v1?language=en-US&format=detailed&profanity=raw&wordLevelTimestamps=true"
@@ -270,6 +295,16 @@ def real_length_clips():
     add_row(REAL_AI, "2026-12-03T19:02:33+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
             screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.93, transcript=transcript)
     dataset.set_ai_verdict(REAL_AI, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+    # Named displays: their names must not widen the table (b15 before round 3: 61-72 px too wide).
+    for clip_id, at, name in ((NAMED, "2026-12-04T17:11:01+00:00", NAME_27),
+                              (NAMED_AI, "2026-12-03T17:12:02+00:00", NAME_64),
+                              (NAMED_LONG, "2026-12-04T16:13:03+00:00", NAME_64_UNBROKEN)):
+        add_row(clip_id, at, fired=1, end_reason="max_seconds", user_turns=6, replies=6, screen=name,
+                ip="192.168.10.195", word="hey_juniper", score=0.81, transcript=transcript)
+        if clip_id == NAMED_AI:
+            dataset.set_ai_verdict(clip_id, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        else:
+            dataset.set_ai_verdict(clip_id, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
 
 
 def fixture_clips():
@@ -1417,6 +1452,15 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         got = self.js(WORDS)
         return [f"{where}: {got['n']} words split or misplaced, e.g. {got['bad']}"] if got["n"] else []
 
+    def display_names(self, where, need=0):
+        """Whether the display names show (at least ``need`` of them, ``need`` cut short with an
+        ellipsis) with the whole name as their tooltip."""
+        got = self.js(NAMES)
+        out = [f"{where}: display names without the whole name as their tooltip: {got['bad']}"] if got["bad"] else []
+        if got["names"] < need or got["cut"] < need:
+            out.append(f"{where}: display names: {got['names']} shown, {got['cut']} cut short (wanted {need})")
+        return out
+
     SIZES = ([(w, 1.0) for w in sorted(set(range(601, 1921, 80)) | {
         390, 640, 641, 700, 760, 761, 800, 880, 958, 959, 960, 961, 1024, 1280, 1366, 1440, 1536, 1680, 1920}
         | {w - 17 for w in (777, 976, 1280, 1440, 1680, 1920)})]  # 17 px less: a classic scrollbar
@@ -1433,7 +1477,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         shown = [p for p in problems if ": could not set it up at " in p]
         shown += [p for s in states for p in [q for q in problems if q.startswith(s + " at ")][:8]]
         kinds = {"sideways": "scrolls sideways", "contained": "stick out of what holds", "words": "words split",
-                 "buttons wrap": "words wrap or spill", "setup": "could not set it up"}
+                 "buttons wrap": "words wrap or spill", "names": "display names", "setup": "could not set it up"}
         tally = ", ".join(f"{k} {sum(v in p for p in problems)}" for k, v in kinds.items())
         return "\n".join(summary + shown) + f"\n({len(problems)} problems in all: {tally})"
 
@@ -1451,7 +1495,9 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         card, no control past its row; nothing on the page past its card, a box that clips it or the
         window; no button's words may wrap or spill; neither the card nor the page may scroll
         sideways; and the short columns' words stay whole (only a long word in what was said or
-        heard may break), with no line starting with punctuation."""
+        heard may break), with no line starting with punctuation. Displays named at the 64-letter
+        limit (and the reviewer's 27-letter "UpstairsGuestBedroomDisplay") stop with an ellipsis,
+        the whole name in their tooltip, and never widen the table."""
         real_length_clips()
         self.in_the_hub()
         sizes = self.SIZES
@@ -1486,6 +1532,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                                     f"{got['three']} three-button rows, {got['hide']} Hide message)")
                 problems.extend(self.contained(where))
                 problems.extend(self.whole_words(where))
+                problems.extend(self.display_names(where, need=1))
 
         sweep("All", lambda: self.open(""))
         sweep("Needs you", lambda: self.open())
@@ -1571,7 +1618,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                             "finished_at": None if running else 1764900060, "applied": 0, "needs_review": 1,
                             "errors": 1, "last_error": LONG_ERROR}
 
-        def sweep(state, setup, check=None):
+        def sweep(state, setup, check=None, names=1):
             states.append(state)
             self.desktop(1920)
             try:
@@ -1591,6 +1638,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                     problems.append(f"{where}: missing what it checks")
                 problems.extend(self.contained(where))
                 problems.extend(self.whole_words(where))
+                problems.extend(self.display_names(where, need=names))
 
         # While a run goes on, the page's poll rewrites the "So far" line every 3 s without the
         # error, so the long error is checked on the finished run.
@@ -1600,7 +1648,8 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         with patch.object(ai_review, "status", side_effect=status(False)):
             sweep("AI finished, with an error", lambda: self.open(),
                   lambda: LONG_ERROR in self.driver.find_element("id", "vd-ai-last").get_attribute("textContent"))
-        sweep("Empty", lambda: self.open("false"), lambda: self.driver.find_element("id", "vd-empty").is_displayed())
+        sweep("Empty", lambda: self.open("false"), lambda: self.driver.find_element("id", "vd-empty").is_displayed(),
+              names=0)
 
         def not_saved():
             needs_you()
@@ -1642,6 +1691,8 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.open("")
             self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL)
             self.shot(f"w{width}-all")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'start'})", NAMED)
+            self.shot(f"w{width}-named")
             self.open("ai")
             self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL_AI)
             self.shot(f"w{width}-ai")
