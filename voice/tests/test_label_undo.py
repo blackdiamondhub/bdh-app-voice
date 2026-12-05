@@ -814,7 +814,7 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertIn('id="vd-live" role="status" aria-live="polite"', body)
         self.assertIn('aria-keyshortcuts="Control+Z Meta+Z">Undo</button>', body)
         # The words after the wake are the conversation, not the clip (Stefan, #26).
-        self.assertIn("<th>Then you said</th>", body)
+        self.assertIn('<th class="vd-tx-h">Then you said</th>', body)
         self.assertNotIn("What was said", body)
         self.assertIn("<b>Then you said</b> is what was asked after the wake, not part of the clip.", body)
 
