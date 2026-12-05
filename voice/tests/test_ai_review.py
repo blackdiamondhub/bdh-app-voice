@@ -1479,8 +1479,11 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertNotIn("conversation followed", about)
         self.assertContains(page, 'class="vd-badge ai"', count=1)
         self.assertContains(page, 'class="vd-badge you"', count=1)
-        self.assertContains(page, ">AI: “Hey Juniper, what&#x27;s the weather?”<")  # no percentage
-        self.assertContains(page, ">AI (no wake): no words<")
+        # One form for what the AI heard, and none when it heard nothing (the reason says so).
+        self.assertContains(page, '<small class="vd-heard">AI heard: “Hey Juniper, what&#x27;s the weather?”</small>')
+        self.assertContains(page, 'class="vd-heard"', count=1)
+        self.assertNotContains(page, "AI (no wake)")
+        self.assertNotContains(page, ">AI: ")
         self.assertNotContains(page, "71%")
         page = self.client.get(reverse("voice_dataset") + "?label=needs_review")
         self.assertContains(page, "4de12bee")
@@ -1539,11 +1542,12 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.client.force_login(self.admin)
         page = self.client.get(reverse("voice_dataset"))
         self.assertContains(page, "Times are PST (UTC-8).")
-        self.assertContains(page, "Nov 30, 7:20:28 PM<br>")  # the Nov 30 clip, not 8:20:28 PM
-        self.assertContains(page, "Jun 30, 8:20:28 PM PDT<br>")  # a summer clip says so
+        day = '<span class="vd-day">{}</span><br><span class="vd-time">{}</span>'
+        self.assertContains(page, day.format("Mon, Nov 30", "7:20:28 PM"))  # the Nov 30 clip, not 8:20:28 PM
+        self.assertContains(page, day.format("Tue, Jun 30", "8:20:28 PM PDT"))  # a summer clip says so
         hub_zone(self, "America/Phoenix")
         page = self.client.get(reverse("voice_dataset"))
         self.assertContains(page, "Times are MST (UTC-7).")
-        self.assertContains(page, "Nov 30, 8:20:28 PM<br>")
+        self.assertContains(page, day.format("Mon, Nov 30", "8:20:28 PM"))
         status = self.client.get(reverse("voice_status_json")).json()
         self.assertEqual(status["tz_note"], "Times are MST (UTC-7).")

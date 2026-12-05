@@ -665,7 +665,8 @@ class DatasetPageTests(_DataDir, TestCase):
         body = page.content.decode()
         self.assertContains(page, "What&#x27;s the snow like?")
         self.assertContains(page, reverse("voice_dataset_clip", args=("20261122T180000-cccccccc",)))
-        self.assertContains(page, "Nov 20, 10:00:00 AM<")  # the hub's zone (PST), no suffix
+        self.assertContains(page, '<span class="vd-day">Fri, Nov 20</span><br>'
+                                  '<span class="vd-time">10:00:00 AM</span>')  # the hub's zone (PST), no suffix
         self.assertContains(page, "Times are PST (UTC-8).")
         self.assertContains(page, f'href="{reverse("voice_status")}" aria-label="Back to Voice"')
         self.assertLess(body.index("cccccccc"), body.index("aaaaaaaa"))  # newest first
@@ -673,14 +674,15 @@ class DatasetPageTests(_DataDir, TestCase):
             reverse("voice_dataset_clip", args=("20261122T180000-cccccccc",)))["Content-Type"], "audio/wav")
 
         url = reverse("voice_dataset_label", args=("20261121T180000-bbbbbbbb",))
-        resp = self.client.post(url, {"label": "true", "filter": "unlabelled"})
+        rev = lambda: dataset.get("20261121T180000-bbbbbbbb")["label_rev"] or 0  # noqa: E731
+        resp = self.client.post(url, {"label": "true", "filter": "unlabelled", "rev": rev()})
         self.assertEqual(resp.status_code, 302)
         self.assertIn("label=unlabelled", resp["Location"])
         self.assertEqual(dataset.get("20261121T180000-bbbbbbbb")["label"], "true")
         page = self.client.get(reverse("voice_dataset") + "?label=true")
         self.assertContains(page, "bbbbbbbb")
         self.assertNotContains(page, "aaaaaaaa")
-        self.client.post(url, {"label": "unset"})
+        self.client.post(url, {"label": "unset", "rev": rev()})
         self.assertIsNone(dataset.get("20261121T180000-bbbbbbbb")["label"])
         self.assertEqual(self.client.post(url, {"label": "maybe"}).status_code, 404)
 
