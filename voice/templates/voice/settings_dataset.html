@@ -19,7 +19,7 @@
     .vd-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; line-height: 1.55; }
     .vd-empty { padding: 22px 16px; font-size: 15px; }
     .vd-empty b { color: var(--fg); font-weight: 600; margin-right: 4px; }
-    .vd-empty a { color: var(--acc2); font-weight: 600; display: inline-flex; align-items: center; min-height: 48px; padding: 0 4px; }
+    .vd-empty a { color: var(--acc2); font-weight: 600; display: inline; padding: 13px 4px; }
     .vd-empty [hidden] { display: none !important; }
     .vd-empty:focus { outline: none; }
     .vd-empty:focus-visible { outline: 2px solid var(--acc2); outline-offset: -4px; border-radius: 16px; }
@@ -75,6 +75,13 @@
     .vd-row.stamp-true .vd-stamp { color: var(--ok); }
     .vd-row.stamp-false .vd-stamp { color: var(--red); }
     .vd-row.stamp-unset .vd-stamp { color: #cfe4fa; }
+    /* Changed elsewhere (a refused press on a clip that has left this list): the stamp covers the
+       buttons, the reason stays readable under it, then the row leaves. */
+    .vd-row.stamp-changed .vd-stamp { color: var(--mut); }
+    .vd-row.stamp-changed .vd-err, .vd-row.stamp-changed .vd-state { visibility: visible; }
+    .vd-stale { color: var(--red); font-weight: 600; margin: 0 0 12px; scroll-margin-top: 72px; }
+    .vd-stale b { color: var(--fg); }
+    .vd-stale:focus { outline: none; }
     .vd-err { display: none; color: var(--red); font-size: 14px; font-weight: 600; line-height: 1.4; margin-top: 8px; }
     .vd-err a { color: inherit; text-decoration: underline; }
     .vd-err { scroll-margin: 80px 0 16px; }
@@ -258,6 +265,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     {% endfor %}
 </div>
 
+{% if stale_note %}<div class="hst-card vd-msg vd-stale" id="vd-stale" role="alert" tabindex="-1"><b>{{ stale_note.name }}:</b> Not saved: it was changed elsewhere. {{ stale_note.now }}.</div>{% endif %}
 <div class="hst-card vd-wrap">
     {% if items %}
     <table class="vd-tbl" id="vd-tbl">
@@ -268,7 +276,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     </table>
     {% endif %}
     <div class="vd-msg vd-empty" id="vd-empty" tabindex="-1"{% if items %} hidden{% endif %}>
-        {% if newer_gone %}<span class="vd-gone"><b>Nothing newer here.</b> The clips newer than this page have left this list. <a href="{{ first_url }}">Show newest</a></span>{% endif %}
+        {% if newer_gone %}<span class="vd-gone"><b>Nothing newer.</b> The newer clips have left this list. <a href="{{ first_url }}">Show newest</a></span>{% endif %}
         <span class="vd-none"{% if more or newer_gone %} hidden{% endif %}><b>{{ empty_text.0 }}</b> {{ empty_text.1 }}</span>
         <span class="vd-more"{% if not more or newer_gone %} hidden{% endif %}><b>Nothing more on this page.</b> <span class="vd-more-n">{{ more }}</span> <span class="vd-more-w">clip{{ more|pluralize }}</span> left in this list. <a href="{{ first_url }}">Show them</a></span>
     </div>
@@ -324,7 +332,8 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         var ICONS = {
             'true': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
             'false': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>',
-            'unset': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/></svg>'
+            'unset': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/></svg>',
+            'changed': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v6M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg>'
         };
         var STATES = {'true': 'True wake', 'false': 'False wake', 'unset': 'Cleared'};
         var pending = 0, moving = 0, lastSeq = 0, lastCounts = null;
@@ -744,7 +753,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             pending++;
             changed();
             u.left.then(function () {
-                return enqueue(function () { return post(restoreUrl, {token: u.token, id: u.id, filter: filter}, u.csrf); });
+                return enqueue(function () { return post(restoreUrl, {token: u.token, id: u.id, filter: filter, req: newReq()}, u.csrf); });
             }).then(function (res) {
                 var d = res.d || {};
                 if (d.counts) updateCounts(d.counts, d.seq, res.k === 'ok' ? d.dest : null);
@@ -754,7 +763,9 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 var owner = snack.undo === u;
                 if (!owner) focusAfter = false;
                 if (res.k === 'ok') {
-                    stepped(u.id, u.rev, d.rev);
+                    // Undo is compare-and-set on the revision its label left (u.rev) and moves it by
+                    // exactly one: the only revision step this page takes as its own.
+                    if (d.rev != null && u.rev != null && Number(d.rev) === Number(u.rev) + 1) stepped(u.id, u.rev, d.rev);
                     var row = d.row_html ? rowFromHtml(d.row_html) : null;
                     var wasGone = !old || old.hidden;
                     var back = 'Back in <b>' + esc(names[d.dest] || 'the list') + '</b>';
@@ -777,7 +788,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                         expired: 'Too late to undo. Undo lasts ' + Math.round(UNDO_SECONDS / 60) + ' minutes.',
                         signed_out: 'Signed out. Reload the page and sign in.',
                         forbidden: 'Not undone. Reload the page and try again.',
-                        unknown: 'Not sure it was undone. Reload the page to check.'
+                        unknown: 'It may not have been undone. Reload the page to check.'
                     }[res.k] || 'Not undone; try again.';
                     if (owner) snackShow(esc(text), res.k === 'failed' ? u : null, 4000);
                     else snack.later = {html: '<b>' + esc(u.name) + '</b>: ' + esc(text), ms: 4000};
@@ -806,10 +817,10 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 ['pressed', 'slow'].forEach(function (c) { if (b.classList.contains(c)) nb.classList.add(c); });
             });
         }
-        // This page's own writes, as revision steps per clip ("id:from" -> to). A press queued behind
-        // one of them (say, a label pressed while its row's Undo was on its way) is sent on the
-        // revision that write left, not refused by compare-and-set; a change made anywhere else is
-        // never a step here, so a press made before it is still refused.
+        // This page's own Undos, as revision steps per clip ("id:from" -> to). A press queued behind
+        // one (a label pressed while its row's Undo was on its way) is sent on the revision that
+        // Undo returned, not refused by compare-and-set. Any other write (another screen, the AI)
+        // moves the revision too and is never a step here, so the press then gets a 409.
         var steps = {};
         function stepped(id, from, to) {
             if (from == null || to == null || String(from) === String(to)) return;
@@ -829,12 +840,12 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             var hadFocus = row.contains(document.activeElement) || document.activeElement === document.body;
             var buttons = form.querySelectorAll('button');
             // A retry of the same press reuses its request id and the revision it was made on, so
-            // it can't label twice. Every press is compare-and-set on that revision: if the clip
-            // changed first (another label, or the server settling an earlier press), it isn't saved.
+            // it can't label twice. Every press is compare-and-set on that revision: if anything
+            // changed the clip since (a label elsewhere, the AI, a status check settling an earlier
+            // press), it isn't saved.
             var same = row.vdReq && row.vdReq.value === value;
             var req = same ? row.vdReq.id : newReq();
             var rev = same ? row.vdReq.rev : (row.getAttribute('data-rev') || '0');
-            var was = row.getAttribute('data-state');
             row.vdReq = {value: value, id: req, rev: rev};
             row.vdPending = true;
             row.classList.remove('err');
@@ -888,11 +899,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 markErrors();
                 announce(text);
                 if (hadFocus && row.isConnected) btn.focus({preventScroll: true});
-                // On a phone the buttons are often at the bottom edge: bring the message (and its
-                // Reload link) up, clear of the bottom 64 px where the scroll hint sits.
-                var r = err.getBoundingClientRect(), room = window.innerHeight - 64;
-                if (r.bottom > room) scroller().scrollBy({top: Math.ceil(r.bottom - room), behavior: 'auto'});
-                else if (r.top < 72) err.scrollIntoView({block: 'nearest'});
+                bringUp(err);
             }
             var data = {label: value, filter: filter, req: req, rev: rev};
             enqueue(function () {
@@ -900,14 +907,14 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 var mine = document.getElementById('c-' + id);
                 if (mine && mine.vdReq && mine.vdReq.id === req) mine.vdReq.rev = rev;
                 return post(json, data, token).then(function (res) {
-                    if (res.k === 'ok' && res.d) stepped(id, rev, res.d.rev);
                     if (res.k !== 'unknown') return res;
-                    // No clear answer: re-read the clip. The server says whether this press got
-                    // through; its "no" is final (it moves the clip's revision past the one the
-                    // press carries, so the press can't land later), and it sends the clip as it is.
+                    // No clear answer: re-read the clip. It is this press's result only if the
+                    // clip's latest change carries this press's id; otherwise the "no" is final (the
+                    // server moves the revision past the one the press carries, so it can't land
+                    // later) and the clip is shown as it is, with no Undo.
                     return post(check, {req: req, filter: filter, rev: rev}, token).then(function (c) {
                         if (c.k === 'ok' && c.d && c.d.token) return c;
-                        if (c.k === 'ok' && c.d && c.d.applied) { c.k = 'settled'; return c; }  // saved, then undone
+                        if (c.k === 'ok' && c.d && c.d.applied) { c.k = 'own'; return c; }  // saved; its Undo has run out
                         if (c.k === 'ok' && c.d && c.d.final) { c.k = 'stale'; return c; }
                         if (c.k === 'deleted') return c;
                         // Still no clear answer (a 403 here doesn't say whether the press saved).
@@ -949,23 +956,33 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 } else if (res.k === 'forbidden') {
                     fail('Not saved. Reload the page and try again.', true);
                 } else if (res.k === 'unsure') {
-                    fail('Not sure it saved. Reload the page to check.', true);
+                    fail('It may not have saved. Reload the page to check.', true);
                 } else if (res.k === 'unsure_signed_out') {
-                    fail('Signed out, so not sure it saved. Reload the page and sign in to check.', true);
-                } else if (res.k === 'stale' || res.k === 'settled') {
-                    // Not saved (or saved and since undone): show the clip as the server has it.
+                    fail('You\'re signed out, so it may not have saved. Reload the page and sign in to check.', true);
+                } else if (res.k === 'own') {
+                    // Saved (the clip's latest change is this press), but its Undo has run out.
+                    row.vdReq = null;
+                    if (d.counts) updateCounts(d.counts, d.seq, d.dest);
+                    redraw(d.row_html);
+                    announce((d.name || row.getAttribute('data-name')) + ' labelled ' + (d.label_name || STATES[value]) + '.');
+                    if (!d.stays && row.isConnected) { pending++; leave(row, hadFocus, function () { pending--; changed(); }); }
+                } else if (res.k === 'stale') {
+                    // Not this press's result: the clip as the server has it, with no Undo.
                     row.vdReq = null;
                     if (d.counts) updateCounts(d.counts, d.seq);
                     redraw(d.row_html);
-                    var now = row.getAttribute('data-key');
-                    if (res.k === 'settled' || now === value) {
-                        // Already what was pressed (or the press's own Undo ran): nothing to say.
-                        announce((d.name || row.getAttribute('data-name')) + ': ' + row.getAttribute('data-now') + '.');
+                    if (d.bumped && d.stays) {
+                        // The status check stopped the press, and nothing else changed the clip.
+                        fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
+                    } else if (row.getAttribute('data-key') === value) {
+                        // Changed elsewhere, but to what was pressed: no "Not saved", and no Undo.
+                        announce((d.name || row.getAttribute('data-name')) + ' is ' +
+                                 (value === 'unset' ? 'unlabelled' : 'labelled ' + STATES[value]) + '.');
                         if (!d.stays && row.isConnected) { pending++; leave(row, hadFocus, function () { pending--; changed(); }); }
-                    } else if (row.getAttribute('data-state') === was) {
-                        fail('Not saved. ' + was + '; try again.');
+                    } else if (!d.stays) {
+                        changedElsewhere(row, d, hadFocus);
                     } else {
-                        fail('Not saved: this clip changed first. ' + row.getAttribute('data-now') + '.');
+                        fail('Not saved: it was changed elsewhere. ' + row.getAttribute('data-now') + '.');
                     }
                 } else {
                     row.vdReq = null;
@@ -973,6 +990,49 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                     fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
                 }
             }).then(function () { pending--; changed(); }, function () { idle(); pending--; changed(); });
+        }
+
+        // A press refused because the clip was changed elsewhere, and that change took it out of
+        // this list: no buttons, a "Changed elsewhere" stamp over them with the reason under it,
+        // then the row leaves and the reason stays in the bar (unless an Undo is there: after it).
+        // On a phone the buttons are often at the bottom edge: bring a row's message (and its
+        // Reload link) up, clear of the bottom 64 px where the scroll hint sits.
+        function bringUp(err) {
+            var r = err.getBoundingClientRect(), room = window.innerHeight - 64;
+            if (r.bottom > room) scroller().scrollBy({top: Math.ceil(r.bottom - room), behavior: 'auto'});
+            else if (r.top < 72) err.scrollIntoView({block: 'nearest'});
+        }
+
+        function changedElsewhere(row, d, hadFocus) {
+            var name = d.name || row.getAttribute('data-name');
+            var text = 'Not saved: it was changed elsewhere. ' + row.getAttribute('data-now') + '.';
+            row.querySelectorAll('.vd-acts button').forEach(function (b) { b.disabled = true; });
+            var st = row.querySelector('.vd-stamp');
+            st.innerHTML = ICONS.changed + '<span>Changed elsewhere</span>';
+            if (isCard(row)) {
+                var acts = row.querySelector('.vd-acts');
+                st.style.top = acts.offsetTop + 'px';
+                st.style.height = acts.offsetHeight + 'px';
+            }
+            row.querySelector('.vd-err').textContent = text;
+            row.classList.add('err', 'stamp', 'stamp-changed');
+            markErrors();
+            bringUp(row.querySelector('.vd-err'));
+            announce(name + ': ' + text);
+            pending++;
+            changed();
+            setTimeout(function () {
+                if (!row.isConnected || row.hidden) { pending--; changed(); return; }
+                var note = '<b>' + esc(name) + '</b>: ' + esc(text);
+                if (snack.open && snack.undo) snack.later = {html: note, ms: SNACK_MS};
+                else snackShow(note, null, SNACK_MS);
+                leave(row, hadFocus, function () {
+                    row.classList.remove('err', 'stamp-changed');
+                    markErrors();
+                    pending--;
+                    changed();
+                });
+            }, 2500);
         }
 
         // Saved: show the result over the buttons (the row keeps its height), update the counts,

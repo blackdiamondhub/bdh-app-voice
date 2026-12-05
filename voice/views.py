@@ -252,7 +252,23 @@ def _row(row, tz, header, today=None):
     row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
     row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
     row["reason_text"] = reason_text(row)
+    row["now_text"] = _now_text(row)
     return row
+
+
+def _now_text(row):
+    """How the clip stands now, for "Not saved: it was changed elsewhere. …"."""
+    if row.get("label") == "true":
+        return "It's labelled True wake now"
+    if row.get("label") == "false":
+        return "It's labelled False wake now"
+    if row.get("ai_decision") == dataset.AI_NEEDS_REVIEW:
+        return "It needs you now"
+    return "It's unlabelled now"
+
+
+# A no-JS label refused by compare-and-set: kept in the session for the page it redirects to.
+STALE_FLASH = "voice_dataset_stale"
 
 
 def _filter(value):
@@ -296,9 +312,17 @@ def dataset_page(request):
     else:
         found, newer, older = dataset.page(label, PAGE_SIZE)
     items = [_row(row, tz, header, today) for row in found]
-    stale = _clip_id(request.GET.get("stale", ""))
-    for row in items:  # a no-JS label that arrived after the clip changed
+    # A no-JS label that arrived after the clip changed: said in its row, or above the list
+    # when the clip isn't on this page (the change took it out of the filter).
+    stale = _clip_id(str(request.session.pop(STALE_FLASH, "") or ""))
+    stale_note = None
+    for row in items:
         row["stale"] = row["id"] == stale
+    if stale and not any(row["stale"] for row in items):
+        gone = dataset.get(stale)
+        if gone is not None:
+            gone = _row(dict(gone), tz, header, today)
+            stale_note = {"name": f"{gone['at_name']} clip", "now": gone["now_text"]}
     # Without JS a label reloads the page: it goes back to the next row when the clip leaves
     # the filter (the previous one for the last row).
     for i, row in enumerate(items):
@@ -317,6 +341,7 @@ def dataset_page(request):
         "more": 0 if items else total,
         # An empty Newer page: every clip newer than its cursor has left this list.
         "newer_gone": bool(after and not items and total),
+        "stale_note": stale_note,
         "cfg": cfg, "tz_note": tz_note(tz),
         "word_label": WAKE_WORDS.get(cfg.word, ("", ai_review.WAKE_PHRASE))[1],
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
@@ -365,11 +390,16 @@ def dataset_label(request, clip_id):
         raise Http404
     label_filter = _filter(request.POST.get("filter", ""))
     stale = done == dataset.STALE
+    if stale and (dataset.get(clip_id) or {}).get("label") == label:
+        stale = False  # changed elsewhere, but to what was pressed: nothing to say "Not saved" about
     url = reverse("voice_dataset") + _qs(label=label_filter, before=_cursor(request.POST.get("before")),
-                                         after=_cursor(request.POST.get("after")),
-                                         stale=clip_id if stale else "")
+                                         after=_cursor(request.POST.get("after")))
+    if stale:  # nothing written: the page says so, at the row or (if it left the filter) above the list
+        request.session[STALE_FLASH] = clip_id
+        return HttpResponseRedirect(f"{url}#c-{clip_id}" if dataset.matches(clip_id, label_filter)
+                                    else f"{url}#vd-stale")
     near = _clip_id(request.POST.get("next", ""))
-    if not stale and not dataset.matches(clip_id, label_filter) and near:
+    if not dataset.matches(clip_id, label_filter) and near:
         clip_id = near
     return HttpResponseRedirect(f"{url}#c-{clip_id}")
 
@@ -472,10 +502,11 @@ def dataset_check_json(request, clip_id):
     done = dataset.check(clip_id, request.POST.get("req"), label_filter, rev=_rev(request.POST.get("rev")))
     if done is None:
         return _json_error("deleted", 404, counts=dataset.counts(), seq=time.time_ns())
-    if done["applied"]:
-        return _label_reply(request, done, label_filter) if not done["used"] else _reply(
-            request, done, label_filter, applied=True, used=True)
-    return _reply(request, done, label_filter, applied=False, final=done["final"])
+    if done["applied"] and done["token"]:
+        return _label_reply(request, done, label_filter)
+    if done["applied"]:  # saved, but its Undo has gone (spent or expired)
+        return _reply(request, done, label_filter, applied=True, final=True)
+    return _reply(request, done, label_filter, applied=False, final=done["final"], bumped=done["bumped"])
 
 
 @require_POST
@@ -490,7 +521,8 @@ def dataset_restore_json(request):
         return _deny(request)
     label_filter = _filter(request.POST.get("filter", ""))
     asked = _clip_id(request.POST.get("id"))
-    done = dataset.restore(request.POST.get("token", ""), label_filter, clip_id=asked or None)
+    done = dataset.restore(request.POST.get("token", ""), label_filter, clip_id=asked or None,
+                           req=request.POST.get("req"))
     if done["result"] == dataset.EXPIRED:
         return _json_error("expired", 410, undo_seconds=dataset.UNDO_SECONDS)
     if done["result"] == dataset.DELETED:

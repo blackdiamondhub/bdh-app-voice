@@ -69,9 +69,15 @@ _COLUMNS = (
     # 1: an older version's AI verdict was dropped (see _drop_stale_ai) and no current one
     # has replaced it yet; such a clip stays out of the export's positive/negative folders.
     ("ai_reset", "INTEGER"),
-    # Goes up by one on every human label, Clear and Undo (any path), so an Undo can tell
-    # whether anything happened since its label even when the fields look the same again.
+    # Goes up by one on every change to the clip's labelling state: a human label, Clear or
+    # Undo (any path), an AI verdict, an AI error, an AI verdict dropped, and a status check
+    # that settles a lost request. Every label is compare-and-set on it, so a request made on
+    # an older state is refused, even when the fields look the same again.
     ("label_rev", "INTEGER"),
+    # The request id of the write that made label_rev what it is (the page's id for a label
+    # or Undo); NULL for any other write. A request whose answer was lost is the latest
+    # change exactly when this is its id; the revision alone never says whose a write was.
+    ("label_req", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 
@@ -176,6 +182,10 @@ def _migrate(db):
         db.isolation_level = saved
 
 
+# A write by anything but a page request: the clip's labelling state changed, and no
+# request may take it as its own.
+_BUMP = "label_rev = COALESCE(label_rev, 0) + 1, label_req = NULL"
+
 # Every AI verdict field: cleared together when a verdict is dropped.
 _AI_CLEAR = ("ai_wake = NULL, ai_confidence = NULL, ai_heard = NULL, ai_intelligible = NULL, "
              "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, "
@@ -192,7 +202,7 @@ def _drop_stale_ai(db):
     """
     db.execute(
         "UPDATE clips SET label = NULL, labelled_at = NULL, label_source = NULL, " + _AI_CLEAR +
-        " WHERE ai_decision IN (?, ?, ?) AND COALESCE(ai_version, 0) < ? "
+        ", " + _BUMP + " WHERE ai_decision IN (?, ?, ?) AND COALESCE(ai_version, 0) < ? "
         "AND COALESCE(label_source, '') <> 'human'",
         (AI_APPLIED, AI_NEEDS_REVIEW, AI_SKIPPED, AI_VERSION))
 
@@ -275,8 +285,9 @@ def set_label(clip_id, label, rev=None):
             db.close()
 
 
-def _set_label(db, clip_id, label):
-    """:func:`set_label`'s write, inside the caller's write transaction."""
+def _set_label(db, clip_id, label, req=None):
+    """:func:`set_label`'s write, inside the caller's write transaction; ``req`` is the
+    request id it is recorded under (``label_req``)."""
     at = datetime.now(timezone.utc).isoformat() if label else None
     row = db.execute("SELECT ai_decision, ai_version FROM clips WHERE id = ?", (clip_id,)).fetchone()
     if row is None:
@@ -289,8 +300,8 @@ def _set_label(db, clip_id, label):
         elif decision == AI_APPLIED:
             extra, args = ", ai_decision = ?", (AI_NEEDS_REVIEW,)
     db.execute(f"UPDATE clips SET label = ?, labelled_at = ?, label_source = ?, "
-               f"label_rev = COALESCE(label_rev, 0) + 1{extra} "
-               "WHERE id = ?", (label, at, "human" if label else None, *args, clip_id))
+               f"label_rev = COALESCE(label_rev, 0) + 1, label_req = ?{extra} "
+               "WHERE id = ?", (label, at, "human" if label else None, req, *args, clip_id))
     return True
 
 
@@ -321,6 +332,11 @@ STALE = "stale"
 def _label_state(db, clip_id):
     row = db.execute(f"SELECT {', '.join(LABEL_FIELDS)} FROM clips WHERE id = ?", (clip_id,)).fetchone()
     return None if row is None else {k: row[k] for k in LABEL_FIELDS}
+
+
+def _owner(db, clip_id):
+    row = db.execute("SELECT label_req FROM clips WHERE id = ?", (clip_id,)).fetchone()
+    return None if row is None else row["label_req"]
 
 
 def _rev(db, clip_id):
@@ -360,8 +376,11 @@ def label_undoable(clip_id, label, label_filter="", req=None, now=None, rev=None
     :func:`_snapshot` taken in the same transaction; None if there is no such clip.
 
     ``req`` is the page's id for this press (32 hex digits). It becomes the
-    Undo token, and a repeat of the same request (a retry after a lost
-    reply) changes nothing: it is answered from the record (``replay``).
+    Undo token and the clip's ``label_req``. A repeat of the same request (a
+    retry after a lost reply) changes nothing: if the clip's latest change
+    is still this request's, it is answered as before (``replay``, with the
+    token); if anything changed it since, the answer is ``stale`` with the
+    clip as it is now and no token (the result was never this request's).
     ``rev`` is the clip's ``label_rev`` the page drew (compare-and-set): if
     the clip has changed since, nothing is written and the snapshot comes
     back with ``stale`` (and no token). The clip's labelling fields before
@@ -381,13 +400,15 @@ def label_undoable(clip_id, label, label_filter="", req=None, now=None, rev=None
             snap = _snapshot(db, clip_id, label_filter)
             if snap["row"] is None:
                 return None
-            return dict(snap, token=token, replay=True, used=bool(done["used"]))
+            if snap["row"].get("label_req") != token or done["used"]:  # changed since: not ours now
+                return dict(snap, token=None, replay=True, used=False, stale=True)
+            return dict(snap, token=token, replay=True, used=False)
         before = _label_state(db, clip_id)
         if before is None:
             return None
         if rev is not None and _rev(db, clip_id) != rev:
             return dict(_snapshot(db, clip_id, label_filter), token=None, replay=False, used=False, stale=True)
-        _set_label(db, clip_id, label)
+        _set_label(db, clip_id, label, req=token)
         db.execute("INSERT INTO label_undo (token, clip_id, before, after, created, rev, used) "
                    "VALUES (?, ?, ?, ?, ?, ?, 0)",
                    (token, clip_id, json.dumps(before), json.dumps(_label_state(db, clip_id)), now,
@@ -406,16 +427,20 @@ def set_label_undoable(clip_id, label, now=None):
 def check(clip_id, req, label_filter="", rev=None):
     """Did the page's label request ``req`` reach the clip? For a reply that never came.
 
-    A dict: ``applied`` and a :func:`_snapshot`, plus ``token`` when it
-    was applied; None if there is no such clip.
+    A dict: ``applied`` and a :func:`_snapshot`, plus ``token`` (its Undo)
+    when applied; None if there is no such clip.
 
-    "Not applied" is final. The request carried ``rev`` (the clip's
-    ``label_rev`` when it was pressed); if the clip is still at ``rev``,
-    this moves ``label_rev`` on (and changes nothing else) in the same
-    transaction, so the request, if it is still on its way, fails its
-    compare-and-set when it arrives. If the clip is past ``rev`` already,
-    the request can't land anyway. Without ``rev`` the answer is only
-    "not yet" (``final`` False).
+    ``applied`` means the clip's latest change is this request's (its
+    ``label_req``), never inferred from the revision. Otherwise the answer
+    is "not this request's result", final: if the request was applied and
+    something changed the clip since, it can't apply again (its id is
+    spent). If it hasn't arrived and the clip is still at ``rev`` (its
+    ``label_rev`` when pressed), this moves ``label_rev`` on (and changes
+    nothing else) in the same transaction, so the request fails its
+    compare-and-set if it arrives later; past ``rev`` it can't land anyway.
+    Without ``rev`` an unseen request may still land (``final`` False).
+    ``bumped`` says this check moved the revision on: then nothing else has
+    changed the clip since the press (it is as the page drew it).
     """
     ok = isinstance(req, str) and TOKEN.match(req)
     rev = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
@@ -424,18 +449,21 @@ def check(clip_id, req, label_filter="", rev=None):
         if _rev(db, clip_id) is None:
             return None
         done = ok and db.execute("SELECT clip_id, used FROM label_undo WHERE token = ?", (req,)).fetchone()
-        if done and done["clip_id"] == clip_id:
-            return dict(_snapshot(db, clip_id, label_filter), applied=True, token=req,
-                        used=bool(done["used"]), final=True)
-        if rev is not None and _rev(db, clip_id) == rev:
-            db.execute("UPDATE clips SET label_rev = COALESCE(label_rev, 0) + 1 WHERE id = ?", (clip_id,))
+        seen = bool(done and done["clip_id"] == clip_id)
+        if ok and _owner(db, clip_id) == req:
+            usable = seen and not done["used"]
+            return dict(_snapshot(db, clip_id, label_filter), applied=True, token=req if usable else None,
+                        used=False, final=True)
+        bumped = not seen and rev is not None and _rev(db, clip_id) == rev
+        if bumped:
+            db.execute("UPDATE clips SET " + _BUMP + " WHERE id = ?", (clip_id,))
         return dict(_snapshot(db, clip_id, label_filter), applied=False, token=None, used=False,
-                    final=rev is not None)
+                    final=seen or rev is not None, bumped=bumped)
 
     return _write(write)
 
 
-def restore(token, label_filter="", now=None, clip_id=None):
+def restore(token, label_filter="", now=None, clip_id=None, req=None):
     """Undo the label behind ``token``: a dict with ``result`` (:data:`RESTORED`,
     :data:`DELETED`, :data:`CHANGED` or :data:`EXPIRED`), ``clip_id`` (None if
     the token is unknown) and, unless expired, a :func:`_snapshot`.
@@ -446,7 +474,9 @@ def restore(token, label_filter="", now=None, clip_id=None):
     written. Undo is itself a change (``label_rev`` goes up), so an older
     token can't undo past it. A token works once. ``clip_id`` (the clip the page
     asked about) tells a clip that has since been deleted from an unknown token.
+    ``req`` (the page's id for this Undo) becomes the clip's ``label_req``.
     """
+    req = req if isinstance(req, str) and TOKEN.match(req) else None
     now = time.time() if now is None else now
     if not isinstance(token, str) or not TOKEN.match(token):
         return {"result": EXPIRED, "clip_id": None}
@@ -474,8 +504,8 @@ def restore(token, label_filter="", now=None, clip_id=None):
             return dict(_snapshot(db, clip_id, label_filter), result=CHANGED, clip_id=clip_id)
         before = json.loads(undo["before"])
         db.execute(f"UPDATE clips SET {', '.join(f'{k} = ?' for k in LABEL_FIELDS)}, "
-                   "label_rev = COALESCE(label_rev, 0) + 1 WHERE id = ?",
-                   (*(before[k] for k in LABEL_FIELDS), clip_id))
+                   "label_rev = COALESCE(label_rev, 0) + 1, label_req = ? WHERE id = ?",
+                   (*(before[k] for k in LABEL_FIELDS), req, clip_id))
         return dict(_snapshot(db, clip_id, label_filter), result=RESTORED, clip_id=clip_id)
 
     return _write(write)
@@ -508,8 +538,8 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
                     "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
                     "labelled_at = CASE WHEN label IS NULL AND ? IS NOT NULL THEN ? ELSE labelled_at END, "
                     "label_source = CASE WHEN label IS NULL AND ? IS NOT NULL THEN 'ai' ELSE label_source END, "
-                    "label = CASE WHEN label IS NULL THEN ? ELSE label END "
-                    "WHERE id = ?",
+                    "label = CASE WHEN label IS NULL THEN ? ELSE label END, " + _BUMP +
+                    " WHERE id = ?",
                     (int(bool(verdict["wake"])),
                      None if verdict.get("confidence") is None else float(verdict["confidence"]),
                      verdict["heard"],
@@ -533,7 +563,7 @@ def set_ai_error(clip_id, error, model):
         try:
             with db:
                 db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ?, "
-                           "ai_reason = NULL, ai_version = NULL WHERE id = ? AND label IS NULL",
+                           "ai_reason = NULL, ai_version = NULL, " + _BUMP + " WHERE id = ? AND label IS NULL",
                            (AI_ERROR, str(error)[:300], model, at, clip_id))
         finally:
             db.close()

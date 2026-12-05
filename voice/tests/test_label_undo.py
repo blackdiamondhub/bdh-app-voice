@@ -193,6 +193,56 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.assertFalse(dataset.check(PLAIN, REQ)["applied"])  # another clip's request
         self.assertEqual(dataset.label_undoable(NEEDS, "true", req=REQ)["row"]["label"], "false")  # replayed
 
+    def test_a_replay_after_someone_else_labelled_it_is_not_ours(self):
+        """The reviewer's repro: a press's reply is lost, another screen labels the clip, then
+        the press is replayed and checked. Ownership is the clip's stored request id, never
+        its revision: the replay and the check both say "not yours", with no Undo."""
+        rev = rev_of(NEEDS)
+        mine = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ, rev=rev)
+        self.assertEqual((mine["token"], dataset.get(NEEDS)["label_req"]), (REQ, REQ))
+        dataset.set_label(NEEDS, "false")  # another screen, no JS
+        self.assertIsNone(dataset.get(NEEDS)["label_req"])
+        again = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ, rev=rev)
+        self.assertEqual((again["stale"], again["token"], again["row"]["label"]), (True, None, "false"))
+        seen = dataset.check(NEEDS, REQ, dataset.AI_NEEDS_REVIEW, rev=rev)
+        self.assertEqual((seen["applied"], seen["final"], seen["token"]), (False, True, None))
+        self.assertEqual(seen["row"]["label"], "false")
+        self.assertEqual(self.restore(REQ), (dataset.CHANGED, NEEDS))
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        # The same with a JSON press from another tab (its own request id) in between.
+        mine = dataset.label_undoable(PLAIN, "true", req=REQ2, rev=rev_of(PLAIN))
+        other = "a" * 32
+        dataset.label_undoable(PLAIN, "true", req=other, rev=rev_of(PLAIN))  # same label, not ours
+        self.assertFalse(dataset.check(PLAIN, REQ2)["applied"])
+        self.assertIsNone(dataset.label_undoable(PLAIN, "true", req=REQ2)["token"])
+
+    def test_ai_writes_move_the_revision_and_the_owner_on(self):
+        """Every change to what a label press would see bumps the revision, AI ones too, and
+        leaves the clip owned by no request."""
+        writes = {
+            "an AI verdict": lambda c: dataset.set_ai_verdict(c, SURE_WAKE, ai_review.MODEL, "true",
+                                                               dataset.AI_APPLIED),
+            "an AI error": lambda c: dataset.set_ai_error(c, "boom", ai_review.MODEL),
+            "an AI clear (stale verdict)": lambda c: (raw("UPDATE clips SET ai_version = 0 WHERE id = ?", (c,)),
+                                                      reopen()),
+        }
+        for name, write in writes.items():
+            with self.subTest(name):
+                raw("UPDATE clips SET label = NULL, labelled_at = NULL, label_source = NULL, ai_error = NULL, "
+                    "ai_decision = ?, ai_version = NULL WHERE id = ?", (dataset.AI_NEEDS_REVIEW, PLAIN))
+                if name.startswith("an AI clear"):
+                    dataset.set_ai_verdict(PLAIN, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+                rev = rev_of(PLAIN)
+                dataset.label_undoable(PLAIN, None, req=REQ, rev=rev)  # owned by this press
+                rev += 1
+                write(PLAIN)
+                self.assertEqual(rev_of(PLAIN), rev + 1)
+                self.assertIsNone(dataset.get(PLAIN)["label_req"])
+                self.assertFalse(dataset.check(PLAIN, REQ)["applied"])
+                late = dataset.label_undoable(PLAIN, "false", req=REQ2, rev=rev)  # drawn before the AI wrote
+                self.assertEqual((late["stale"], late["token"]), (True, None))
+                raw("DELETE FROM label_undo")
+
     def _late(self, label, req, rev):
         """A label request on its way: started, and held before its transaction (the caller
         holds the write lock). Returns (thread, result dict)."""
@@ -464,6 +514,25 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertEqual(self.check(GONE, REQ).json()["error"], "deleted")
         self.assertEqual(self.restore(REQ, clip_id=NEEDS).status_code, 200)
 
+    def test_check_says_saved_when_its_undo_has_gone(self):
+        """The press saved and is still the clip's latest change, but its Undo record has gone
+        (pruned after 10 minutes): "saved", final, with no Undo (never "may not have saved")."""
+        self.label(NEEDS, "true", req=REQ)
+        raw("DELETE FROM label_undo")
+        d = self.check(NEEDS, REQ, rev=0).json()
+        self.assertEqual((d["applied"], d["final"], d.get("token")), (True, True, None))
+        self.assertIn('data-key="true"', d["row_html"])
+
+    def test_check_tells_the_page_when_it_stopped_the_press_itself(self):
+        """``bumped``: only this check moved the revision (the clip is as drawn: "try again"); a
+        check that finds another change says "changed elsewhere" instead."""
+        rev = rev_of(NEEDS)
+        d = self.check(NEEDS, REQ, rev=rev).json()
+        self.assertEqual((d["applied"], d["final"], d["bumped"]), (False, True, True))
+        self.label(NEEDS, "false", req=REQ2, rev=rev + 1)
+        d = self.check(NEEDS, "1" * 32, rev=rev + 1).json()  # a press drawn before REQ2 landed
+        self.assertEqual((d["applied"], d["final"], d["bumped"]), (False, True, False))
+
     def test_a_label_that_arrives_after_check_said_no_changes_nothing(self):
         rev = rev_of(NEEDS)
         seen = self.check(NEEDS, REQ, rev=rev).json()
@@ -488,6 +557,42 @@ class LabelJsonTests(_DataDir, TestCase):
         resp = self.label(NEEDS, "unset", rev=False)
         self.assertEqual((resp.status_code, resp.json()["error"]), (409, "stale"))
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
+
+    def test_a_lost_reply_then_a_foreign_label_is_not_reported_as_ours(self):
+        """The reviewer's repro over HTTP: True's reply is lost; another screen labels False;
+        the page's replay and its status check both answer with the clip as it is (False),
+        and neither offers an Undo."""
+        rev = rev_of(NEEDS)
+        self.assertEqual(self.label(NEEDS, "true", req=REQ, rev=rev).status_code, 200)  # reply lost
+        self.client.post(reverse("voice_dataset_label", args=(NEEDS,)),
+                         {"label": "false", "filter": "", "rev": rev + 1})  # another screen, no JS
+        resp = self.label(NEEDS, "true", req=REQ, rev=rev)  # the replay
+        self.assertEqual((resp.status_code, resp.json()["error"], resp.json().get("token")), (409, "stale", None))
+        self.assertIn('data-key="false"', resp.json()["row_html"])
+        d = self.check(NEEDS, REQ, rev=rev).json()
+        self.assertEqual((d["applied"], d["final"], d.get("token")), (False, True, None))
+        self.assertIn('data-key="false"', d["row_html"])
+        self.assertEqual(self.restore(REQ, clip_id=NEEDS).status_code, 409)
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+
+    def test_a_press_queued_behind_its_undo_fails_if_the_ai_wrote_in_between(self):
+        """The reviewer's repro: label, Undo (held), the next press queued; the Undo returns its
+        revision; then an AI verdict lands before the queued press is sent. The press goes on
+        the Undo's revision, so it is refused (409) and the AI's write stands."""
+        token = self.label(PLAIN, "true", flt="", req=REQ).json()["token"]
+        undone = self.client.post(reverse("voice_dataset_restore_json"),
+                                  {"token": token, "filter": "", "id": PLAIN, "req": REQ2}).json()
+        self.assertEqual(undone["rev"], rev_of(PLAIN))
+        self.assertEqual(dataset.get(PLAIN)["label_req"], REQ2)  # the Undo's own write
+        dataset.set_ai_verdict(PLAIN, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        self.assertEqual(rev_of(PLAIN), undone["rev"] + 1)
+        resp = self.label(PLAIN, "false", flt="", rev=undone["rev"])  # the queued press
+        self.assertEqual((resp.status_code, resp.json()["error"]), (409, "stale"))
+        self.assertEqual((dataset.get(PLAIN)["label"], dataset.get(PLAIN)["label_source"]), ("true", "ai"))
+        # With nothing in between, the queued press works on the Undo's revision.
+        token = self.label(NEEDS, "true", req="1" * 32).json()["token"]
+        undone = self.restore(token, clip_id=NEEDS).json()
+        self.assertEqual(self.label(NEEDS, "false", rev=undone["rev"]).status_code, 200)
 
     def test_undo(self):
         before = state(NEEDS)
@@ -575,19 +680,55 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertTrue(resp["Location"].endswith(f"?label=true&after={PLAIN}#c-{NEEDS}"), resp["Location"])
 
     def test_without_js_a_form_from_before_a_change_is_refused_and_says_so(self):
+        """Still listed (All): the redirect lands on the row, which says what happened."""
         url = reverse("voice_dataset_label", args=(NEEDS,))
         old = rev_of(NEEDS)
-        self.label(NEEDS, "false")  # another screen
-        resp = self.client.post(url, {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN,
-                                      "rev": old})
+        self.label(NEEDS, "false", flt="")  # another screen
+        resp = self.client.post(url, {"label": "true", "filter": "", "next": PLAIN, "rev": old})
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
-        self.assertTrue(resp["Location"].endswith(f"?label=needs_review&stale={NEEDS}#c-{NEEDS}"), resp["Location"])
-        body = self.client.get(reverse("voice_dataset") + f"?stale={NEEDS}").content.decode()
+        self.assertTrue(resp["Location"].endswith(f"#c-{NEEDS}"), resp["Location"])
+        self.assertNotIn("stale=", resp["Location"])
+        body = self.client.get(resp["Location"]).content.decode()  # the redirect, followed
         row = body.split(f'id="c-{NEEDS}"')[1].split("</tr>")[0]
-        self.assertIn("Not saved: this clip changed first. It's labelled False wake now.", row)
+        self.assertIn("Not saved: it was changed elsewhere. It's labelled False wake now.", row)
         self.assertIn(f'name="rev" value="{rev_of(NEEDS)}"', row)  # pressing again works
+        self.assertNotIn('id="vd-stale"', body)  # the row says it; no banner as well
+        again = self.client.get(resp["Location"]).content.decode()  # a flash: once
+        row = again.split(f'id="c-{NEEDS}"')[1].split("</tr>")[0]
+        self.assertNotIn("changed elsewhere", row)
         self.assertEqual(self.client.post(url, {"label": "unset"}).status_code, 302)  # no rev: refused too
         self.assertEqual(dataset.get(NEEDS)["label"], "false")
+
+    def test_without_js_a_refused_form_says_so_when_the_clip_left_the_filter(self):
+        """The reviewer's repro: the default filter (Needs you), another screen labels the clip
+        False, then this page's form posts True. The clip is no longer listed, so the message
+        rides the redirect as a flash and shows as a banner."""
+        url = reverse("voice_dataset_label", args=(NEEDS,))
+        old = rev_of(NEEDS)
+        self.label(NEEDS, "false")  # another screen; out of Needs you
+        resp = self.client.post(url, {"label": "true", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN,
+                                      "rev": old}, follow=True)
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        self.assertEqual(len(resp.redirect_chain), 1)
+        where, status = resp.redirect_chain[0]
+        self.assertEqual(status, 302)
+        self.assertTrue(where.endswith("?label=needs_review#vd-stale"), where)
+        body = resp.content.decode()
+        self.assertNotIn(f'id="c-{NEEDS}"', body)
+        self.assertRegex(body, r'<div [^>]*id="vd-stale" role="alert"')
+        banner = body.split('id="vd-stale"')[1].split("</div>")[0]
+        self.assertIn("<b>7:20 PM clip:</b> Not saved: it was changed elsewhere. It&#x27;s labelled False wake now.",
+                      banner)
+        self.assertNotIn('id="vd-stale"', self.client.get(where).content.decode())  # shown once
+
+    def test_without_js_a_form_refused_but_already_what_was_pressed_says_nothing(self):
+        url = reverse("voice_dataset_label", args=(NEEDS,))
+        old = rev_of(NEEDS)
+        self.label(NEEDS, "false")  # another screen, the same label
+        resp = self.client.post(url, {"label": "false", "filter": dataset.AI_NEEDS_REVIEW, "next": PLAIN,
+                                      "rev": old}, follow=True)
+        self.assertTrue(resp.redirect_chain[0][0].endswith(f"?label=needs_review#c-{PLAIN}"), resp.redirect_chain)
+        self.assertNotIn('id="vd-stale"', resp.content.decode())
 
     def test_page_markup(self):
         body = self.client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
@@ -703,8 +844,8 @@ class LabelJsonTests(_DataDir, TestCase):
             for _ in range(2):  # the click, then the page's reload of the same URL
                 body = self.client.get(page + "?" + newer).content.decode()
                 self.assertEqual(rows(body), [])
-                self.assertIn('<span class="vd-gone"><b>Nothing newer here.</b> The clips newer than this page '
-                              'have left this list. <a href="?label=needs_review">Show newest</a></span>', body)
+                self.assertIn('<span class="vd-gone"><b>Nothing newer.</b> The newer clips have left this list. '
+                              '<a href="?label=needs_review">Show newest</a></span>', body)
                 self.assertIn('<span class="vd-none" hidden>', body)  # not "Nothing needs you"
                 self.assertIn('<span class="vd-more" hidden>', body)
             top = self.client.get(page + "?label=needs_review").content.decode()
