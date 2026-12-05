@@ -285,7 +285,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
 
 <div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}">
     <div class="txt">
-        <b>Review with AI</b> ·
+        <b>Review with AI</b>&nbsp;·
         <span id="vd-ai-state">{% if ai.running %}Reviewing… {{ ai.done|default:0 }} of {{ ai.total|default:0 }}{% elif ai.pending %}{{ ai.pending }} unlabelled clip{{ ai.pending|pluralize }} not reviewed yet{% else %}nothing to review{% endif %}</span>
         {% if ai_result %}<small class="vd-no">{{ ai_result }}</small>{% endif %}
         {% if ai.started_at %}<small id="vd-ai-last">{% if ai.running %}So far{% else %}Last run{% endif %}: {{ ai.applied|default:0 }} labelled by AI, {{ ai.needs_review|default:0 }} need you, {{ ai.errors|default:0 }} error{{ ai.errors|pluralize }}{% if ai.last_error %} ({{ ai.last_error }}){% endif %}</small>{% endif %}
