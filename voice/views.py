@@ -330,6 +330,8 @@ def dataset_page(request):
     stale_note = None
     for row in items:
         row["stale"] = row["id"] == stale
+        # The AI set what was pressed first: the row says so, and its Confirm makes it a person's.
+        row["ai_first"] = row["stale"] and row.get("label_source") == "ai" and row.get("label") == pressed
     if stale and not any(row["stale"] for row in items):
         gone = dataset.get(stale)
         if gone is not None:

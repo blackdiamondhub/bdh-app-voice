@@ -759,7 +759,9 @@ class LabelJsonTests(_DataDir, TestCase):
                 html = resp.json()["row_html"]
                 self.assertIn('data-key="true" data-src="ai"', html)
                 self.assertIn('data-now="It\'s labelled True wake by the AI now"', html)
-                self.assertIn('name="label" value="true"', html)  # the confirm button
+                self.assertIn('aria-label="Confirm True wake"><svg', html)  # the confirm button
+                self.assertIn("<span>Confirm</span>", html)
+                self.assertIn('aria-label="Mark the', html)  # False wake is unchanged
                 self.assertIn(f'name="rev" value="{rev_of(clip_id)}"', html)
                 resp = self.label(clip_id, "true", flt=flt)  # pressed again, on the new revision
                 self.assertEqual(resp.status_code, 200)
@@ -777,8 +779,8 @@ class LabelJsonTests(_DataDir, TestCase):
         resp = self.client.post(url, {"label": "true", "filter": "", "rev": old}, follow=True)
         self.assertTrue(resp.redirect_chain[0][0].endswith(f"#c-{PLAIN}"), resp.redirect_chain)
         row = resp.content.decode().split(f'id="c-{PLAIN}"')[1].split("</tr>")[0]
-        self.assertIn("Not saved: it was changed elsewhere. It's labelled True wake by the AI now.", row)
-        self.assertIn('name="label" value="true"', row)
+        self.assertIn("Not saved: the AI labelled it True wake first. Tap Confirm to make it yours.", row)
+        self.assertIn('value="true" aria-label="Confirm True wake"', row)
         self.assertIn(f'name="rev" value="{rev_of(PLAIN)}"', row)
         self.assertEqual(dataset.get(PLAIN)["label_source"], "ai")
         # Unlabelled: out of the list, so the banner.

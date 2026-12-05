@@ -84,6 +84,9 @@ def fixture_clips():
     dataset.set_ai_verdict(LABELLED, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
 
 
+AI_FIRST = "Not saved: the AI labelled it True wake first. Tap Confirm to make it yours."
+
+
 def state(clip_id):
     row = dataset.get(clip_id)
     return {k: row[k] for k in dataset.LABEL_FIELDS}
@@ -792,25 +795,29 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                    "refused", timeout=10)
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "ai"))
         self.assertNotEqual(self.snack_text(), "7:20 PM clip → False wake")
+        self.assertTrue(self.busy())  # an open conflict: settled by Dismiss
+        self.driver.find_element("css selector", f"#c-{FIRST} .vd-dismiss").click()
         self.until(lambda d: not self.busy(), "idle", timeout=10)
 
     def test_a_matching_ai_label_is_not_a_saved_human_label(self):
         """The reviewer's repro: Unlabelled, the AI applies True while the page is open, then True
         is pressed on the old row. It is refused and said (not silent); the row stays, redrawn
-        with a True wake button on the new revision; pressing it saves a human label, which a
+        with a Confirm button on the new revision; pressing it saves a human label, which a
         later stale-verdict migration doesn't clear."""
         from voice.tests.test_ai_review import raw, reopen
         self.open("unlabelled")
         dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
         self.click(FIRST, "true")
-        self.until(lambda d: self.err(FIRST) == "Not saved: it was changed elsewhere. It's labelled True wake by the AI now.",
+        self.until(lambda d: self.err(FIRST) == AI_FIRST,
                    "refused, and said", timeout=10)
         self.assertEqual(dataset.get(FIRST)["label_source"], "ai")
         self.assertIsNone(self.snack_text())
-        self.until(lambda d: not self.busy(), "idle", timeout=10)
+        self.until(lambda d: not self.js("return document.querySelector('#c-' + arguments[0]).classList"
+                                         ".contains('busy')", FIRST), "the press settled", timeout=10)
+        self.assertTrue(self.busy())  # an open conflict holds the AI reload
         self.assertTrue(self.shown(FIRST))  # it stays, so it can be confirmed
         self.assertEqual(self.js("return document.querySelector('#c-' + arguments[0]).dataset.src", FIRST), "ai")
-        self.click(FIRST, "true")  # the redrawn row's True wake, on the new revision
+        self.click(FIRST, "true")  # the redrawn row's Confirm, on the new revision
         self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "saved this time")
         self.until(lambda d: not self.shown(FIRST), "it leaves Unlabelled")
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
@@ -819,6 +826,54 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         dataset.counts()
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
         self.until(lambda d: not self.busy(), "idle", timeout=15)
+
+    def test_the_ai_reload_waits_for_a_conflict_to_be_settled(self):
+        """The reviewer's repro: Unlabelled while Review with AI runs. True is pressed on two rows
+        (held at the server); the AI labels both True and its run ends, so the poll is waiting to
+        reload when the 409s come back. Both rows stay with their reason and Confirm; the reload
+        waits until one is confirmed (a human label) and the other dismissed, and the Undo bar
+        has gone."""
+        run = {"running": True}
+
+        def status():
+            return {"running": run["running"], "done": 1, "total": 4, "pending": 3, "started_at": 1764900000,
+                    "finished_at": None, "applied": 0, "needs_review": 1, "errors": 0, "last_error": None}
+        p = patch.object(ai_review, "status", side_effect=status)
+        p.start()
+        self.addCleanup(p.stop)
+        self.open("unlabelled")
+        self.js("window.vdMark = 1")
+        self.gate.hold()
+        self.click(FIRST, "true")
+        self.click(SECOND, "true")
+        self.until(lambda d: self.gate.calls == 1, "the first press reaches the server")
+        for clip_id in (FIRST, SECOND):
+            dataset.set_ai_verdict(clip_id, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        run["running"] = False
+        time.sleep(4)  # the poll (every 3 s) has seen the run end and is waiting to reload
+        self.gate.open()
+        for clip_id in (FIRST, SECOND):
+            self.until(lambda d: self.err(clip_id) == AI_FIRST, "refused, and said why", timeout=10)
+        self.until(lambda d: self.gate.calls == 2, "both sent")
+        time.sleep(3)  # well past the reload's 1 s retry
+        self.assertEqual(self.js("return window.vdMark"), 1)  # no reload: two conflicts are open
+        for clip_id in (FIRST, SECOND):
+            self.assertTrue(self.shown(clip_id))
+            confirm = self.driver.find_element("css selector", f"#c-{clip_id} .vd-b-true")
+            self.assertEqual((confirm.text, confirm.get_attribute("aria-label")), ("Confirm", "Confirm True wake"))
+        self.click(FIRST, "true")  # Confirm
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "saved this time")
+        self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
+        self.until(lambda d: not self.shown(FIRST), "it leaves Unlabelled")
+        self.driver.find_element("css selector", f"#c-{SECOND} .vd-dismiss").click()
+        self.assertEqual(self.err(SECOND), "")
+        self.assertTrue(self.js("return document.activeElement === document.querySelector("
+                                "'#c-' + arguments[0] + ' .vd-b-true')", SECOND))
+        self.assertEqual(self.js("return window.vdMark"), 1)  # the Undo bar is still open
+        self.assertEqual(dataset.get(SECOND)["label_source"], "ai")  # dismissed, not confirmed
+        self.until(lambda d: self.safe_js("return document.readyState === 'complete' && !window.vdMark"),
+                   "the AI-review reload, once both are settled", timeout=25)
+        self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
 
     def test_keyboard_only(self):
         """Label with Enter, Undo with Ctrl+Z, dismiss with Esc; focus lands somewhere sensible."""
@@ -1137,6 +1192,16 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.settled()
             self.shot(f"{size}-6d-may-not-have-saved")
             self.driver.execute_cdp_cmd("Page.removeScriptToEvaluateOnNewDocument", {"identifier": lose["identifier"]})
+            # The AI labelled it True first: refused with why, Confirm and Dismiss under it.
+            needs_you()
+            self.open("unlabelled")
+            dataset.set_ai_verdict(SECOND, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+            self.click(SECOND, "true")
+            self.until(lambda d: self.err(SECOND) == AI_FIRST, "the AI got there first", timeout=10)
+            self.settled()
+            self.shot(f"{size}-6e-ai-first")
+            self.driver.find_element("css selector", f"#c-{SECOND} .vd-dismiss").click()
+            self.until(lambda d: not self.busy(), "idle", timeout=15)
             # Every clip newer than this page left the list: Newer stays empty and offers the newest.
             needs_you()
             with patch.object(views, "PAGE_SIZE", 1):

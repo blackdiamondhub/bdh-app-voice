@@ -91,6 +91,10 @@
     .vd-err a { color: inherit; text-decoration: underline; }
     .vd-err { scroll-margin: 80px 0 16px; }
     .vd-row.err .vd-err, .vd-row.gone-clip .vd-err { display: block; }
+    /* A conflict the user settles: Dismiss under its message (48 px target). */
+    .vd-dismiss { display: none; }
+    .vd-row.conflict .vd-dismiss { display: inline-flex; align-items: center; min-height: 48px; padding: 0 16px; margin-top: 8px; font-size: 14px; font-weight: 600; border: 1px solid var(--line); color: var(--fg); }
+    .vd-row.conflict.stamp .vd-dismiss { visibility: hidden; }
     .vd-row.err td:first-child { box-shadow: inset 3px 0 0 var(--red); }
     .vd-row.gone-clip td { opacity: .5; }
     .vd-row.gone-clip .vd-err { color: var(--mut); }
@@ -198,6 +202,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-acts .vd-b { flex: 1 1 0; min-width: 0; min-height: 52px; padding: 0 8px; }
     .vd-acts.three { grid-template-columns: 1fr 1fr; }
         .vd-err { order: 9; flex: 1 1 100%; margin-top: 0; }
+        .vd-row.conflict .vd-dismiss { order: 10; margin-top: 0; }
         .vd-heard, .vd-reason { max-width: none; }
         .vd-row.err td:first-child { box-shadow: none; }
         .vd-row.err { box-shadow: inset 3px 0 0 var(--red); }
@@ -363,7 +368,8 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
 
         // The AI-review poll reloads the page when a run ends; it waits while this is true.
         window.voiceDatasetBusy = function () {
-            return inflight || queue.length > 0 || pending > 0 || moving > 0 || snack.open;
+            return inflight || queue.length > 0 || pending > 0 || moving > 0 || snack.open ||
+                !!(list && list.querySelector('tr.vd-row.conflict:not([hidden])'));
         };
 
         function csrf(form) {
@@ -854,7 +860,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             var rev = same ? row.vdReq.rev : (row.getAttribute('data-rev') || '0');
             row.vdReq = {value: value, id: req, rev: rev};
             row.vdPending = true;
-            row.classList.remove('err');
+            row.classList.remove('err', 'conflict');
             markErrors();
             row.classList.add('busy');
             btn.classList.add('pressed');
@@ -889,6 +895,13 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 buttons = fresh.querySelectorAll('.vd-acts button');
                 btn = fresh.querySelector('.vd-acts button[value="' + value + '"]') || buttons[0] || btn;
                 if (hadFocus && ours) focusRow(fresh);
+            }
+            // A press refused because the clip changed first (elsewhere, or the AI), left on the page
+            // for the user to settle (press again, Confirm or Dismiss): the page counts as busy until
+            // then, so the AI-review reload can't wipe it.
+            function conflict(text) {
+                fail(text);
+                row.classList.add('conflict');
             }
             function fail(text, reload) {
                 idle();
@@ -980,18 +993,21 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                     if (d.bumped && d.stays) {
                         // The status check stopped the press, and nothing else changed the clip.
                         fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
+                    } else if (row.getAttribute('data-key') === value && value !== 'unset' &&
+                               row.getAttribute('data-src') === 'ai') {
+                        // The AI set what was pressed first: its Confirm makes it a person's label.
+                        conflict('Not saved: the AI labelled it ' + STATES[value] + ' first. Tap Confirm to make it yours.');
                     } else if (row.getAttribute('data-key') === value &&
                                (value === 'unset' || row.getAttribute('data-src') !== 'ai')) {
                         // Changed elsewhere, but to what was pressed (by a person): no "Not saved",
-                        // and no Undo. The same label from the AI isn't a human label: that falls
-                        // through, and the row stays with its buttons so it can be confirmed.
+                        // and no Undo.
                         announce((d.name || row.getAttribute('data-name')) + ' is ' +
                                  (value === 'unset' ? 'unlabelled' : 'labelled ' + STATES[value]) + '.');
                         if (!d.stays && row.isConnected) { pending++; leave(row, hadFocus, function () { pending--; changed(); }); }
                     } else if (!d.stays && row.getAttribute('data-key') !== value) {
                         changedElsewhere(row, d, hadFocus);
                     } else {
-                        fail('Not saved: it was changed elsewhere. ' + row.getAttribute('data-now') + '.');
+                        conflict('Not saved: it was changed elsewhere. ' + row.getAttribute('data-now') + '.');
                     }
                 } else {
                     row.vdReq = null;
@@ -1091,6 +1107,17 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
 
         if (list) {
             list.addEventListener('click', function (e) {
+                var dismiss = e.target.closest && e.target.closest('.vd-dismiss');
+                if (dismiss) {  // a settled conflict: the message goes, the buttons stay
+                    var r = dismiss.closest('tr.vd-row');
+                    r.classList.remove('err', 'conflict');
+                    r.querySelector('.vd-err').textContent = '';
+                    markErrors();
+                    var first = r.querySelector('.vd-acts button');
+                    if (first) first.focus({preventScroll: true});
+                    changed();
+                    return;
+                }
                 var btn = e.target.closest && e.target.closest('.vd-acts button');
                 if (!btn) return;
                 e.preventDefault();
