@@ -3,15 +3,17 @@
 Set ``VD_SHOTS`` to a directory to also save the screenshots bdh-ux reviews
 (kiosk 1920x1080 and phone 390x844), from fixture clips only.
 """
+import itertools
 import os
 import pathlib
 import threading
 import time
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
-from django.test import tag
+from django.test import override_settings, tag
 from django.urls import reverse
 
 from voice import ai_review, dataset, views
@@ -19,6 +21,10 @@ from voice.tests.test_ai_review import SURE_WAKE
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
 SHOTS = os.environ.get("VD_SHOTS")
+# Each test signs in under its own session cookie name, so nothing left over from an earlier test
+# (a request or reply from its page, still in flight while the database is flushed) can read,
+# replace or delete this test's sign-in.
+_COOKIE_NAMES = (f"vd_session_{n}" for n in itertools.count(1))
 NO_WORDS = {"wake": False, "confidence": None, "heard": "", "intelligible": False}
 CLOSE = {"wake": False, "confidence": 0.62, "heard": "Hey Jennifer, turn it up.", "intelligible": True}
 NOW = "2026-12-05T05:00:00+00:00"  # Dec 4, 9 PM Pacific
@@ -165,6 +171,13 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         super().setUp()
         from selenium.webdriver.support.ui import WebDriverWait
 
+        cookie_name = override_settings(SESSION_COOKIE_NAME=next(_COOKIE_NAMES))
+        cookie_name.enable()
+        self.addCleanup(cookie_name.disable)
+        # Cleanups run before the database flush: leave the page first, so its timers, polls and
+        # sockets stop while its session still exists (and can't send requests that find none).
+        self.addCleanup(self.leave_page)
+        self.expect_signed_in = False
         hub_zone(self, "America/Los_Angeles", now=NOW)
         fixture_clips()
         self.gate = Gate(dataset.label_undoable)  # label requests
@@ -184,7 +197,15 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
 
     # --- helpers -------------------------------------------------------------------------
 
+    def leave_page(self):
+        try:
+            self.driver.get("about:blank")
+        except Exception:  # noqa: BLE001 - a broken browser fails the next test's sign-in instead
+            pass
+
     def sign_in(self):
+        """Sign the browser in as the admin, without loading any page (a page load here would
+        start requests that race the cookie being set)."""
         from django.middleware.csrf import CSRF_SESSION_KEY, _get_new_csrf_string
 
         admin = User.objects.filter(username="admin").first() or User.objects.create_user(
@@ -196,10 +217,31 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         session = self.client.session
         session[CSRF_SESSION_KEY] = _get_new_csrf_string()
         session.save()
-        d = self.driver
-        d.get(self.live_server_url + "/static/hub/alerts.css")  # any page on the host, for the cookie
-        d.delete_all_cookies()
-        d.add_cookie({"name": "sessionid", "value": self.client.cookies["sessionid"].value, "path": "/"})
+        name = settings.SESSION_COOKIE_NAME
+        self.driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        done = self.driver.execute_cdp_cmd("Network.setCookie", {
+            "name": name, "value": self.client.cookies[name].value, "url": self.live_server_url + "/",
+            "path": "/", "httpOnly": True, "sameSite": "Lax"})
+        self.assertTrue(done.get("success", True), f"the browser refused the sign-in cookie: {done}")
+        self.expect_signed_in = True
+        self.assertTrue(self.has_session_cookie(), "the sign-in cookie isn't in the browser")
+
+    def sign_out(self):
+        """Sign the browser out, as an expired session would."""
+        self.driver.execute_cdp_cmd("Network.deleteCookies", {
+            "name": settings.SESSION_COOKIE_NAME, "url": self.live_server_url + "/"})
+        self.expect_signed_in = False
+        self.assertFalse(self.has_session_cookie(), "still signed in")
+
+    def has_session_cookie(self):
+        cookies = self.driver.execute_cdp_cmd("Network.getCookies", {"urls": [self.live_server_url + "/"]})
+        return any(c["name"] == settings.SESSION_COOKIE_NAME for c in cookies.get("cookies", []))
+
+    def check_signed_in(self, when):
+        """Fails at once, and says so, if the browser lost its sign-in: otherwise the symptom is a
+        "Signed out" message or a 403 a long way from the cause."""
+        if self.expect_signed_in and not self.has_session_cookie():
+            raise AssertionError(f"the browser lost its sign-in cookie {when}")
 
     def viewport(self, width, height):
         self.driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
@@ -212,6 +254,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
     def open(self, label="needs_review"):
         self.driver.get(self.live_server_url + reverse("voice_dataset") + (f"?label={label}" if label else ""))
         self.loaded()
+        self.check_signed_in("while loading the page")
         self.until(lambda d: d.execute_script("return !!document.getElementById('vd-filters')"),
                    f"the clips page (at {self.driver.current_url}, titled {self.driver.title!r})")
         # Phones show the settings menu first; start at the clip list, as someone reviewing would.
@@ -225,15 +268,20 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         return self.driver.execute_script(script, *args)
 
     def until(self, cond, what, timeout=None):
-        from selenium.common.exceptions import TimeoutException
+        from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
         from selenium.webdriver.support.ui import WebDriverWait
 
+        # A row is redrawn (replaced) when its state changes, so an element found a moment ago can
+        # be gone; that is "not yet", not an error.
+        wait = WebDriverWait(self.driver, timeout or self.wait._timeout,
+                             ignored_exceptions=(StaleElementReferenceException,))
         try:
-            return (WebDriverWait(self.driver, timeout) if timeout else self.wait).until(cond)
+            return wait.until(cond)
         except TimeoutException:
             d = self.driver
             logs = [e["message"] for e in d.get_log("browser")]
-            raise AssertionError(f"timed out waiting for {what}; console: {logs}\n"
+            signed_in = "present" if self.has_session_cookie() else "MISSING"
+            raise AssertionError(f"timed out waiting for {what}; sign-in cookie {signed_in}; console: {logs}\n"
                                  f"{d.find_element('tag name', 'body').text[:2000]}\n"
                                  f"(timed out waiting for {what})") from None
 
@@ -265,6 +313,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                        "function (r) { return !r.hidden; }).map(function (r) { return r.dataset.id; });")
 
     def click(self, clip_id, value):
+        self.check_signed_in(f"before pressing {value} on {clip_id}")
         self.driver.find_element("css selector", f"#c-{clip_id} .vd-b-{value}").click()
 
     def chip(self, key):
@@ -403,7 +452,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.assertEqual(self.chip("needs_review"), "2")
         self.until(lambda d: not self.busy(), "not left busy by the missing row")
         # Signed out: its own message with a Reload link, and nothing written.
-        self.driver.delete_cookie("sessionid")
+        self.sign_out()
         self.click(SECOND, "true")
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
         self.until(lambda d: err.text == "Signed out. Reload the page and sign in. Reload", "signed out")
@@ -431,7 +480,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.js(SC + "var r = document.querySelector('#c-' + arguments[0] + ' .vd-acts').getBoundingClientRect();"
                 "sc.scrollBy(0, r.bottom - innerHeight + 4);", THIRD)
         self.settled()
-        self.driver.delete_cookie("sessionid")
+        self.sign_out()
         self.click(THIRD, "true")
         self.until(lambda d: "Signed out" in self.err(THIRD), "signed out")
         self.settled()
@@ -1158,7 +1207,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.gate.fail = False
             self.settled()
             self.shot(f"{size}-6-error")
-            self.driver.delete_cookie("sessionid")
+            self.sign_out()
             self.click(SECOND, "false")
             self.until(lambda d: "Signed out" in self.err(SECOND), "signed out")
             self.settled()
