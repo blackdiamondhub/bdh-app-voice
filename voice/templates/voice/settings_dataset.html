@@ -146,6 +146,8 @@
     .vd-snack .vd-undo:focus-visible { outline: 2px solid var(--acc2); outline-offset: 2px; }
     .vd-snack.nobtn { padding: 6px 18px; }
     body.vd-snack-on .hub-scroll-hint { display: none !important; }
+/* A row's error (and its Reload link) never sits under the scroll hint. */
+body.vd-err-on .hub-scroll-hint { display: none !important; }
     @media (prefers-reduced-motion: reduce) {
         .vd-b, .vd-filters a, .vd-snack, .vd-tbl td, .vd-tbl tr.vd-row { transition: none; }
         .vd-filters a.pulse { animation: none; }
@@ -317,7 +319,7 @@
         var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         var mac = /Mac|iP(hone|ad|od)/.test(navigator.platform || '');
         var STAMP_MS = 500, OUT_MS = 200, COLLAPSE_MS = 250, SLOW_MS = 250, SNACK_MS = 6000;
-        var TIMEOUT_MS = window.vdTestTimeoutMs || 8000;
+        var TIMEOUT_MS = 8000;
         var ICONS = {
             'true': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
             'false': '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>',
@@ -382,12 +384,19 @@
                 clearTimeout(timer);
                 res.k = kind(res);
                 if (res.k !== 'forbidden' || res.d) return res;
-                // A 403 that isn't the app's (the CSRF check): signed out, or a stale page?
-                return fetch(whoUrl, {credentials: 'same-origin', cache: 'no-store'}).then(function (r) {
+                // A 403 that isn't the app's (the CSRF check): signed out, or a stale page? Asked
+                // with its own time limit: with no answer it stays 'forbidden' (the neutral message).
+                var pctl = window.AbortController ? new AbortController() : null, ptimer;
+                var late = new Promise(function (resolve) {
+                    ptimer = setTimeout(function () { if (pctl) pctl.abort(); resolve(res); }, TIMEOUT_MS);
+                });
+                var probe = fetch(whoUrl, {credentials: 'same-origin', cache: 'no-store',
+                                           signal: pctl ? pctl.signal : undefined}).then(function (r) {
                     var json = (r.headers.get('Content-Type') || '').indexOf('application/json') === 0;
                     if (!(r.ok && json && !r.redirected)) res.k = 'signed_out';
                     return res;
                 }, function () { return res; });
+                return Promise.race([probe, late]).then(function (x) { clearTimeout(ptimer); return x; });
             }, function () {
                 clearTimeout(timer);
                 return {k: 'unknown', status: 0, d: null};
@@ -578,7 +587,8 @@
 
         // --- the Undo bar -------------------------------------------------------------------
         var snack = {open: false, el: document.getElementById('vd-snack'), timer: null, deadline: null,
-                     until: 0, left: 0, hover: false, focus: false, busy: false, undo: null, target: null, returnTo: null};
+                     until: 0, left: 0, hover: false, focus: false, busy: false, undo: null, target: null, returnTo: null,
+                     later: null};
         snack.text = snack.el.querySelector('.t');
         snack.btn = snack.el.querySelector('.vd-undo');
         var pad = document.getElementById('vd-pad'), padHeld = false;
@@ -595,6 +605,7 @@
         function snackShow(html, undo, ms, target) {
             clearTimeout(snack.timer);
             clearTimeout(snack.deadline);
+            snack.busy = false;  // a new bar: its own Undo, if any, hasn't been pressed
             snack.undo = undo || null;
             snack.target = target || null;
             snack.text.innerHTML = html;
@@ -650,6 +661,9 @@
                 else focusRow(visibleRows()[0]);
             }
             snack.returnTo = null;
+            var later = snack.later;
+            snack.later = null;
+            if (later) { snackShow(later.html, null, later.ms); return; }
             releasePad();
             changed();
         }
@@ -734,20 +748,24 @@
                 var d = res.d || {};
                 if (d.counts) updateCounts(d.counts, d.seq, res.k === 'ok' ? d.dest : null);
                 var old = document.getElementById('c-' + u.id);
+                // A label saved while this Undo was on its way has put its own Undo in the bar: that
+                // newer action keeps the bar. This result is announced (a failure shows afterwards).
+                var owner = snack.undo === u;
+                if (!owner) focusAfter = false;
                 if (res.k === 'ok') {
                     var row = d.row_html ? rowFromHtml(d.row_html) : null;
                     var wasGone = !old || old.hidden;
+                    var back = 'Back in <b>' + esc(names[d.dest] || 'the list') + '</b>';
                     if (old && row && d.stays) {
+                        carryPress(old, row);
                         old.parentNode.replaceChild(row, old);
                         if (wasGone) { showEmpty(false); arrive(row); }
-                        snack.busy = false;
-                        snackShow('Back in <b>' + esc(names[d.dest] || 'the list') + '</b>', null, 2000, row);
+                        if (owner) snackShow(back, null, 2000, row);
                         if (focusAfter) focusRow(row);
-                        else if (row.getBoundingClientRect().top < 0) row.scrollIntoView({block: 'nearest'});
+                        else if (owner && row.getBoundingClientRect().top < 0) row.scrollIntoView({block: 'nearest'});
                     } else {
-                        if (old && !old.hidden && !old.classList.contains('leaving')) leave(old, focusAfter);
-                        snack.busy = false;
-                        snackShow('Back in <b>' + esc(names[d.dest] || 'the list') + '</b>', null, 2000);
+                        if (old && !old.hidden && !old.classList.contains('leaving') && !old.vdPending) leave(old, focusAfter);
+                        if (owner) snackShow(back, null, 2000);
                     }
                     announce('Undone. ' + u.name + ' is back in ' + (names[d.dest] || 'the list') + '.');
                 } else {
@@ -759,28 +777,64 @@
                         forbidden: 'Not undone. Reload the page and try again.',
                         unknown: 'Not sure it was undone. Reload the page to check.'
                     }[res.k] || 'Not undone; try again.';
-                    snack.busy = false;
-                    snackShow(esc(text), res.k === 'failed' ? u : null, 4000);
+                    if (owner) snackShow(esc(text), res.k === 'failed' ? u : null, 4000);
+                    else snack.later = {html: '<b>' + esc(u.name) + '</b>: ' + esc(text), ms: 4000};
                     announce(text);
                     if (focusAfter && res.k !== 'failed') focusRow(old && !old.hidden ? old : visibleRows()[0]);
                 }
-            }).then(function () { pending--; changed(); }, function () { snack.busy = false; pending--; changed(); });
+            }).then(function () { pending--; changed(); }, function () {
+                if (snack.undo === u) snack.busy = false;
+                pending--;
+                changed();
+            });
         }
 
         // --- labelling ----------------------------------------------------------------------
+        // A row being labelled can be redrawn before its reply comes (an Undo of an earlier label of
+        // the same clip, answered first): the new row shows the same press.
+        function carryPress(old, fresh) {
+            if (!old.vdPending) return;  // no press waiting for its reply
+            fresh.vdPending = true;
+            fresh.classList.add('busy');
+            fresh.vdReq = old.vdReq;
+            old.querySelectorAll('.vd-acts button').forEach(function (b) {
+                var nb = fresh.querySelector('.vd-acts button[value="' + b.value + '"]');
+                if (!nb) return;
+                nb.disabled = true;
+                ['pressed', 'slow'].forEach(function (c) { if (b.classList.contains(c)) nb.classList.add(c); });
+            });
+        }
+        function markErrors() {
+            document.body.classList.toggle('vd-err-on', !!(list && list.querySelector('tr.vd-row.err:not([hidden])')));
+        }
+
         function label(row, btn, viaKeyboard) {
-            var form = btn.form, value = btn.value, token = csrf(form);
+            var id = row.getAttribute('data-id'), value = btn.value, token = csrf(btn.form);
+            var form = btn.form, json = form.getAttribute('data-json'), check = form.getAttribute('data-check');
             var hadFocus = row.contains(document.activeElement) || document.activeElement === document.body;
             var buttons = form.querySelectorAll('button');
             // A retry of the same press reuses its request id, so it can't label twice.
             var req = (row.vdReq && row.vdReq.value === value) ? row.vdReq.id : newReq();
             row.vdReq = {value: value, id: req};
+            row.vdPending = true;
+            row.classList.remove('err');
+            markErrors();
             row.classList.add('busy');
             btn.classList.add('pressed');
             buttons.forEach(function (b) { b.disabled = true; });
             var slow = setTimeout(function () { btn.classList.add('slow'); }, SLOW_MS);
             pending++;
             changed();
+            // The row on the page for this clip now (it may have been redrawn meanwhile), or null.
+            function current() {
+                if (row.isConnected) return row;
+                var cur = document.getElementById('c-' + id);
+                if (!cur) return null;
+                row = cur;
+                btn = cur.querySelector('.vd-acts button[value="' + value + '"]') || btn;
+                buttons = cur.querySelectorAll('.vd-acts button');
+                return cur;
+            }
             function idle() {
                 clearTimeout(slow);
                 btn.classList.remove('pressed', 'slow');
@@ -799,18 +853,22 @@
                     err.appendChild(a);
                 }
                 row.classList.add('err');
+                markErrors();
                 announce(text);
                 if (hadFocus && row.isConnected) btn.focus({preventScroll: true});
-                // On a phone the buttons are often at the bottom edge, so the message lands below it.
-                var r = err.getBoundingClientRect();
-                if (r.bottom > window.innerHeight || r.top < 72) err.scrollIntoView({block: 'nearest'});
+                // On a phone the buttons are often at the bottom edge: bring the message (and its
+                // Reload link) up, clear of the bottom 64 px where the scroll hint sits.
+                var r = err.getBoundingClientRect(), room = window.innerHeight - 64;
+                if (r.bottom > room) scroller().scrollBy({top: Math.ceil(r.bottom - room), behavior: 'auto'});
+                else if (r.top < 72) err.scrollIntoView({block: 'nearest'});
             }
             var data = {label: value, filter: filter, req: req};
             enqueue(function () {
-                return post(form.getAttribute('data-json'), data, token).then(function (res) {
+                return post(json, data, token).then(function (res) {
                     if (res.k !== 'unknown') return res;
-                    // No clear answer: ask the server whether this press got through.
-                    return post(form.getAttribute('data-check'), {req: req, filter: filter}, token).then(function (c) {
+                    // No clear answer: ask the server whether this press got through. Its "no" is
+                    // final (the server fences the request off), so the press can't land later.
+                    return post(check, {req: req, filter: filter}, token).then(function (c) {
                         if (c.k === 'ok' && c.d && c.d.token) return c;
                         if (c.k === 'ok' && c.d && !c.d.applied) { c.k = 'not_applied'; return c; }
                         if (c.k === 'deleted' || c.k === 'signed_out' || c.k === 'forbidden') return c;
@@ -819,10 +877,20 @@
                 });
             }).then(function (res) {
                 var d = res.d || {};
-                if (!row.isConnected) {  // replaced meanwhile (an Undo redrew it)
-                    if (d.counts) updateCounts(d.counts, d.seq);
+                row.vdPending = false;
+                if (!current()) {  // the clip is no longer on this page
+                    if (d.counts) updateCounts(d.counts, d.seq, res.k === 'ok' ? d.dest : null);
+                    if (res.k === 'ok' && d.token) {  // saved all the same: offer its Undo
+                        var name = d.name || 'Clip';
+                        snackShow('<b>' + esc(name) + '</b> → ' + esc(d.label_name || STATES[value]),
+                                  {token: d.token, id: id, name: name, csrf: token, left: Promise.resolve(),
+                                   until: Date.now() + (d.undo_seconds || UNDO_SECONDS) * 1000 - 5000}, SNACK_MS);
+                        announce(name + ' labelled ' + (d.label_name || STATES[value]) + '.');
+                    }
+                    clearTimeout(slow);
                     return;
                 }
+                row.vdPending = false;
                 if (res.k === 'ok') {
                     clearTimeout(slow);
                     btn.classList.remove('slow');
@@ -835,7 +903,8 @@
                     row.querySelector('.vd-err').textContent = 'This clip was deleted to make room.';
                     updateCounts(d.counts, d.seq);
                     pending++;
-                    setTimeout(function () { leave(row, hadFocus, function () { pending--; changed(); }); }, 1500);
+                    var gone = row;
+                    setTimeout(function () { leave(gone, hadFocus, function () { pending--; changed(); }); }, 1500);
                 } else if (res.k === 'signed_out') {
                     fail('Signed out. Reload the page and sign in.', true);
                 } else if (res.k === 'forbidden') {

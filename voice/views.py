@@ -194,7 +194,13 @@ def _page(request):
 
 
 def _cursor(value):
-    """A clip id from ``?before=`` / ``?after=`` (it may have been deleted since), else ""."""
+    """A page boundary from ``?before=`` / ``?after=``: ``at|id`` (see
+    :func:`voice.dataset.cursor`), or a bare clip id from older links; else ""."""
+    return value if dataset.parse_cursor(value) else ""
+
+
+def _clip_id(value):
+    """A clip id (a form's ``id``, ``next``), else ""."""
     return value if isinstance(value, str) and dataset.CLIP_ID.match(value) else ""
 
 
@@ -255,26 +261,33 @@ def dataset_page(request):
     """The clips, newest first, a page at a time.
 
     Older and Newer are links by position (``?before=<last clip>``,
-    ``?after=<first clip>``): clips labelled out of the filter on this page,
-    or brought back by Undo, never make another clip skip a page.
+    ``?after=<first clip>``, each the clip's exact time and id): clips
+    labelled out of the filter on this page, or brought back by Undo, never
+    make another clip skip a page or show twice. Newer shows only clips newer
+    than its cursor, even when there are fewer than a page of them; when
+    there are none, the newest page. ``?page=N`` (older links) is answered
+    with a redirect to the same place as a cursor, so its forms keep it.
     """
     _admin_only(request)
     label = _filter(request.GET.get("label", ""))
     before, after = _cursor(request.GET.get("before")), _cursor(request.GET.get("after"))
+    if not (before or after) and _page(request) > 1:
+        prev = dataset.rows(label, 1, (_page(request) - 1) * PAGE_SIZE - 1)
+        return HttpResponseRedirect(reverse("voice_dataset") + (
+            _qs(label=label, before=dataset.cursor(prev[0])) if prev else (_qs(label=label) or "?")))
     tz = _tz()
     header = _header_zone(tz)
     today = _now().astimezone(tz).date()
     cfg = config.current()
     total = dataset.count(label)
     if before or after:
-        found, newer, older = dataset.page(label, PAGE_SIZE, before=before or None, after=after or None)
-        if after and not newer:  # back at the top: show a full first page
+        found, newer, older = dataset.page(label, PAGE_SIZE, before=dataset.parse_cursor(before) if before else None,
+                                           after=dataset.parse_cursor(after) if after else None)
+        if after and not found:  # nothing newer: the top of the list
             before = after = ""
             found, newer, older = dataset.page(label, PAGE_SIZE)
     else:
-        offset = (_page(request) - 1) * PAGE_SIZE
-        found = dataset.rows(label, PAGE_SIZE, offset)
-        newer, older = offset > 0, offset + len(found) < total
+        found, newer, older = dataset.page(label, PAGE_SIZE)
     items = [_row(row, tz, header, today) for row in found]
     # Without JS a label reloads the page: it goes back to the next row when the clip leaves
     # the filter (the previous one for the last row).
@@ -286,9 +299,9 @@ def dataset_page(request):
         "active": "voice", "items": items, "label": label, "filters": FILTERS,
         "chips": [(key, name, counts.get(key or "all", 0)) for key, name in FILTERS],
         "counts": counts, "total": total, "before": before, "after": after,
-        "newer_url": _qs(label=label, after=items[0]["id"]) if newer and items else (
+        "newer_url": _qs(label=label, after=dataset.cursor(items[0])) if newer and items else (
             _qs(label=label) if newer else ""),
-        "older_url": _qs(label=label, before=items[-1]["id"]) if older and items else "",
+        "older_url": _qs(label=label, before=dataset.cursor(items[-1])) if older and items else "",
         "first_url": _qs(label=label) or "?",
         "empty_text": EMPTY_TEXT.get(label, EMPTY_TEXT[""]),
         "more": 0 if items else total,
@@ -337,8 +350,8 @@ def dataset_label(request, clip_id):
     label_filter = _filter(request.POST.get("filter", ""))
     url = reverse("voice_dataset") + _qs(label=label_filter, before=_cursor(request.POST.get("before")),
                                          after=_cursor(request.POST.get("after")))
-    near = request.POST.get("next", "")
-    if not dataset.matches(clip_id, label_filter) and dataset.CLIP_ID.match(near):
+    near = _clip_id(request.POST.get("next", ""))
+    if not dataset.matches(clip_id, label_filter) and near:
         clip_id = near
     return HttpResponseRedirect(f"{url}#c-{clip_id}")
 
@@ -415,6 +428,8 @@ def dataset_label_json(request, clip_id):
         return _json_error("bad_request", 400)
     if done is None:
         return _json_error("deleted", 404, counts=dataset.counts(), seq=time.time_ns())
+    if done.get("fenced"):  # the page was told this press didn't save: it never does
+        return _reply(request, done, label_filter, status=409, error="not_applied")
     return _label_reply(request, done, label_filter)
 
 
@@ -448,7 +463,7 @@ def dataset_restore_json(request):
     if not is_admin(request):
         return _deny(request)
     label_filter = _filter(request.POST.get("filter", ""))
-    asked = _cursor(request.POST.get("id"))
+    asked = _clip_id(request.POST.get("id"))
     done = dataset.restore(request.POST.get("token", ""), label_filter, clip_id=asked or None)
     if done["result"] == dataset.EXPIRED:
         return _json_error("expired", 410, undo_seconds=dataset.UNDO_SECONDS)

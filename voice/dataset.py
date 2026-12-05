@@ -306,6 +306,11 @@ DELETED = "deleted"  # the clip is gone (pruned to make room)
 CHANGED = "changed"  # the clip changed after the label (another label, a Clear, an AI review): not undone
 EXPIRED = "expired"  # no such token: already used, too old, or never issued
 
+# label_undo.used: 0 (the label's Undo is open), 1 (used: undone or refused), or FENCED: a
+# check() found no label under that request id and recorded that it never will be, so the
+# request, if it is still on its way, changes nothing when it arrives.
+FENCED = 2
+
 
 def _label_state(db, clip_id):
     row = db.execute(f"SELECT {', '.join(LABEL_FIELDS)} FROM clips WHERE id = ?", (clip_id,)).fetchone()
@@ -368,6 +373,8 @@ def label_undoable(clip_id, label, label_filter="", req=None, now=None):
             snap = _snapshot(db, clip_id, label_filter)
             if snap["row"] is None:
                 return None
+            if done["used"] == FENCED:  # a check() gave up on this request: it never applies
+                return dict(snap, token=None, replay=True, used=True, fenced=True)
             return dict(snap, token=token, replay=True, used=bool(done["used"]))
         before = _label_state(db, clip_id)
         if before is None or not _set_label(db, clip_id, label):
@@ -391,20 +398,33 @@ def check(clip_id, req, label_filter=""):
     """Did the page's label request ``req`` reach the clip? For a reply that never came.
 
     A dict: ``applied`` and a :func:`_snapshot`, plus ``token`` when it
-    was applied; None if there is no such clip. Writes nothing.
+    was applied; None if there is no such clip.
+
+    "Not applied" is final: when there is no label under ``req`` yet, the
+    request may still be on its way (waiting for the write lock), so this
+    records ``req`` as :data:`FENCED` in the same transaction. If the
+    request then arrives it changes nothing, and can't overwrite a label
+    made after this answer. A record for another clip, or a malformed
+    ``req``, is "not applied" and fences nothing.
     """
-    def read(db):
+    now = time.time()
+    ok = isinstance(req, str) and TOKEN.match(req)
+
+    def write(db):
         snap = _snapshot(db, clip_id, label_filter)
         if snap["row"] is None:
             return None
-        done = None
-        if isinstance(req, str) and TOKEN.match(req):
-            done = db.execute("SELECT used FROM label_undo WHERE token = ? AND clip_id = ?",
-                              (req, clip_id)).fetchone()
-        return dict(snap, applied=done is not None, token=req if done is not None else None,
-                    used=bool(done and done["used"]))
+        done = ok and db.execute("SELECT clip_id, used FROM label_undo WHERE token = ?", (req,)).fetchone()
+        if not done:
+            if ok:
+                db.execute("INSERT INTO label_undo (token, clip_id, before, after, created, rev, used) "
+                           "VALUES (?, ?, NULL, NULL, ?, NULL, ?)", (req, clip_id, now, FENCED))
+            return dict(snap, applied=False, token=None, used=False)
+        if done["clip_id"] != clip_id or done["used"] == FENCED:
+            return dict(snap, applied=False, token=None, used=False)
+        return dict(snap, applied=True, token=req, used=bool(done["used"]))
 
-    return _write(read)
+    return _write(write)
 
 
 def restore(token, label_filter="", now=None, clip_id=None):
@@ -594,8 +614,38 @@ def counts():
             db.close()
 
 
+def cursor(row):
+    """A page boundary for links: the clip's exact ``at`` and its id (``at|id``), so the
+    boundary holds even after the clip is deleted, and clips recorded in the same second
+    (``at`` has microseconds) are told apart."""
+    return f"{row['at']}|{row['id']}"
+
+
+def parse_cursor(value):
+    """``(at, id)`` from :func:`cursor`'s text, ``(None, id)`` from a bare clip id (older
+    links), else None."""
+    if not isinstance(value, str) or len(value) > 80:
+        return None
+    at, _, clip_id = value.rpartition("|")
+    if not CLIP_ID.match(clip_id):
+        return None
+    if not at:
+        return None, clip_id
+    try:
+        datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    return at, clip_id
+
+
 def _key(db, clip_id):
-    """``(at, id)``, where a clip sorts in the list; for a clip that's gone, from its id."""
+    """``(at, id)``, where a clip sorts in the list. ``clip_id`` is an id or a
+    :func:`parse_cursor` pair; a pair with ``at`` is used as it is. For a bare id, the
+    clip's ``at``, or (a clip that's gone) the second in its id."""
+    if isinstance(clip_id, tuple):
+        if clip_id[0]:
+            return clip_id
+        clip_id = clip_id[1]
     if not isinstance(clip_id, str) or not CLIP_ID.match(clip_id):
         return None
     row = db.execute("SELECT at FROM clips WHERE id = ?", (clip_id,)).fetchone()

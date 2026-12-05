@@ -20,6 +20,7 @@ GONE = "20261201T000000-00000000"
 NO_WORDS = {"wake": False, "confidence": None, "heard": "", "intelligible": False}
 NOW = "2026-12-01T05:30:00+00:00"  # Nov 30, 9:30 PM Pacific: the fixtures are from "Today"
 REQ = "0123456789abcdef0123456789abcdef"
+REQ2 = "fedcba9876543210fedcba9876543210"
 
 
 def state(clip_id):
@@ -174,7 +175,7 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.assertNotEqual(a, dataset.label_undoable(PLAIN, "false", req="nope")["token"])
 
     def test_check_tells_whether_a_request_got_through(self):
-        self.assertFalse(dataset.check(NEEDS, REQ)["applied"])
+        self.assertFalse(dataset.check(NEEDS, REQ2)["applied"])
         self.assertFalse(dataset.check(NEEDS, "../x")["applied"])
         self.assertIsNone(dataset.check(GONE, REQ))
         dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ)
@@ -182,6 +183,35 @@ class UndoStoreTests(_DataDir, SimpleTestCase):
         self.assertEqual((seen["applied"], seen["token"], seen["stays"]), (True, REQ, False))
         self.assertEqual(seen["row"]["label"], "false")
         self.assertFalse(dataset.check(PLAIN, REQ)["applied"])  # another clip's request
+        self.assertEqual(dataset.label_undoable(NEEDS, "true", req=REQ)["row"]["label"], "false")  # replayed
+
+    def test_a_check_that_says_no_fences_the_request(self):
+        """The reviewer's order: the check runs while the label request still waits for the write
+        lock, a newer label is saved, then the old request gets the lock. The newer label wins."""
+        import threading
+
+        arrived = {}
+        dataset._db_lock.acquire()  # the original request is on its way, before its transaction
+        try:
+            late = threading.Thread(target=lambda: arrived.update(
+                done=dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ)))
+            late.start()
+            time.sleep(0.2)
+            self.assertTrue(late.is_alive())
+            seen = dataset.check(NEEDS, REQ, dataset.AI_NEEDS_REVIEW)  # the page asks: no
+            self.assertFalse(seen["applied"])
+            newer = dataset.label_undoable(NEEDS, "false", label_filter=dataset.AI_NEEDS_REVIEW, req=REQ2)
+            self.assertEqual(newer["row"]["label"], "false")
+        finally:
+            dataset._db_lock.release()
+        late.join(5)
+        self.assertTrue(arrived["done"]["fenced"])
+        self.assertIsNone(arrived["done"]["token"])  # no Undo for a label that never happened
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        self.assertEqual(dataset.get(NEEDS)["label_rev"], newer["row"]["label_rev"])
+        self.assertFalse(dataset.check(NEEDS, REQ)["applied"])  # still no, and stays no
+        self.assertEqual(self.restore(REQ), (dataset.EXPIRED, NEEDS))  # nothing to undo
+        self.assertEqual(self.restore(REQ2)[0], dataset.RESTORED)  # the newer label's Undo still works
 
     def test_the_snapshot_is_one_read(self):
         done = dataset.label_undoable(NEEDS, "true", label_filter=dataset.AI_NEEDS_REVIEW)
@@ -279,6 +309,35 @@ class PageByPositionTests(_DataDir, SimpleTestCase):
         dataset.set_label(f, "false")
         self.assertEqual(dataset.page(key, 2, before=d), ([], True, False))  # empty, but B is newer
 
+    def test_a_cursor_keeps_the_exact_boundary(self):
+        """Clips recorded in the same second (``at`` has microseconds): a cursor carries the exact
+        time and id, so neither sibling is skipped or repeated, even once the cursor clip is gone."""
+        key = dataset.AI_NEEDS_REVIEW
+        x, y, z = "20261205T090000-0000000a", "20261205T090000-0000000f", "20261205T080000-00000001"
+        for clip_id, at in ((x, "2026-12-05T09:00:00.500000+00:00"), (y, "2026-12-05T09:00:00.200000+00:00"),
+                            (z, "2026-12-05T08:00:00.900000+00:00")):
+            add_row(clip_id, at, fired=1)
+            dataset.set_ai_verdict(clip_id, NO_WORDS, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "no_words")
+        ids = lambda found: [r["id"] for r in found[0]]  # noqa: E731
+        first = dataset.page(key, 1)[0][0]
+        self.assertEqual(first["id"], x)
+        cur = dataset.cursor(first)
+        self.assertEqual(cur, f"2026-12-05T09:00:00.500000+00:00|{x}")
+        self.assertEqual(dataset.parse_cursor(cur), ("2026-12-05T09:00:00.500000+00:00", x))
+        raw("DELETE FROM clips WHERE id = ?", (x,))  # the cursor clip pruned
+        self.assertEqual(ids(dataset.page(key, 1, before=dataset.parse_cursor(cur))), [y])  # not skipped
+        y_cur = dataset.parse_cursor(dataset.cursor(dataset.get(y)))
+        raw("DELETE FROM clips WHERE id = ?", (y,))
+        self.assertEqual(ids(dataset.page(key, 5, before=y_cur)), [z])
+        self.assertEqual(dataset.page(key, 5, after=y_cur), ([], False, True))  # nothing newer
+        z_cur = dataset.parse_cursor(dataset.cursor(dataset.get(z)))
+        add_row(y, "2026-12-05T09:00:00.200000+00:00", fired=1)  # back (say, from a backup)
+        dataset.set_ai_verdict(y, NO_WORDS, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "no_words")
+        self.assertEqual(ids(dataset.page(key, 5, after=z_cur)), [y])  # Newer: only what is newer
+        for bad in ("", "x", "nope|" + y, "2026-12-05T09:00:00|../x", "|" * 3, None, "a" * 200):
+            self.assertIsNone(dataset.parse_cursor(bad), bad)
+        self.assertEqual(dataset.parse_cursor(y), (None, y))  # a bare id (older links)
+
 
 class LabelJsonTests(_DataDir, TestCase):
     def setUp(self):
@@ -340,7 +399,7 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertIsNone(dataset.get(NEEDS)["label"])
 
     def test_a_retried_label_is_harmless_and_check_finds_it(self):
-        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
+        self.assertEqual(self.check(NEEDS, REQ2).json()["applied"], False)
         first = self.label(NEEDS, "true", req=REQ).json()
         rev = dataset.get(NEEDS)["label_rev"]
         again = self.label(NEEDS, "true", req=REQ).json()
@@ -354,6 +413,14 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertIsNone(dataset.get(PLAIN)["label"])
         self.assertEqual(self.check(GONE, REQ).json()["error"], "deleted")
         self.assertEqual(self.restore(REQ, clip_id=NEEDS).status_code, 200)
+
+    def test_a_label_that_arrives_after_check_said_no_changes_nothing(self):
+        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
+        self.label(NEEDS, "false", req=REQ2)  # the admin's next press
+        resp = self.label(NEEDS, "true", req=REQ)  # the first press, late
+        self.assertEqual((resp.status_code, resp.json()["error"]), (409, "not_applied"))
+        self.assertEqual(dataset.get(NEEDS)["label"], "false")
+        self.assertEqual(self.check(NEEDS, REQ).json()["applied"], False)
 
     def test_undo(self):
         before = state(NEEDS)
@@ -448,6 +515,7 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertIn('name="next" value=""', body)  # the only row
         self.assertIn('data-key="needs_review" class="on" aria-current="page">Needs you <small>1</small>', body)
         self.assertIn("window.voiceDatasetBusy", body)
+        self.assertNotIn("vdTestTimeoutMs", body)  # no test knob in the shipped page
         self.assertRegex(body, r'id="vd-empty" tabindex="-1" hidden')
         self.assertIn('<span class="vd-day">Today</span><br><span class="vd-time">7:20:28 PM</span>', body)
         self.assertIn('id="vd-live" role="status" aria-live="polite"', body)
@@ -475,31 +543,36 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertIn("<b>Nothing needs you.</b> Every clip is labelled, or the AI was sure of it.", body)
 
     def test_older_and_newer_by_position(self):
+        from urllib.parse import quote
+
         a, b, c, d, e, f = needs_you(6)
         dataset.set_label(NEEDS, "true")  # only the six
         page = reverse("voice_dataset")
+        cur = lambda clip_id: dataset.cursor(dataset.get(clip_id))  # noqa: E731
+        q = lambda clip_id: quote(cur(clip_id), safe="")  # noqa: E731
+        rows = lambda body: re.findall(r'<tr id="c-([^"]+)"', body)  # noqa: E731
         with patch.object(views, "PAGE_SIZE", 2):
             body = self.client.get(page + "?label=needs_review").content.decode()
-            self.assertIn(f'id="vd-older" style="text-decoration:none" href="?label=needs_review&amp;before={b}"', body)
+            self.assertIn(f'id="vd-older" style="text-decoration:none" href="?label=needs_review&amp;before={q(b)}"', body)
             self.assertNotIn('id="vd-newer"', body)
             self.label(a, "true")  # labelled out of the filter in place
-            body = self.client.get(page + f"?label=needs_review&before={b}").content.decode()
-            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [c, d])  # C isn't skipped
-            self.assertIn(f'href="?label=needs_review&amp;after={c}">‹ Newer', body)
-            self.assertIn(f'name="before" value="{b}"', body)  # the form goes back to this page
+            body = self.client.get(page + f"?label=needs_review&before={q(b)}").content.decode()
+            self.assertEqual(rows(body), [c, d])  # C isn't skipped
+            self.assertIn(f'href="?label=needs_review&amp;after={q(c)}">‹ Newer', body)
+            self.assertIn(f'name="before" value="{cur(b)}"', body)  # the form goes back to this page
             self.label(c, "true")
-            body = self.client.get(page + f"?label=needs_review&before={d}").content.decode()
-            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [e, f])
+            body = self.client.get(page + f"?label=needs_review&before={q(d)}").content.decode()
+            self.assertEqual(rows(body), [e, f])
             self.assertNotIn('id="vd-older"', body)
-            # ?page=N still works (old links).
-            body = self.client.get(page + "?label=needs_review&page=2").content.decode()
-            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [e, f])
-            body = self.client.get(page + f"?label=needs_review&after={e}").content.decode()
-            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [b, d])  # back at the top
+            body = self.client.get(page + f"?label=needs_review&after={q(e)}").content.decode()
+            self.assertEqual(rows(body), [b, d])  # back at the top
+            # Bare ids (links from before cursors carried the time) still work.
+            body = self.client.get(page + f"?label=needs_review&before={d}").content.decode()
+            self.assertEqual(rows(body), [e, f])
             # Everything on a page labelled: not "Nothing needs you", but what's left.
             dataset.set_label(e, "false")
             dataset.set_label(f, "false")
-            body = self.client.get(page + f"?label=needs_review&before={d}").content.decode()
+            body = self.client.get(page + f"?label=needs_review&before={q(d)}").content.decode()
             self.assertNotIn("<tr id=", body)
             self.assertRegex(body, r'<span class="vd-none" hidden>')
             self.assertIn('<b>Nothing more on this page.</b> <span class="vd-more-n">2</span> '
@@ -507,7 +580,54 @@ class LabelJsonTests(_DataDir, TestCase):
                           '<a href="?label=needs_review">Show them</a>', body)
             # Junk cursors are ignored.
             body = self.client.get(page + "?label=needs_review&before=../x").content.decode()
-            self.assertEqual(re.findall(r'<tr id="c-([^"]+)"', body), [b, d])
+            self.assertEqual(rows(body), [b, d])
+
+    def test_newer_never_repeats_a_clip(self):
+        """The reviewer's repro: four clips, two a page. Older shows C/D; A is labelled out
+        elsewhere; Newer from C shows B alone, not B/C."""
+        a, b, c, d = needs_you(4)
+        dataset.set_label(NEEDS, "true")
+        page = reverse("voice_dataset")
+        rows = lambda body: re.findall(r'<tr id="c-([^"]+)"', body)  # noqa: E731
+        with patch.object(views, "PAGE_SIZE", 2):
+            older = re.search(r'id="vd-older"[^>]*href="\?([^"]+)"', self.client.get(page + "?label=needs_review")
+                              .content.decode()).group(1).replace("&amp;", "&")
+            body = self.client.get(page + "?" + older).content.decode()
+            self.assertEqual(rows(body), [c, d])
+            self.label(a, "true")
+            newer = re.search(r'id="vd-newer"[^>]*href="\?([^"]+)"', body).group(1).replace("&amp;", "&")
+            body = self.client.get(page + "?" + newer).content.decode()
+            self.assertEqual(rows(body), [b])  # strictly newer than C, even though it's short
+            self.assertNotIn('id="vd-newer"', body)
+            self.assertIn('id="vd-older"', body)
+            # Nothing newer at all: the top of the list.
+            self.label(b, "true")
+            body = self.client.get(page + "?" + newer).content.decode()
+            self.assertEqual(rows(body), [c, d])
+
+    def test_page_n_links_become_a_cursor_so_the_form_keeps_its_place(self):
+        """A legacy ?page=2 link: the page is served by position, and a label posted from it (no
+        JS) comes back to the same page, not page 1."""
+        a, b, c, d, e = needs_you(5)
+        dataset.set_label(NEEDS, "true")
+        page = reverse("voice_dataset")
+        rows = lambda body: re.findall(r'<tr id="c-([^"]+)"', body)  # noqa: E731
+        with patch.object(views, "PAGE_SIZE", 2):
+            resp = self.client.get(page + "?label=needs_review&page=2")
+            self.assertEqual(resp.status_code, 302)
+            resp = self.client.get(resp["Location"])
+            self.assertEqual(rows(resp.content.decode()), [c, d])
+            body = resp.content.decode()
+            form = dict(re.findall(r'<input type="hidden" name="(filter|before|after|next)" value="([^"]*)"',
+                                   body.split(f'id="c-{c}"')[1])[:4])
+            done = self.client.post(reverse("voice_dataset_label", args=(c,)), {"label": "true", **form})
+            self.assertEqual(dataset.get(c)["label"], "true")
+            back = self.client.get(done["Location"].split("#")[0])
+            self.assertEqual(rows(back.content.decode()), [d, e])  # still page 2, by position
+            self.assertTrue(done["Location"].endswith(f"#c-{d}"), done["Location"])
+            # Past the end: the top.
+            resp = self.client.get(page + "?label=needs_review&page=9")
+            self.assertEqual(resp["Location"], page + "?label=needs_review")
 
 
 class DatesTests(SimpleTestCase):

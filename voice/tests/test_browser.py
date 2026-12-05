@@ -32,9 +32,20 @@ SC = ("var sc = (function () { for (var n = document.getElementById('vd-pad').pa
       " var o = getComputedStyle(n).overflowY; if ((o === 'auto' || o === 'scroll') && n.scrollHeight > n.clientHeight)"
       " return n; } return document.scrollingElement; })();")
 
+# The page gives a request 8 s; in tests that wait for it to give up, 1.5 s. Test-only: the shipped
+# page has no knob for it.
+SHORT_TIMEOUT = """
+(function () {
+    var st = window.setTimeout;
+    window.setTimeout = function (f, ms) {
+        var rest = Array.prototype.slice.call(arguments, 2);
+        return st.apply(window, [f, ms === 8000 ? 1500 : ms].concat(rest));
+    };
+})();
+"""
+
 # Lets a test drop or stall the reply to a label request after the server has carried it out.
-LOSE_REPLY = """
-window.vdTestTimeoutMs = 1500;
+LOSE_REPLY = SHORT_TIMEOUT + """
 (function () {
     var real = window.fetch;
     window.fetch = function (url) {
@@ -75,11 +86,11 @@ class Gate:
     """Holds label requests on the server until :meth:`open` (or makes them fail), and counts
     how many are being handled at once."""
 
-    def __init__(self):
+    def __init__(self, real):
         self.go = threading.Event()
         self.go.set()
         self.fail = False
-        self.real = dataset.label_undoable
+        self.real = real
         self.lock = threading.Lock()
         self.calls = self.active = self.most = 0
 
@@ -136,11 +147,13 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
 
         hub_zone(self, "America/Los_Angeles", now=NOW)
         fixture_clips()
-        self.gate = Gate()
-        p = patch.object(dataset, "label_undoable", side_effect=self.gate)
-        p.start()
-        self.addCleanup(p.stop)
-        self.addCleanup(self.gate.open)
+        self.gate = Gate(dataset.label_undoable)  # label requests
+        self.rgate = Gate(dataset.restore)  # Undo requests
+        for name, gate in (("label_undoable", self.gate), ("restore", self.rgate)):
+            p = patch.object(dataset, name, side_effect=gate)
+            p.start()
+            self.addCleanup(p.stop)
+            self.addCleanup(gate.open)
         self.wait = WebDriverWait(self.driver, 15)
         self.driver.execute_cdp_cmd("Animation.enable", {})
         self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
@@ -389,9 +402,28 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         err = self.driver.find_element("css selector", f"#c-{SECOND} .vd-err")
         self.until(lambda d: err.is_displayed(), "inline error")
         self.settled()
-        r = self.js("var b = arguments[0].getBoundingClientRect(); return {top: b.top, bottom: b.bottom};", err)
-        self.assertLessEqual(r["bottom"], self.js("return innerHeight"), "the error is below the fold")
-        self.assertGreaterEqual(r["top"], 72, "the error is under the header")
+        self.assert_clear_of_the_bottom(err, "the error")
+        # Signed out: the message and its Reload link, clear of the scroll hint too.
+        self.gate.fail = False
+        self.js(SC + "var r = document.querySelector('#c-' + arguments[0] + ' .vd-acts').getBoundingClientRect();"
+                "sc.scrollBy(0, r.bottom - innerHeight + 4);", THIRD)
+        self.settled()
+        self.driver.delete_cookie("sessionid")
+        self.click(THIRD, "true")
+        self.until(lambda d: "Signed out" in self.err(THIRD), "signed out")
+        self.settled()
+        self.assert_clear_of_the_bottom(self.driver.find_element("css selector", f"#c-{THIRD} .vd-err a"),
+                                        "the Reload link")
+
+    def assert_clear_of_the_bottom(self, el, what):
+        """On screen, under the header and at least 64 px above the bottom (the scroll hint's
+        place), and the scroll hint is hidden while a row shows an error."""
+        r = self.js("var b = arguments[0].getBoundingClientRect(); return {top: b.top, bottom: b.bottom};", el)
+        self.assertLessEqual(r["bottom"], self.js("return innerHeight") - 64, f"{what} is at the bottom edge")
+        self.assertGreaterEqual(r["top"], 72, f"{what} is under the header")
+        self.assertTrue(self.js("return document.body.classList.contains('vd-err-on')"))
+        self.assertTrue(self.js("return [].every.call(document.querySelectorAll('.hub-scroll-hint'), function (h) {"
+                                " return getComputedStyle(h).display === 'none'; })"), "the scroll hint shows")
 
     def test_a_403_that_is_not_a_sign_out(self):
         """An expired form token (CSRF): a neutral reload message, not "Signed out"."""
@@ -402,6 +434,79 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.until(lambda d: self.err(FIRST) == "Not saved. Reload the page and try again. Reload", "403 message")
         self.assertTrue(self.shown(FIRST))
         self.assertIsNone(dataset.get(FIRST)["label"])
+
+    def test_a_403_whose_follow_up_never_answers(self):
+        """The 403 follow-up (signed out, or a stale page?) gets its own time limit: with no
+        answer, the neutral message, and the queue moves on."""
+        self.open()
+        self.js(SHORT_TIMEOUT + "var real = window.fetch; window.fetch = function (url) {"
+                " if (String(url).indexOf('/ai-review.json') >= 0) return new Promise(function () {});"
+                " return real.apply(this, arguments); };")
+        self.js("document.querySelector('#c-' + arguments[0] + ' input[name=csrfmiddlewaretoken]').value"
+                " = 'x'.repeat(64)", FIRST)
+        self.click(FIRST, "true")
+        self.click(SECOND, "false")  # queued behind it
+        self.until(lambda d: self.err(FIRST) == "Not saved. Reload the page and try again. Reload", "403 message",
+                   timeout=10)
+        self.until(lambda d: not self.shown(SECOND), "the next label isn't stuck behind it", timeout=10)
+        self.assertEqual(dataset.get(SECOND)["label"], "false")
+        self.assertIsNone(dataset.get(FIRST)["label"])
+        self.until(lambda d: self.snack_text() == "Yesterday, 6:15 PM clip → False wake", "its Undo")
+
+    def test_a_label_while_an_undo_is_on_its_way_same_row(self):
+        """Undo is held at the server while the same clip is labelled again: the Undo redraws the
+        row first, and the second label still shows its stamp and its own Undo."""
+        self.open("")  # All: a labelled clip stays (redrawn in place)
+        self.click(FIRST, "true")
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "Undo bar")
+        self.until(lambda d: not self.js("return !!document.querySelector('#c-' + arguments[0] + '.stamp')", FIRST),
+                   "the row is redrawn")
+        self.rgate.hold()
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.rgate.calls == 1, "the Undo reaches the server")
+        self.click(FIRST, "false")  # the same row again: waits its turn
+        time.sleep(0.5)
+        self.assertEqual(self.gate.calls, 1)
+        self.js("var id = arguments[0]; window.vdStamped = false; new MutationObserver(function () {"
+                " if (document.querySelector('#c-' + id + '.stamp-false')) window.vdStamped = true;"
+                "}).observe(document.getElementById('vd-list'), {subtree: true, childList: true, attributes: true});",
+                FIRST)
+        self.rgate.open()
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → False wake", "the second label's Undo", timeout=10)
+        self.assertTrue(self.js("return window.vdStamped"), "no stamp for the second label")
+        self.assertEqual(dataset.get(FIRST)["label"], "false")
+        self.assertEqual(self.gate.calls, 2)
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.snack_text() == "Back in Needs you", "its Undo works")
+        self.assertIsNone(dataset.get(FIRST)["label"])  # as the first Undo left it
+        self.until(lambda d: not self.busy(), "idle", timeout=10)
+
+    def test_an_undo_answered_late_never_replaces_a_newer_labels_undo(self):
+        """Another row is labelled while an Undo waits at the server: the newer label keeps the
+        bar and its Undo; the late Undo is announced, and its row comes back."""
+        self.open()
+        self.click(FIRST, "true")
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "Undo bar")
+        self.until(lambda d: not self.shown(FIRST), "the row leaves")
+        self.gate.hold()
+        self.click(SECOND, "false")
+        self.until(lambda d: self.gate.calls == 2, "the second label reaches the server")
+        self.rgate.hold()
+        self.snack().find_element("css selector", ".vd-undo").click()  # waits behind the label
+        self.gate.open()
+        self.until(lambda d: self.snack_text() == "Yesterday, 6:15 PM clip → False wake", "the newer label's Undo")
+        self.until(lambda d: self.rgate.calls == 1, "the Undo reaches the server")
+        self.rgate.open()
+        self.until(lambda d: self.shown(FIRST), "the first clip comes back")
+        self.until(lambda d: self.live() == "Undone. 7:20 PM clip is back in Needs you.", "announced")
+        time.sleep(0.5)
+        self.assertEqual(self.snack_text(), "Yesterday, 6:15 PM clip → False wake")
+        self.assertTrue(self.js("var b = document.querySelector('#vd-snack .vd-undo'); return !b.hidden && !b.disabled"))
+        self.assertIsNone(dataset.get(FIRST)["label"])
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.shown(SECOND), "the newer label's Undo works")
+        self.assertIsNone(dataset.get(SECOND)["label"])
+        self.ids_become([FIRST, SECOND, THIRD], "both back")
 
     def test_a_stale_undo_is_refused(self):
         self.open()
@@ -468,7 +573,19 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         older.click()
         self.ids_become([THIRD], "the next page, nothing skipped")
         self.driver.find_element("id", "vd-newer").click()
-        self.ids_become([SECOND, THIRD], "back to the top")
+        self.ids_become([SECOND], "newer than THIRD only: THIRD isn't shown twice")
+        self.assertEqual(self.js("return document.getElementById('vd-newer')"), None)
+        # Label it, Undo it, reload: still exactly this page.
+        self.click(SECOND, "false")
+        self.until(lambda d: not self.shown(SECOND), "the row leaves")
+        self.snack().find_element("css selector", ".vd-undo").click()
+        self.until(lambda d: self.shown(SECOND), "back")
+        self.until(lambda d: not self.busy(), "idle", timeout=10)
+        self.js("window.vdMark = 1; location.reload()")
+        self.until(lambda d: self.safe_js("return document.readyState === 'complete' && !window.vdMark"), "reloaded")
+        self.ids_become([SECOND], "the same page after a reload")
+        self.driver.find_element("id", "vd-older").click()
+        self.ids_become([THIRD], "and Older from it")
         # The page empties, but the list doesn't: say so.
         needs_you()
         self.open()
@@ -746,14 +863,20 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.driver.execute_cdp_cmd("Animation.setPlaybackRate", {"playbackRate": 1.0})
             needs_you()
             self.open()
+            if size == "phone":  # the buttons at the bottom edge, where the scroll hint sits
+                self.js(SC + "var r = document.querySelector('#c-' + arguments[0] + ' .vd-acts').getBoundingClientRect();"
+                        "sc.scrollBy(0, r.bottom - innerHeight + 4);", SECOND)
+                self.settled()
             self.gate.fail = True
             self.click(SECOND, "true")
             self.until(lambda d: d.find_element("css selector", f"#c-{SECOND} .vd-err").is_displayed(), "error")
             self.gate.fail = False
+            self.settled()
             self.shot(f"{size}-6-error")
             self.driver.delete_cookie("sessionid")
             self.click(SECOND, "false")
             self.until(lambda d: "Signed out" in self.err(SECOND), "signed out")
+            self.settled()
             self.shot(f"{size}-6b-signed-out")
             self.sign_in()
             # The last clip leaves: the empty text; a page labelled empty with more in the list.
