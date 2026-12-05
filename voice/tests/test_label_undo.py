@@ -717,8 +717,9 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertNotIn(f'id="c-{NEEDS}"', body)
         self.assertRegex(body, r'<div [^>]*id="vd-stale" role="alert"')
         banner = body.split('id="vd-stale"')[1].split("</div>")[0]
-        self.assertIn("<b>7:20 PM clip:</b> Not saved: it was changed elsewhere. It&#x27;s labelled False wake now.",
+        self.assertIn("<b>7:20 PM clip</b> wasn't saved: it was changed elsewhere. It&#x27;s labelled False wake now.",
                       banner)
+        self.assertNotIn("vd-confirm", banner)  # a human label: nothing to confirm
         self.assertNotIn('id="vd-stale"', self.client.get(where).content.decode())  # shown once
 
     def test_without_js_a_form_refused_but_already_what_was_pressed_says_nothing(self):
@@ -729,6 +730,72 @@ class LabelJsonTests(_DataDir, TestCase):
                                       "rev": old}, follow=True)
         self.assertTrue(resp.redirect_chain[0][0].endswith(f"?label=needs_review#c-{PLAIN}"), resp.redirect_chain)
         self.assertNotIn('id="vd-stale"', resp.content.decode())
+
+    def assert_confirms_as_human(self, clip_id):
+        """The clip is a human label now, and a stale-verdict migration leaves it alone."""
+        row = dataset.get(clip_id)
+        self.assertEqual((row["label"], row["label_source"]), ("true", "human"))
+        raw("UPDATE clips SET ai_version = NULL WHERE id IN (?, ?)", (clip_id, AI_TRUE))  # an older verdict
+        reopen()
+        dataset.counts()  # the next process opens the index: it migrates
+        self.assertIsNone(dataset.get(AI_TRUE)["label"])  # an AI-only label is dropped...
+        self.assertEqual((dataset.get(clip_id)["label"], dataset.get(clip_id)["label_source"]),
+                         ("true", "human"))  # ...a confirmed one stays
+
+    def test_a_matching_ai_label_is_not_a_saved_human_label(self):
+        """The reviewer's repro over JSON, on All and on Unlabelled: the page is open, the AI applies
+        True, then True is pressed on the old row. Compare-and-set refuses it; the reply says so
+        (not silent), and the redrawn row has a True wake button on the new revision, so the
+        press can be made again to confirm the AI's label as a human one."""
+        ids = needs_you(2)
+        for flt in ("", "unlabelled"):
+            with self.subTest(flt or "All"):
+                clip_id = ids[0 if flt else 1]
+                old = rev_of(clip_id)
+                dataset.set_ai_verdict(clip_id, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+                resp = self.label(clip_id, "true", flt=flt, rev=old)
+                self.assertEqual((resp.status_code, resp.json()["error"], resp.json().get("token")), (409, "stale", None))
+                self.assertEqual(dataset.get(clip_id)["label_source"], "ai")
+                html = resp.json()["row_html"]
+                self.assertIn('data-key="true" data-src="ai"', html)
+                self.assertIn('data-now="It\'s labelled True wake by the AI now"', html)
+                self.assertIn('name="label" value="true"', html)  # the confirm button
+                self.assertIn(f'name="rev" value="{rev_of(clip_id)}"', html)
+                resp = self.label(clip_id, "true", flt=flt)  # pressed again, on the new revision
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue(resp.json()["token"])
+                self.assertEqual(resp.json()["stays"], not flt)
+        self.assert_confirms_as_human(clip_id)
+
+    def test_without_js_a_matching_ai_label_is_not_a_saved_human_label(self):
+        """The same repro without JS, following the real redirect. On All the row says it and has
+        its True wake button; on Unlabelled (the clip left the list) the banner says it and offers
+        Confirm True wake, which saves a human label."""
+        url = reverse("voice_dataset_label", args=(PLAIN,))
+        old = rev_of(PLAIN)
+        dataset.set_ai_verdict(PLAIN, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        resp = self.client.post(url, {"label": "true", "filter": "", "rev": old}, follow=True)
+        self.assertTrue(resp.redirect_chain[0][0].endswith(f"#c-{PLAIN}"), resp.redirect_chain)
+        row = resp.content.decode().split(f'id="c-{PLAIN}"')[1].split("</tr>")[0]
+        self.assertIn("Not saved: it was changed elsewhere. It's labelled True wake by the AI now.", row)
+        self.assertIn('name="label" value="true"', row)
+        self.assertIn(f'name="rev" value="{rev_of(PLAIN)}"', row)
+        self.assertEqual(dataset.get(PLAIN)["label_source"], "ai")
+        # Unlabelled: out of the list, so the banner.
+        resp = self.client.post(url, {"label": "true", "filter": "unlabelled", "rev": old}, follow=True)
+        where = resp.redirect_chain[0][0]
+        self.assertTrue(where.endswith("?label=unlabelled#vd-stale"), where)
+        banner = resp.content.decode().split('id="vd-stale"')[1].split("</div>")[0]
+        self.assertIn("wasn't saved: it was changed elsewhere. It&#x27;s labelled True wake by the AI now.", banner)
+        self.assertIn(f'action="{url}"', banner)
+        self.assertIn(f'name="rev" value="{rev_of(PLAIN)}"', banner)
+        self.assertIn('name="filter" value="unlabelled"', banner)
+        self.assertIn('<button class="hst-btn ghost vd-b" name="label" value="true">Confirm True wake</button>', banner)
+        # The banner's button, as the browser would post it.
+        resp = self.client.post(url, {"label": "true", "filter": "unlabelled", "before": "", "after": "",
+                                      "rev": rev_of(PLAIN)}, follow=True)
+        self.assertNotIn('id="vd-stale"', resp.content.decode())
+        self.assert_confirms_as_human(PLAIN)
 
     def test_page_markup(self):
         body = self.client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()

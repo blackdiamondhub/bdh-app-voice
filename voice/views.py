@@ -258,10 +258,11 @@ def _row(row, tz, header, today=None):
 
 def _now_text(row):
     """How the clip stands now, for "Not saved: it was changed elsewhere. …"."""
+    by = " by the AI" if row.get("label_source") == "ai" else ""
     if row.get("label") == "true":
-        return "It's labelled True wake now"
+        return f"It's labelled True wake{by} now"
     if row.get("label") == "false":
-        return "It's labelled False wake now"
+        return f"It's labelled False wake{by} now"
     if row.get("ai_decision") == dataset.AI_NEEDS_REVIEW:
         return "It needs you now"
     return "It's unlabelled now"
@@ -269,6 +270,16 @@ def _now_text(row):
 
 # A no-JS label refused by compare-and-set: kept in the session for the page it redirects to.
 STALE_FLASH = "voice_dataset_stale"
+STALE_PRESSED = "voice_dataset_stale_label"  # what was pressed: "true", "false" or "unset"
+
+
+def already_done(row, label):
+    """The clip already is what a refused press asked for, so there's nothing to report: the
+    same human label, or unlabelled for Clear. A matching label the AI set is not a human
+    label: the press still has to be made (on the clip's new revision) to confirm it."""
+    if not row or row.get("label") != label:
+        return False
+    return label is None or row.get("label_source") != "ai"
 
 
 def _filter(value):
@@ -315,6 +326,7 @@ def dataset_page(request):
     # A no-JS label that arrived after the clip changed: said in its row, or above the list
     # when the clip isn't on this page (the change took it out of the filter).
     stale = _clip_id(str(request.session.pop(STALE_FLASH, "") or ""))
+    pressed = request.session.pop(STALE_PRESSED, "")
     stale_note = None
     for row in items:
         row["stale"] = row["id"] == stale
@@ -323,6 +335,10 @@ def dataset_page(request):
         if gone is not None:
             gone = _row(dict(gone), tz, header, today)
             stale_note = {"name": f"{gone['at_name']} clip", "now": gone["now_text"]}
+            if gone.get("label_source") == "ai" and gone.get("label") == pressed:
+                # The AI set what was pressed: a way to make it a human label, on the new revision.
+                stale_note["confirm"] = {"id": gone["id"], "label": pressed, "rev": gone.get("label_rev") or 0,
+                                         "name": LABEL_NAMES[pressed]}
     # Without JS a label reloads the page: it goes back to the next row when the clip leaves
     # the filter (the previous one for the last row).
     for i, row in enumerate(items):
@@ -390,12 +406,13 @@ def dataset_label(request, clip_id):
         raise Http404
     label_filter = _filter(request.POST.get("filter", ""))
     stale = done == dataset.STALE
-    if stale and (dataset.get(clip_id) or {}).get("label") == label:
+    if stale and already_done(dataset.get(clip_id), label):
         stale = False  # changed elsewhere, but to what was pressed: nothing to say "Not saved" about
     url = reverse("voice_dataset") + _qs(label=label_filter, before=_cursor(request.POST.get("before")),
                                          after=_cursor(request.POST.get("after")))
     if stale:  # nothing written: the page says so, at the row or (if it left the filter) above the list
         request.session[STALE_FLASH] = clip_id
+        request.session[STALE_PRESSED] = label or "unset"
         return HttpResponseRedirect(f"{url}#c-{clip_id}" if dataset.matches(clip_id, label_filter)
                                     else f"{url}#vd-stale")
     near = _clip_id(request.POST.get("next", ""))

@@ -788,11 +788,37 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
         self.assertEqual(dataset.get(FIRST)["label_rev"], undone + 1)
         self.gate.open()
-        self.until(lambda d: self.err(FIRST) == "Not saved: it was changed elsewhere. It's labelled True wake now.",
+        self.until(lambda d: self.err(FIRST) == "Not saved: it was changed elsewhere. It's labelled True wake by the AI now.",
                    "refused", timeout=10)
         self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "ai"))
         self.assertNotEqual(self.snack_text(), "7:20 PM clip → False wake")
         self.until(lambda d: not self.busy(), "idle", timeout=10)
+
+    def test_a_matching_ai_label_is_not_a_saved_human_label(self):
+        """The reviewer's repro: Unlabelled, the AI applies True while the page is open, then True
+        is pressed on the old row. It is refused and said (not silent); the row stays, redrawn
+        with a True wake button on the new revision; pressing it saves a human label, which a
+        later stale-verdict migration doesn't clear."""
+        from voice.tests.test_ai_review import raw, reopen
+        self.open("unlabelled")
+        dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        self.click(FIRST, "true")
+        self.until(lambda d: self.err(FIRST) == "Not saved: it was changed elsewhere. It's labelled True wake by the AI now.",
+                   "refused, and said", timeout=10)
+        self.assertEqual(dataset.get(FIRST)["label_source"], "ai")
+        self.assertIsNone(self.snack_text())
+        self.until(lambda d: not self.busy(), "idle", timeout=10)
+        self.assertTrue(self.shown(FIRST))  # it stays, so it can be confirmed
+        self.assertEqual(self.js("return document.querySelector('#c-' + arguments[0]).dataset.src", FIRST), "ai")
+        self.click(FIRST, "true")  # the redrawn row's True wake, on the new revision
+        self.until(lambda d: self.snack_text() == "7:20 PM clip → True wake", "saved this time")
+        self.until(lambda d: not self.shown(FIRST), "it leaves Unlabelled")
+        self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
+        raw("UPDATE clips SET ai_version = NULL WHERE id = ?", (FIRST,))
+        reopen()
+        dataset.counts()
+        self.assertEqual((dataset.get(FIRST)["label"], dataset.get(FIRST)["label_source"]), ("true", "human"))
+        self.until(lambda d: not self.busy(), "idle", timeout=15)
 
     def test_keyboard_only(self):
         """Label with Enter, Undo with Ctrl+Z, dismiss with Esc; focus lands somewhere sensible."""

@@ -82,6 +82,8 @@
     .vd-stale { color: var(--red); font-weight: 600; margin: 0 0 12px; scroll-margin-top: 72px; }
     .vd-stale b { color: var(--fg); }
     .vd-stale:focus { outline: none; }
+.vd-confirm { margin-top: 10px; }
+.vd-confirm .vd-b { min-height: 48px; font-weight: 600; }
     .vd-err { display: none; color: var(--red); font-size: 14px; font-weight: 600; line-height: 1.4; margin-top: 8px; }
     .vd-err a { color: inherit; text-decoration: underline; }
     .vd-err { scroll-margin: 80px 0 16px; }
@@ -265,7 +267,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     {% endfor %}
 </div>
 
-{% if stale_note %}<div class="hst-card vd-msg vd-stale" id="vd-stale" role="alert" tabindex="-1"><b>{{ stale_note.name }}:</b> Not saved: it was changed elsewhere. {{ stale_note.now }}.</div>{% endif %}
+{% if stale_note %}<div class="hst-card vd-msg vd-stale" id="vd-stale" role="alert" tabindex="-1"><b>{{ stale_note.name }}</b> wasn't saved: it was changed elsewhere. {{ stale_note.now }}.{% if stale_note.confirm %}<form class="vd-confirm" method="post" action="{% url 'voice_dataset_label' stale_note.confirm.id %}">{% csrf_token %}<input type="hidden" name="filter" value="{{ label }}"><input type="hidden" name="before" value="{{ before }}"><input type="hidden" name="after" value="{{ after }}"><input type="hidden" name="rev" value="{{ stale_note.confirm.rev }}"><button class="hst-btn ghost vd-b" name="label" value="{{ stale_note.confirm.label }}">Confirm {{ stale_note.confirm.name }}</button></form>{% endif %}</div>{% endif %}
 <div class="hst-card vd-wrap">
     {% if items %}
     <table class="vd-tbl" id="vd-tbl">
@@ -974,12 +976,15 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                     if (d.bumped && d.stays) {
                         // The status check stopped the press, and nothing else changed the clip.
                         fail('Not saved. ' + row.getAttribute('data-state') + '; try again.');
-                    } else if (row.getAttribute('data-key') === value) {
-                        // Changed elsewhere, but to what was pressed: no "Not saved", and no Undo.
+                    } else if (row.getAttribute('data-key') === value &&
+                               (value === 'unset' || row.getAttribute('data-src') !== 'ai')) {
+                        // Changed elsewhere, but to what was pressed (by a person): no "Not saved",
+                        // and no Undo. The same label from the AI isn't a human label: that falls
+                        // through, and the row stays with its buttons so it can be confirmed.
                         announce((d.name || row.getAttribute('data-name')) + ' is ' +
                                  (value === 'unset' ? 'unlabelled' : 'labelled ' + STATES[value]) + '.');
                         if (!d.stays && row.isConnected) { pending++; leave(row, hadFocus, function () { pending--; changed(); }); }
-                    } else if (!d.stays) {
+                    } else if (!d.stays && row.getAttribute('data-key') !== value) {
                         changedElsewhere(row, d, hadFocus);
                     } else {
                         fail('Not saved: it was changed elsewhere. ' + row.getAttribute('data-now') + '.');
