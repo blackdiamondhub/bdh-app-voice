@@ -32,6 +32,7 @@ FIRST = "20261205T032028-aac0ae3d"  # newest Needs-you clip: today, 7:20 PM Paci
 SECOND = "20261204T021500-bbbbbbbb"  # yesterday, 6:15 PM
 THIRD = "20261201T010500-cccccccc"  # Mon, Nov 30, 5:05 PM
 LABELLED = "20261130T000100-dddddddd"  # the AI's True wake
+REAL = "20261204T180512-eeeeeeee"  # real-length data (test_the_table_fits_its_card_at_every_width)
 
 # The element that scrolls the page (the hub scrolls <body> or a box, not always the window).
 SC = ("var sc = (function () { for (var n = document.getElementById('vd-pad').parentElement; n; n = n.parentElement) {"
@@ -75,6 +76,52 @@ LOSE_REPLY = SHORT_TIMEOUT + """
 })();
 """
 
+
+# The page as the hub shows it: inside the hub's frame, served by the app's own runtime, whose
+# settings layout (bdh_sdk/runtime/templates/hub_settings/_layout.html, .hst-embedded) has no
+# section nav and one column. The test server renders the hub's own layout instead (with the nav),
+# so the card was a different width from the real one below 1230 px. Measured on Mercer Island
+# (2026-12-05, /apps/voice/voice/dataset/ in Chromium): see card_width.
+IN_THE_HUB = """
+document.addEventListener('DOMContentLoaded', function () {
+    var s = document.createElement('style');
+    s.textContent = '.hst-nav { display: none !important; } .hst { grid-template-columns: 1fr !important; }'
+        + ' html.vd-test-sb .hst { margin-right: 17px; }';
+    document.head.appendChild(s);
+});
+"""
+
+
+def card_width(width):
+    """The clips card's inner width in the hub's frame for a ``width`` CSS px window (MI, b14)."""
+    return width - 50 if width <= 760 else min(898, width - 58)
+
+
+# Whether the clips table fits its card: anything in it past the card's inner edges, sideways scroll.
+FITS = """
+var card = document.querySelector('.vd-wrap'), c = card.getBoundingClientRect();
+var left = c.left + card.clientLeft, right = left + card.clientWidth, out = [];
+document.querySelectorAll('.vd-tbl, .vd-tbl *').forEach(function (e) {
+    var r = e.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    if (r.right > right + 0.5 || r.left < left - 0.5)
+        out.push((e.id ? '#' + e.id : e.tagName.toLowerCase() + '.' + String(e.className).trim().split(/\\s+/).join('.'))
+                 + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (card ' + Math.round(left) + '-' + Math.round(right) + ')');
+});
+return {card: card.clientWidth, scroll: card.scrollWidth - card.clientWidth, out: out.slice(0, 3), n: out.length,
+        buttons: [].filter.call(document.querySelectorAll('.vd-tbl button'), function (b) { return b.offsetWidth; }).length};
+"""
+
+
+def real_length_clips():
+    """Clips like Mercer Island's (b14 escaped with these): an end reason with no spaces, six
+    turns, the display's IP as its name, a long transcript, a word longer than a column."""
+    add_row(REAL, "2026-12-04T18:05:12+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
+            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.8,
+            transcript="Can you show me the seasonal pies available at Pagliacci? Okay, that's how you do it. "
+                       "UW is better than Harvard for physics and computer science. "
+                       "Pneumonoultramicroscopicsilicovolcanoconiosis.")
+    dataset.set_ai_verdict(REAL, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
 
 def fixture_clips():
     add_row(FIRST, "2026-12-05T03:20:28+00:00", fired=1, end_reason="idle", user_turns=0,
@@ -1192,6 +1239,100 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                     "  var r = b.getBoundingClientRect(); return r.right <= w.right && r.left >= w.left; });"),
                     "an AI row's button sticks out of the card")
 
+    def in_the_hub(self):
+        """From now on, lay the page out as the hub shows it (see :data:`IN_THE_HUB`). With the
+        class vd-test-sb on <html>, as a browser with a classic 17 px scrollbar does."""
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": IN_THE_HUB})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+
+    def desktop(self, width, zoom=1.0, height=1080):
+        """A desktop browser ``width`` px wide at ``zoom`` (125% is 1.25): the page gets
+        width / zoom CSS px, drawn at zoom device px each, as browser zoom does."""
+        self.driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": round(width / zoom), "height": round(height / zoom), "deviceScaleFactor": zoom,
+            "mobile": False})
+
+    def test_the_table_fits_its_card_at_every_width(self):
+        """b14 escaped to Mercer Island with False wake cut off at the card's right edge, on a
+        1920 px window. The page sits in the hub's frame in a card at most 898 px wide, and with
+        real clips ("max_seconds", 6 turns; long transcripts) the columns' minimum widths added up
+        to 926 px, so the label column was clipped; between 641 and 760 px nothing fitted. Sweep
+        the desktop widths (601-1920 px, every 80 px plus the common ones and the breakpoints) and
+        125% and 150% zoom, in the hub's real container, with real-length clips, for All, Needs
+        you, an AI label (three buttons) and an open conflict (Confirm, False, Clear, the message
+        and Hide message), with and without a classic scrollbar: nothing in the table may reach
+        past the card's edges and the card may not scroll sideways."""
+        real_length_clips()
+        self.in_the_hub()
+        widths = sorted(set(range(601, 1921, 80)) | {640, 641, 760, 761, 800, 959, 960, 1280, 1366, 1440, 1536,
+                                                       1680, 1920})
+        sizes = [(w, 1.0) for w in widths] + [(1920, 1.25), (1920, 1.5), (1680, 1.25), (1680, 1.5),
+                                              (1440, 1.25), (1366, 1.25), (1280, 1.5)]
+        problems = []
+
+        def sweep(state, setup):
+            self.desktop(1920)
+            setup()
+            for scrollbar in (False, True):
+                self.js("document.documentElement.classList.toggle('vd-test-sb', arguments[0])", scrollbar)
+                for width, zoom in sizes:
+                    self.desktop(width, zoom)
+                    css = round(width / zoom)
+                    got = self.js(FITS)
+                    where = f"{state} at {width} px" + (f" {round(zoom * 100)}%" if zoom != 1 else "") + \
+                            (" with a scrollbar" if scrollbar else "")
+                    want = card_width(css) - (17 if scrollbar else 0)
+                    if abs(got["card"] - want) > 1:  # the emulation drifted from the hub's real container
+                        problems.append(f"{where}: the card is {got['card']} px, the hub's is {want} px")
+                    if got["n"] or got["scroll"] > 0:
+                        problems.append(f"{where}: card {got['card']} px, scrolls sideways {got['scroll']} px, "
+                                        f"{got['n']} elements stick out, e.g. {got['out']}")
+                    if got["buttons"] < 2:
+                        problems.append(f"{where}: no label buttons to check")
+            self.js("document.documentElement.classList.remove('vd-test-sb')")
+
+        sweep("All", lambda: self.open(""))
+        sweep("Needs you", lambda: self.open())
+        sweep("Labelled by AI", lambda: self.open("ai"))
+
+        def conflict():
+            self.open("unlabelled")
+            dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+            self.click(FIRST, "true")
+            self.until(lambda d: self.err(FIRST) == AI_FIRST, "the AI got there first", timeout=10)
+            self.settled()
+        sweep("An open conflict", conflict)
+        self.assertEqual(problems, [], "\n".join(problems[:40]) + f"\n({len(problems)} in all)")
+
+    def test_width_screenshots(self):
+        """For bdh-ux: the page as the hub shows it at 1280, 1440, 1680 and 1920 px and on a
+        phone, with real-length clips: All, an AI label and an open conflict."""
+        if not SHOTS:
+            self.skipTest("set VD_SHOTS to save screenshots")
+        real_length_clips()
+        self.in_the_hub()
+        for width in (1280, 1440, 1680, 1920, 390):
+            if width == 390:
+                self.viewport(390, 844)
+            else:
+                self.desktop(width)
+            self.open("")
+            self.js("document.getElementById('vd-tbl').scrollIntoView()")
+            self.shot(f"w{width}-all")
+            self.open("ai")
+            self.js("document.getElementById('vd-tbl').scrollIntoView()")
+            self.shot(f"w{width}-ai")
+            needs_you()
+            self.open("unlabelled")
+            dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+            self.click(FIRST, "true")
+            self.until(lambda d: self.err(FIRST) == AI_FIRST, "the AI got there first", timeout=10)
+            self.settled()
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", FIRST)
+            self.shot(f"w{width}-conflict")
+            self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").click()
+            self.until(lambda d: not self.busy(), "idle", timeout=15)
     def test_screenshots(self):
         """For bdh-ux: idle, pressed, stamp, exit, Undo bar, Undo restored, errors, empty, phone and
         reduced motion."""

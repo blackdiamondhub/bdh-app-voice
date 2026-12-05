@@ -6,16 +6,17 @@
 <style>
     .vd-sec { margin: 22px 4px 10px; color: var(--mut); font-size: 12.5px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
     .vd-tbl { width: 100%; border-collapse: collapse; font-size: 14.5px; }
-    .vd-tbl th { text-align: left; color: var(--mut); font-weight: 500; font-size: 13px; padding: 10px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-    .vd-tbl td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; transition: background-color .5s; }
+    /* The table must fit its card (at most 898 px inside the hub's frame) whatever the clips say:
+       no cell's text sets a minimum width (long words such as "max_seconds" break), so only the
+       time, the headers, the player and the buttons do, and those are sized to fit below. */
+    .vd-tbl th { text-align: left; color: var(--mut); font-weight: 500; font-size: 13px; padding: 10px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    .vd-tbl td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; transition: background-color .5s; overflow-wrap: anywhere; }
     .vd-tbl tr:last-child td { border-bottom: 0; }
     .vd-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
     .vd-tbl small { color: var(--mut); }
     .vd-ph { display: none; }
     .vd-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
-    .vd-tbl audio { display: block; height: 48px; width: 168px; }
-    /* Wide enough for True wake and False wake side by side (2 x ~130 px + 12 px gap + padding). */
-    .vd-tbl th.vd-lbl-h, .vd-tbl td.vd-lbl { min-width: 296px; }
+    .vd-tbl audio { display: block; height: 48px; width: 148px; }
     .vd-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; line-height: 1.55; }
     .vd-empty { padding: 22px 16px; font-size: 15px; }
     .vd-empty b { color: var(--fg); font-weight: 600; margin-right: 4px; }
@@ -170,8 +171,16 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-filters a.pulse { animation: none; }
         .vd-b.pressed { transform: none; }
     }
-    /* Phones: one card per clip, nothing behind sideways scrolling. */
-    @media (max-width: 640px) {
+    /* Narrower windows (the card under its full 898 px): the label buttons stack, one per line,
+       and the player narrows, so the table still fits the card. */
+    @media (min-width: 761px) and (max-width: 959px) {
+        .vd-acts { flex-direction: column; align-items: stretch; }
+        .vd-acts.three { grid-template-columns: minmax(136px, max-content); }
+        .vd-tbl audio { width: 136px; }
+    }
+    /* Phones and narrow windows (as the hub's settings, from 760 px): one card per clip,
+       nothing behind sideways scrolling. */
+    @media (max-width: 760px) {
         .vd-wrap { overflow-x: visible; }
         .vd-tbl, .vd-tbl tbody { display: block; }
         .vd-tbl thead { display: none; }
@@ -232,7 +241,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-ai button { width: 100%; justify-content: center; }
         .vd-ai form { flex: 1 1 100%; }
     }
-    @media (max-width: 640px) and (prefers-reduced-motion: reduce) {
+    @media (max-width: 760px) and (prefers-reduced-motion: reduce) {
         .vd-tbl tr.vd-row, .vd-tbl tr.vd-row.out, .vd-tbl tr.vd-row.come { transition: none; }
     }
 </style>
