@@ -3,6 +3,8 @@
 Set ``VD_SHOTS`` to a directory to also save the screenshots bdh-ux reviews
 (kiosk 1920x1080 and phone 390x844), from fixture clips only.
 """
+import copy
+import importlib.util
 import itertools
 import os
 import pathlib
@@ -16,9 +18,9 @@ from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import override_settings, tag
 from django.urls import reverse
 
-from voice import ai_review, dataset, views
+from voice import ai_review, clips, dataset, views
 from voice.tests.test_ai_review import SURE_WAKE
-from voice.tests.test_voice import _DataDir, add_row, hub_zone
+from voice.tests.test_voice import _DataDir, add_row, hub_zone, silence
 
 SHOTS = os.environ.get("VD_SHOTS")
 # Each test signs in under its own session cookie name, so nothing left over from an earlier test
@@ -32,6 +34,7 @@ FIRST = "20261205T032028-aac0ae3d"  # newest Needs-you clip: today, 7:20 PM Paci
 SECOND = "20261204T021500-bbbbbbbb"  # yesterday, 6:15 PM
 THIRD = "20261201T010500-cccccccc"  # Mon, Nov 30, 5:05 PM
 LABELLED = "20261130T000100-dddddddd"  # the AI's True wake
+REAL = "20261204T180512-eeeeeeee"  # real-length data (test_the_table_fits_its_card_at_every_width)
 
 # The element that scrolls the page (the hub scrolls <body> or a box, not always the window).
 SC = ("var sc = (function () { for (var n = document.getElementById('vd-pad').parentElement; n; n = n.parentElement) {"
@@ -74,6 +77,234 @@ LOSE_REPLY = SHORT_TIMEOUT + """
     };
 })();
 """
+
+
+# The page as the hub shows it: in the hub's frame, served by the app's own runtime, whose layout
+# (bdh_sdk/runtime/templates: base.html and hub_settings/_layout.html, .hst-embedded) has no section
+# nav and one column. The test server renders the hub's own layout instead, with its 290 px nav, so
+# the card was a different width from the real one below 1230 px. See ClipsReviewBrowserTests.in_the_hub.
+RUNTIME = pathlib.Path(importlib.util.find_spec("bdh_sdk.runtime").submodule_search_locations[0])
+
+
+def card_width(width):
+    """The clips card's inner width in the hub's frame, ``width`` CSS px wide (the frame is as wide as
+    the window). Measured on Mercer Island, 2026-12-05, /apps/voice/voice/dataset/ in Chromium at
+    390-1920 px: the frame equals the window, and the card is width - 50 up to 760 px, then
+    min(898, width - 58)."""
+    return width - 50 if width <= 760 else min(898, width - 58)
+
+
+# Whether the clips table fits: anything in it past the card's inner edges, a control past its row
+# or past the window, a button whose words wrap or spill out of it, sideways scrolling.
+FITS = """
+function name(e) {
+    return (e.id ? '#' + e.id : e.tagName.toLowerCase() + '.' + String(e.className && e.className.baseVal !== undefined
+            ? e.className.baseVal : e.className).trim().split(/\\s+/).join('.'));
+}
+function past(r, l, rt) { return r.right > rt + 0.5 || r.left < l - 0.5; }
+function shown(r) { return r.width > 0 && r.height > 0; }
+var card = document.querySelector('.vd-wrap'), c = card.getBoundingClientRect();
+var left = c.left + card.clientLeft, right = left + card.clientWidth, vw = document.documentElement.clientWidth;
+var out = [], wrapped = [];
+document.querySelectorAll('.vd-tbl, .vd-tbl *').forEach(function (e) {
+    var r = e.getBoundingClientRect();
+    if (shown(r) && past(r, left, right))
+        out.push('card: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (card ' + Math.round(left) + '-' + Math.round(right) + ')');
+});
+document.querySelectorAll('.vd-tbl tr.vd-row').forEach(function (row) {
+    var rr = row.getBoundingClientRect();
+    row.querySelectorAll('button, audio, a, .vd-err').forEach(function (e) {
+        var r = e.getBoundingClientRect();
+        if (shown(r) && past(r, rr.left, rr.right))
+            out.push('row: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (row ' + Math.round(rr.left) + '-' + Math.round(rr.right) + ')');
+    });
+});
+document.querySelectorAll('.hst-main button, .hst-main a, .hst-main audio, .hst-main input, .hst-main select').forEach(function (e) {
+    var r = e.getBoundingClientRect();
+    if (shown(r) && past(r, 0, vw)) out.push('window: ' + name(e) + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (window 0-' + vw + ')');
+});
+var buttons = 0;
+document.querySelectorAll('.vd-tbl button').forEach(function (b) {
+    var br = b.getBoundingClientRect();
+    if (!shown(br)) return;
+    buttons++;
+    var walk = document.createTreeWalker(b, NodeFilter.SHOW_TEXT), t;
+    while ((t = walk.nextNode())) {
+        if (!t.textContent.trim()) continue;
+        var rg = document.createRange(); rg.selectNodeContents(t);
+        var rs = [].filter.call(rg.getClientRects(), shown);
+        if (rs.length > 1) wrapped.push(name(b) + ' "' + b.textContent.trim() + '" on ' + rs.length + ' lines');
+        rs.forEach(function (r) {
+            if (past(r, br.left, br.right)) wrapped.push(name(b) + ' "' + b.textContent.trim() + '" spills out of its button');
+        });
+    }
+});
+var sc = document.scrollingElement;
+return {card: card.clientWidth, scroll: card.scrollWidth - card.clientWidth, page: sc.scrollWidth - sc.clientWidth,
+        out: out.slice(0, 3), n: out.length, wrapped: wrapped.slice(0, 3), nw: wrapped.length, buttons: buttons,
+        three: document.querySelectorAll('.vd-tbl .vd-acts.three').length,
+        hide: [].filter.call(document.querySelectorAll('.vd-tbl .vd-hide'), function (b) { return b.offsetWidth; }).length,
+        runtime: !!document.querySelector('.hst.hst-embedded') && !document.querySelector('.hst-nav'),
+        cols: [].map.call(document.querySelectorAll('.vd-tbl thead th'), function (h) { return Math.round(h.getBoundingClientRect().width); })};
+"""
+
+# Whether everything on the page stays inside what holds it: each element and each line of text
+# inside every card (.hst-card, the Undo bar) and every box that clips (overflow other than
+# visible) it sits in, and inside the window. A control can be cut off by its card without the page
+# scrolling sideways, so the page's scroll width alone doesn't show it.
+CONTAINED = """
+function name(e) {
+    return (e.id ? '#' + e.id : e.tagName.toLowerCase() + '.' + String(e.className && e.className.baseVal !== undefined
+            ? e.className.baseVal : e.className).trim().split(/\\s+/).join('.'));
+}
+function shown(r) { return r.width > 0.5 && r.height > 0.5; }
+var main = document.querySelector('.hst-main') || document.body, vw = document.documentElement.clientWidth;
+var holders = new Map();
+function holdersOf(e) {  // the cards and clipping boxes around e, inside the page's main column
+    if (holders.has(e)) return holders.get(e);
+    var list = [];
+    if (e !== main && e.parentElement) {
+        var p = e.parentElement, cs = getComputedStyle(p);
+        list = holdersOf(p).slice();
+        if (p !== main && (p.classList.contains('hst-card') || p.classList.contains('vd-snack') || cs.overflowX !== 'visible'))
+            list.push(p);
+    }
+    holders.set(e, list);
+    return list;
+}
+function inner(h) {
+    var r = h.getBoundingClientRect(), l = r.left + h.clientLeft;
+    return {l: l, r: l + h.clientWidth};
+}
+var out = [], n = 0;
+function check(what, r, e) {
+    if (!shown(r)) return;
+    if (r.left < -0.5 || r.right > vw + 0.5) {
+        n++; if (out.length < 4) out.push('window: ' + what + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (window 0-' + vw + ')');
+    }
+    holdersOf(e).forEach(function (h) {
+        var b = inner(h);
+        if (r.left < b.l - 0.5 || r.right > b.r + 0.5) {
+            n++; if (out.length < 4) out.push(name(h) + ': ' + what + ' ' + Math.round(r.left) + '-' + Math.round(r.right) + ' (' + name(h) + ' ' + Math.round(b.l) + '-' + Math.round(b.r) + ')');
+        }
+    });
+}
+function skip(e) {  // not shown, or on purpose outside the flow: screen-reader text, a leaving row
+    return !e.getClientRects().length || getComputedStyle(e).visibility === 'hidden' || e.closest('.vd-sr, tr.out, tr.vd-shut, tr.coming, [aria-hidden="true"]');
+}
+var all = main.querySelectorAll('*'), controls = 0;
+for (var i = 0; i < all.length; i++) {
+    var e = all[i];
+    if (skip(e)) continue;
+    if (e.matches('button, a, audio, input:not([type=hidden]), select')) controls++;
+    check(name(e), e.getBoundingClientRect(), e);
+}
+var walk = document.createTreeWalker(main, NodeFilter.SHOW_TEXT), t;
+while ((t = walk.nextNode())) {
+    if (!t.data.trim() || !t.parentElement || skip(t.parentElement)) continue;
+    // Text cut off on purpose, with an ellipsis (a long display name): its box is checked, not the
+    // letters it hides.
+    var pcs = getComputedStyle(t.parentElement);
+    if (pcs.textOverflow === 'ellipsis' && pcs.overflowX !== 'visible') continue;
+    var rg = document.createRange(); rg.selectNodeContents(t);
+    [].forEach.call(rg.getClientRects(), function (r) { check('text "' + t.data.trim().slice(0, 24) + '"', r, t.parentElement); });
+}
+return {n: n, out: out, controls: controls};
+"""
+
+# Whether ordinary words stay whole: in the short columns (time, room and IP, score, woke,
+# suggested) every word is on one line, and no line starts with punctuation; in free text (what was
+# said, what the AI heard, the AI card's messages) only a word longer than 20 letters may break.
+WORDS = """
+function shown(r) { return r.width > 0.5 && r.height > 0.5; }
+var bad = [], n = 0, words = 0;
+function words_in(el, freeText) {
+    var walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), t, prevTop = null;
+    while ((t = walk.nextNode())) {
+        if (!t.parentElement || !t.parentElement.getClientRects().length) continue;
+        var re = /\\S+/g, m;
+        while ((m = re.exec(t.data))) {
+            var rg = document.createRange(); rg.setStart(t, m.index); rg.setEnd(t, m.index + m[0].length);
+            var tops = [];
+            [].forEach.call(rg.getClientRects(), function (r) {
+                if (shown(r) && !tops.some(function (y) { return Math.abs(y - r.top) < 2; })) tops.push(r.top);
+            });
+            if (!tops.length) continue;
+            words++;
+            var why = null;
+            if (tops.length > 1 && !(freeText && m[0].length > 20)) why = 'on ' + tops.length + ' lines';
+            else if (!freeText && /^[\\u00b7,.;:!?)\\]\\u201d\\u2019%]/.test(m[0]) && (prevTop === null || Math.abs(prevTop - tops[0]) > 2))
+                why = 'starts a line';
+            if (why) { n++; if (bad.length < 4) bad.push('"' + m[0] + '" ' + why + ' in ' + el.className); }
+            prevTop = tops[tops.length - 1];
+        }
+    }
+}
+document.querySelectorAll('.vd-tbl td.vd-when, .vd-tbl td.vd-score, .vd-tbl td.vd-woke, .vd-tbl td.vd-sug').forEach(function (c) { words_in(c, false); });
+document.querySelectorAll('.vd-tbl td.vd-tx, .vd-tbl .vd-state, .vd-ai .txt').forEach(function (c) { words_in(c, true); });
+return {n: n, bad: bad, words: words};
+"""
+
+# Keeps the Undo bar open (it closes after 6 s) while a test changes the window's size.
+HOLD_SNACK = """
+(function () {
+    var st = window.setTimeout;
+    window.setTimeout = function (fn, ms) {
+        return st.apply(window, [fn, ms === 6000 ? 600000 : ms].concat([].slice.call(arguments, 2)));
+    };
+})();
+"""
+REAL_AI = "20261203T190233-ffffffff"  # real-length data, labelled by the AI (three buttons)
+# Displays with long names (listen.py keeps up to 64 letters of a display's name): the reviewer's
+# 27-letter one, 64 letters with spaces (labelled by the AI) and 64 letters with none.
+NAMED = "20261204T171101-a1a1a1a1"
+NAMED_AI = "20261203T171202-b2b2b2b2"
+NAMED_LONG = "20261204T161303-c3c3c3c3"
+NAME_27 = "UpstairsGuestBedroomDisplay"
+NAME_64 = "Upstairs guest bedroom display, by the window over the back yard"
+NAME_64_UNBROKEN = "UpstairsGuestBedroomDisplayByTheWindowOverlookingTheBackGardenXY"
+assert len(NAME_27) == 27 and len(NAME_64) == len(NAME_64_UNBROKEN) == 64
+# Whether each display name shows whole or stops with an ellipsis, with the whole name as its
+# tooltip, and how many are cut short.
+NAMES = """
+var out = {names: 0, cut: 0, bad: []};
+document.querySelectorAll('.vd-tbl .vd-scr').forEach(function (s) {
+    if (!s.getClientRects().length || s.closest('tr.out, tr.vd-shut, tr.coming')) return;
+    out.names++;
+    if (s.scrollWidth > s.clientWidth + 0.5) out.cut++;
+    if (s.getAttribute('title') !== s.textContent) out.bad.push(s.textContent.slice(0, 24) + ' (title "' + s.getAttribute('title') + '")');
+});
+return out;
+"""
+# An AI service's error as it comes: one long unbroken word (a URL with its query).
+LONG_ERROR = ("ServiceRequestError: https://westus2.stt.speech.microsoft.com/speech/recognition/conversation/"
+              "cognitiveservices/v1?language=en-US&format=detailed&profanity=raw&wordLevelTimestamps=true"
+              "&X-ConnectionId=" + "0f3c9a7e5b2d41c8a6e9f0b1c2d3e4f5" * 5)
+
+
+def real_length_clips():
+    """Clips like Mercer Island's (b14 escaped with these): an end reason with no spaces, six
+    turns, the display's IP as its name, a long transcript, a word longer than a column. One needs
+    you, one the AI labelled (Confirm, the other label and Clear)."""
+    transcript = ("Can you show me the seasonal pies available at Pagliacci? Okay, that's how you do it. "
+                  "UW is better than Harvard for physics and computer science. "
+                  "Pneumonoultramicroscopicsilicovolcanoconiosis.")
+    add_row(REAL, "2026-12-04T18:05:12+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
+            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.8, transcript=transcript)
+    dataset.set_ai_verdict(REAL, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
+    add_row(REAL_AI, "2026-12-03T19:02:33+00:00", fired=1, end_reason="max_seconds", user_turns=6, replies=6,
+            screen="192.168.1.99", ip="192.168.1.99", word="hey_juniper", score=0.93, transcript=transcript)
+    dataset.set_ai_verdict(REAL_AI, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+    # Named displays: their names must not widen the table (b15 before round 3: 61-72 px too wide).
+    for clip_id, at, name in ((NAMED, "2026-12-04T17:11:01+00:00", NAME_27),
+                              (NAMED_AI, "2026-12-03T17:12:02+00:00", NAME_64),
+                              (NAMED_LONG, "2026-12-04T16:13:03+00:00", NAME_64_UNBROKEN)):
+        add_row(clip_id, at, fired=1, end_reason="max_seconds", user_turns=6, replies=6, screen=name,
+                ip="192.168.10.195", word="hey_juniper", score=0.81, transcript=transcript)
+        if clip_id == NAMED_AI:
+            dataset.set_ai_verdict(clip_id, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        else:
+            dataset.set_ai_verdict(clip_id, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
 
 
 def fixture_clips():
@@ -1191,6 +1422,302 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                     "return [].every.call(document.querySelectorAll('.vd-acts .vd-b'), function (b) {"
                     "  var r = b.getBoundingClientRect(); return r.right <= w.right && r.left >= w.left; });"),
                     "an AI row's button sticks out of the card")
+
+    def in_the_hub(self):
+        """Render the page as production does: with the app runtime's own templates and static
+        files (base.html, hub_settings/_layout.html) ahead of the hub's, so the card has the real
+        container (no settings nav, one column). The window then stands for the hub's frame,
+        which is as wide as the browser window (measured on Mercer Island)."""
+        templates = copy.deepcopy(settings.TEMPLATES)
+        templates[0]["DIRS"] = [str(RUNTIME / "templates"), *templates[0].get("DIRS", [])]
+        runtime = override_settings(TEMPLATES=templates,
+                                    STATICFILES_DIRS=[str(RUNTIME / "static"), *settings.STATICFILES_DIRS])
+        runtime.enable()
+        self.addCleanup(runtime.disable)
+
+    def desktop(self, width, zoom=1.0, height=1080):
+        """A desktop browser ``width`` px wide at ``zoom`` (125% is 1.25): the page gets
+        width / zoom CSS px, drawn at zoom device px each, as browser zoom does."""
+        self.driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": round(width / zoom), "height": round(height / zoom), "deviceScaleFactor": zoom,
+            "mobile": False})
+
+    def contained(self, where):
+        """What on the page sticks out of its card, of a box that clips it, or of the window."""
+        got = self.js(CONTAINED)
+        return [f"{where}: {got['n']} things stick out of what holds them, e.g. {got['out']}"] if got["n"] else []
+
+    def whole_words(self, where):
+        """Which ordinary words are split over two lines, or which lines start with punctuation."""
+        got = self.js(WORDS)
+        return [f"{where}: {got['n']} words split or misplaced, e.g. {got['bad']}"] if got["n"] else []
+
+    def display_names(self, where, need=0):
+        """Whether the display names show (at least ``need`` of them, ``need`` cut short with an
+        ellipsis) with the whole name as their tooltip."""
+        got = self.js(NAMES)
+        out = [f"{where}: display names without the whole name as their tooltip: {got['bad']}"] if got["bad"] else []
+        if got["names"] < need or got["cut"] < need:
+            out.append(f"{where}: display names: {got['names']} shown, {got['cut']} cut short (wanted {need})")
+        return out
+
+    SIZES = ([(w, 1.0) for w in sorted(set(range(601, 1921, 80)) | {
+        390, 640, 641, 700, 760, 761, 800, 880, 958, 959, 960, 961, 1024, 1280, 1366, 1440, 1536, 1680, 1920}
+        | {w - 17 for w in (777, 976, 1280, 1440, 1680, 1920)})]  # 17 px less: a classic scrollbar
+        + [(1920, 1.25), (1920, 1.5), (1680, 1.25), (1680, 1.5), (1440, 1.25), (1366, 1.25), (1280, 1.25), (1280, 1.5)])
+
+    @staticmethod
+    def where(state, width, zoom):
+        return f"{state} at {width} px" + (f" {round(zoom * 100)}% ({round(width / zoom)} CSS px)" if zoom != 1 else "")
+
+    @staticmethod
+    def report(problems, states, sizes):
+        summary = [f"{s}: {len({p.split(':')[0] for p in problems if p.startswith(s + ' at ')})} of "
+                   f"{len(sizes)} sizes fail" for s in states]
+        shown = [p for p in problems if ": could not set it up at " in p]
+        shown += [p for s in states for p in [q for q in problems if q.startswith(s + " at ")][:8]]
+        kinds = {"sideways": "scrolls sideways", "contained": "stick out of what holds", "words": "words split",
+                 "buttons wrap": "words wrap or spill", "names": "display names", "setup": "could not set it up"}
+        tally = ", ".join(f"{k} {sum(v in p for p in problems)}" for k, v in kinds.items())
+        return "\n".join(summary + shown) + f"\n({len(problems)} problems in all: {tally})"
+
+    def test_the_table_fits_its_card_at_every_width(self):
+        """b14 escaped to Mercer Island with False wake cut off at the card's right edge, on a
+        1920 px window. The page sits in the hub's frame in a card at most 898 px wide, and with
+        real clips ("max_seconds", 6 turns; long transcripts) the columns' minimum widths added up
+        to 926 px, so the label column was clipped; between 641 and 760 px nothing fitted.
+
+        In the runtime's real layout, with real-length clips, sweep a phone-width window (390 px),
+        the desktop widths (601-1920 px every 80 px, the common ones, both sides of each
+        breakpoint, 17 px less for a classic scrollbar) and 125% and 150% zoom, for All, Needs you,
+        Labelled by AI (three buttons) and an open conflict (Confirm, False wake, Clear, the message
+        and Hide message, opened at 1920, 959 and 761 px). Nothing in the table may reach past the
+        card, no control past its row; nothing on the page past its card, a box that clips it or the
+        window; no button's words may wrap or spill; neither the card nor the page may scroll
+        sideways; and the short columns' words stay whole (only a long word in what was said or
+        heard may break), with no line starting with punctuation. Displays named at the 64-letter
+        limit (and the reviewer's 27-letter "UpstairsGuestBedroomDisplay") stop with an ellipsis,
+        the whole name in their tooltip, and never widen the table."""
+        real_length_clips()
+        self.in_the_hub()
+        sizes = self.SIZES
+        problems, states = [], []
+
+        def sweep(state, setup, three=0, hide=0, start=1920):
+            states.append(state)
+            self.desktop(start)
+            try:
+                setup()
+            except Exception as e:  # e.g. a button out of reach behind the card's edge
+                problems.append(f"{state}: could not set it up at {start} px: {type(e).__name__}: "
+                                f"{str(e).splitlines()[0] if str(e) else ''}")
+                return
+            for width, zoom in sizes:
+                self.desktop(width, zoom)
+                css = round(width / zoom)
+                got = self.js(FITS)
+                where = self.where(state, width, zoom)
+                if not got["runtime"]:
+                    problems.append(f"{where}: not the runtime's layout")
+                if abs(got["card"] - card_width(css)) > 1:  # the test drifted from the hub's real container
+                    problems.append(f"{where}: the card is {got['card']} px, the hub's is {card_width(css)} px")
+                if got["n"] or got["scroll"] > 0 or got["page"] > 0:
+                    problems.append(f"{where}: card {got['card']} px, scrolls sideways {got['scroll']} px "
+                                    f"(page {got['page']} px), {got['n']} things stick out, e.g. {got['out']}, "
+                                    f"columns {got['cols']}")
+                if got["nw"]:
+                    problems.append(f"{where}: {got['nw']} buttons' words wrap or spill, e.g. {got['wrapped']}")
+                if got["buttons"] < 2 or got["three"] < three or got["hide"] < hide:
+                    problems.append(f"{where}: missing what it checks ({got['buttons']} buttons, "
+                                    f"{got['three']} three-button rows, {got['hide']} Hide message)")
+                problems.extend(self.contained(where))
+                problems.extend(self.whole_words(where))
+                problems.extend(self.display_names(where, need=1))
+
+        sweep("All", lambda: self.open(""))
+        sweep("Needs you", lambda: self.open())
+        sweep("Labelled by AI", lambda: self.open("ai"), three=2)
+
+        def conflict():
+            needs_you()
+            self.open("unlabelled")
+            dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+            self.click(FIRST, "true")
+            self.until(lambda d: self.err(FIRST) == AI_FIRST, "the AI got there first", timeout=10)
+            self.settled()
+        sweep("An open conflict", conflict, three=1, hide=1)
+        # Hide message takes Clear's width when the message appears: open it where Clear is
+        # widest (stacked) and narrowest, then sweep.
+        sweep("A conflict opened at 959 px", conflict, three=1, hide=1, start=959)
+        sweep("A conflict opened at 761 px", conflict, three=1, hide=1, start=761)
+        if problems:
+            self.fail(self.report(problems, states, sizes))
+
+    def elapsed_time_shown(self, clip_id):
+        """Whether Chromium's player for ``clip_id`` shows the elapsed time (it drops it, without
+        a sign, when the player is narrower than about 144 px)."""
+        self.driver.execute_cdp_cmd("DOM.getDocument", {"depth": 0})
+        audio = self.driver.execute_cdp_cmd("Runtime.evaluate", {
+            "expression": f"document.querySelector('#c-{clip_id} audio')"})["result"]["objectId"]
+        node = self.driver.execute_cdp_cmd("DOM.describeNode", {"objectId": audio, "depth": -1, "pierce": True})["node"]
+
+        def find(n):
+            a = n.get("attributes", [])
+            if "pseudo" in a and a[a.index("pseudo") + 1] == "-webkit-media-controls-current-time-display":
+                return n
+            for c in n.get("children", []) + n.get("shadowRoots", []):
+                if (got := find(c)):
+                    return got
+        shown = find(node)
+        if not shown:
+            return False
+        try:
+            return self.driver.execute_cdp_cmd("DOM.getBoxModel", {"backendNodeId": shown["backendNodeId"]})["model"]["width"] > 0
+        except Exception:  # no box: not shown
+            return False
+
+    def test_the_player_shows_the_elapsed_time_while_playing(self):
+        """Narrowed to 136 px to fit the table, the player dropped the elapsed time while it
+        played (it shows from about 144 px). At every layout it keeps it."""
+        real_length_clips()
+        self.in_the_hub()
+        dataset.wav_path(REAL).write_bytes(clips.wav_bytes(silence(20)))
+        missing = []
+        for width in (390, 760, 761, 959, 960, 1280, 1920):
+            self.desktop(width)
+            self.open()
+            self.js("var a = document.querySelector('#c-' + arguments[0] + ' audio'); a.muted = true; a.play();", REAL)
+            self.until(lambda d: self.js("var a = document.querySelector('#c-' + arguments[0] + ' audio');"
+                                         "return !a.paused && a.currentTime > 0.5", REAL), "playing", timeout=10)
+            if not self.elapsed_time_shown(REAL):
+                player = self.js("return document.querySelector('#c-' + arguments[0] + ' audio')"
+                                 ".getBoundingClientRect().width", REAL)
+                missing.append(f"{width} px (player {player} px)")
+            self.js("document.querySelector('#c-' + arguments[0] + ' audio').pause();", REAL)
+        self.assertEqual(missing, [], "the player hides the elapsed time while playing")
+
+    def test_every_state_stays_in_its_cards(self):
+        """Not just the table: the AI card (reviewing, or with a service's error that is one long
+        word), the empty list, a "Not saved" message and the Undo bar keep everything inside its
+        card and the window at every size, and the short columns keep their words whole. The
+        check itself catches a control pushed past its card's edge without the page scrolling
+        (the AI review button 30 px right at 601 px)."""
+        real_length_clips()
+        self.in_the_hub()
+        sizes = self.SIZES
+        problems, states = [], []
+        # The checker sees what the page's scroll width doesn't.
+        self.desktop(601)
+        self.open()
+        self.js("var b = document.getElementById('vd-ai-btn'); b.style.position = 'relative'; b.style.left = '30px';")
+        caught = self.contained("the AI review button moved 30 px right at 601 px")
+        self.assertTrue(caught and "#vd-ai-btn" in caught[0], caught)
+
+        def status(running):
+            return lambda: {"running": running, "done": 1, "total": 4, "pending": 3, "started_at": 1764900000,
+                            "finished_at": None if running else 1764900060, "applied": 0, "needs_review": 1,
+                            "errors": 1, "last_error": LONG_ERROR}
+
+        def sweep(state, setup, check=None, names=1):
+            states.append(state)
+            self.desktop(1920)
+            try:
+                setup()
+            except Exception as e:
+                problems.append(f"{state}: could not set it up at 1920 px: {type(e).__name__}: "
+                                f"{str(e).splitlines()[0] if str(e) else ''}")
+                return
+            for width, zoom in sizes:
+                self.desktop(width, zoom)
+                # Crossing a breakpoint slides the Undo bar to its new place: measure where it stops.
+                self.until(lambda d: self.js("return !document.getAnimations().some(function (a) {"
+                                             " return a instanceof CSSTransition && a.playState === 'running'; })"),
+                           "transitions end", timeout=5)
+                where = self.where(state, width, zoom)
+                if check and not check():
+                    problems.append(f"{where}: missing what it checks")
+                problems.extend(self.contained(where))
+                problems.extend(self.whole_words(where))
+                problems.extend(self.display_names(where, need=names))
+
+        # While a run goes on, the page's poll rewrites the "So far" line every 3 s without the
+        # error, so the long error is checked on the finished run.
+        with patch.object(ai_review, "status", side_effect=status(True)):
+            sweep("AI reviewing", lambda: self.open(),
+                  lambda: self.driver.find_element("id", "vd-ai-bar").is_displayed())
+        with patch.object(ai_review, "status", side_effect=status(False)):
+            sweep("AI finished, with an error", lambda: self.open(),
+                  lambda: LONG_ERROR in self.driver.find_element("id", "vd-ai-last").get_attribute("textContent"))
+        sweep("Empty", lambda: self.open("false"), lambda: self.driver.find_element("id", "vd-empty").is_displayed(),
+              names=0)
+
+        def not_saved():
+            needs_you()
+            self.open()
+            self.gate.fail = True
+            try:
+                self.click(REAL, "true")
+                self.until(lambda d: d.find_element("css selector", f"#c-{REAL} .vd-err").is_displayed(), "error")
+            finally:
+                self.gate.fail = False
+            self.settled()
+        sweep("Not saved", not_saved, lambda: self.driver.find_element("css selector", f"#c-{REAL} .vd-err").is_displayed())
+        # The Undo bar, held open while the sizes change (it closes after 6 s).
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": HOLD_SNACK})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+
+        def undo_bar():
+            needs_you()
+            self.open()
+            self.click(REAL, "true")
+            self.until(lambda d: self.snack_text(), "Undo bar", timeout=10)
+            self.settled()
+        sweep("The Undo bar", undo_bar, lambda: self.snack().is_displayed())
+        if problems:
+            self.fail(self.report(problems, states, sizes))
+    def test_width_screenshots(self):
+        """For bdh-ux: the page as the hub shows it at 760, 761, 959, 960, 1280, 1440, 1680 and
+        1920 px and on a phone, with real-length clips: All, an AI label and an open conflict."""
+        if not SHOTS:
+            self.skipTest("set VD_SHOTS to save screenshots")
+        real_length_clips()
+        self.in_the_hub()
+        for width in (1920, 1680, 1440, 1280, 960, 959, 761, 760, 390):
+            if width == 390:
+                self.viewport(390, 844)
+            else:
+                self.desktop(width)
+            self.open("")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL)
+            self.shot(f"w{width}-all")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'start'})", NAMED)
+            self.shot(f"w{width}-named")
+            self.open("ai")
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", REAL_AI)
+            self.shot(f"w{width}-ai")
+            needs_you()
+            self.open("unlabelled")
+            dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+            self.click(FIRST, "true")
+            self.until(lambda d: self.err(FIRST) == AI_FIRST, "the AI got there first", timeout=10)
+            self.settled()
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'center'})", FIRST)
+            self.shot(f"w{width}-conflict")
+            self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").click()
+            self.until(lambda d: not self.busy(), "idle", timeout=15)
+        # The AI card with a service's error that is one long word.
+        status = {"running": False, "done": 4, "total": 4, "pending": 3, "started_at": 1764900000,
+                  "finished_at": 1764900060, "applied": 0, "needs_review": 1, "errors": 1, "last_error": LONG_ERROR}
+        with patch.object(ai_review, "status", return_value=status):
+            for width in (1920, 390):
+                if width == 390:
+                    self.viewport(390, 844)
+                else:
+                    self.desktop(width)
+                self.open()
+                self.js("document.getElementById('vd-ai').scrollIntoView({block: 'center'})")
+                self.shot(f"w{width}-ai-error")
 
     def test_screenshots(self):
         """For bdh-ux: idle, pressed, stamp, exit, Undo bar, Undo restored, errors, empty, phone and
