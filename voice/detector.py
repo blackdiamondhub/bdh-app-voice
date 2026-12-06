@@ -148,13 +148,21 @@ class Detector:
 
 
 def read_wav(path):
-    """16 kHz mono 16-bit WAV samples as int16."""
+    """16 kHz mono 16-bit WAV samples as int16.
+
+    Raises ValueError for any other format, or a file cut short (fewer samples than its header
+    says: a copy or a write that didn't finish).
+    """
     import wave
 
     with wave.open(str(path), "rb") as f:
         if f.getframerate() != SAMPLE_RATE or f.getnchannels() != 1 or f.getsampwidth() != 2:
             raise ValueError(f"{path}: need 16 kHz mono 16-bit")
-        return np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.int16)
+        frames = f.getnframes()
+        data = f.readframes(frames)
+    if len(data) != frames * 2:
+        raise ValueError(f"{path}: truncated ({len(data) // 2} of {frames} samples)")
+    return np.frombuffer(data, dtype="<i2").astype(np.int16)
 
 
 def score_clip(samples, word=DEFAULT_WORD, padding=1.0):

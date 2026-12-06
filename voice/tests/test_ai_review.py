@@ -22,7 +22,8 @@ from django.urls import reverse
 from django.utils.html import escape
 
 from voice import ai_review, clips, config, dataset, views
-from voice.detector import SAMPLE_RATE
+from voice.detector import SAMPLE_RATE, read_wav
+from voice.redaction import REDACTED, redact
 from voice.tests import speech_live
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
 
@@ -1013,8 +1014,9 @@ class ReviewTests(_Clips, SimpleTestCase):
         other = self.clip("20261130T000000-0000000a")
         with patch.object(type(dataset.wav_path(other)), "read_bytes", side_effect=PermissionError("denied")):
             self.assertEqual(self.review("Hey Juniper", clip_id=other)[0], dataset.AI_NO_AUDIO)
-        self.assertEqual(dataset.get(other)["ai_error_kind"], ai_review.CLIP_DAMAGED)  # back once rewritten
-        self.assertNotIn(other, dataset.to_review())
+            self.assertEqual(dataset.get(other)["ai_error_kind"], ai_review.CLIP_DAMAGED)  # there, unreadable
+            self.assertNotIn(other, dataset.to_review())  # still unreadable: skipped
+        self.assertIn(other, dataset.to_review())  # readable again: reviewed again
 
     def test_every_call_failed(self):
         self.clip(CLIP)
@@ -1186,8 +1188,20 @@ class ErrorKindTests(_Clips, SimpleTestCase):
         self.assertEqual(m["error"], {
             "heading": "10 clips not checked:",
             "lines": ["4\u00a0· Azure Speech didn't answer in time", "2\u00a0· Azure Speech was too busy",
-                      "2\u00a0· Azure Speech had a problem on its side", "and 2 more"],
+                      "2\u00a0· Azure Speech had a problem on its side", "2\u00a0· Other reasons"],
             "advice": "Press Review with AI again. If it keeps happening, check the hub's internet connection."})
+        # One kind left over: its own line, not "1 · Other reasons" (four lines at most).
+        four = ai_review.describe({"kinds": {ai_review.TIMEOUT: 4, ai_review.SERVICE: 2, ai_review.BUSY: 2,
+                                             ai_review.KEY: 1}})
+        self.assertEqual(four["error"]["lines"][3], "1\u00a0· Azure Speech didn't accept the key")
+        self.assertEqual(len(four["error"]["lines"]), 4)
+        for counts in ({ai_review.TIMEOUT: 4, ai_review.SERVICE: 2, ai_review.BUSY: 2, ai_review.UNEXPECTED: 1,
+                        ai_review.KEY: 1}, {k: 1 for k in ai_review.KINDS if k not in ai_review.SKIP_KINDS
+                                            and k != ai_review.CRASHED}):
+            lines = ai_review.describe({"kinds": counts})["error"]["lines"]
+            self.assertLessEqual(len(lines), 4)
+            # The lines add up to the heading's total: every number counts clips.
+            self.assertEqual(sum(int(line.split("\u00a0")[0]) for line in lines), sum(counts.values()))
         self.assertEqual(m["skipped"], ["2 clips skipped: their audio is no longer on the hub.",
                                         "1 clip skipped: its audio file is damaged. Label it yourself under "
                                         "“Unlabelled”."])
@@ -1309,6 +1323,78 @@ class SkippedClipTests(_Clips, SimpleTestCase):
         self.assertEqual(dataset.get(gone)["ai_decision"], dataset.AI_NO_AUDIO)
         dataset.set_label(gone, "false")
         self.assertEqual(dataset.get(gone)["label"], "false")
+
+    def test_a_truncated_wav_is_damaged(self):
+        """A copy cut short (its header says more samples than there are) isn't sent half-heard:
+        it is skipped as damaged."""
+        self.clip(CLIP)
+        path = dataset.wav_path(CLIP)
+        good = path.read_bytes()
+        path.write_bytes(good[:len(good) // 2])
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            read_wav(path)
+        got, speech = self.review("Hey Juniper")
+        self.assertEqual((got, dataset.get(CLIP)["ai_error_kind"], speech.calls),
+                         (dataset.AI_NO_AUDIO, ai_review.CLIP_DAMAGED, []))
+        self.assertEqual(dataset.to_review(), [])
+        path.write_bytes(good)
+        self.assertEqual(len(read_wav(path)), len(LOUD))  # the whole file: fine
+
+    def test_a_restored_file_with_its_old_time_is_reviewed_again(self):
+        """The audio decides, not its time: a good copy restored with the damaged file's size and
+        modification time (cp -p, a backup) is reviewed again."""
+        self.clip(CLIP)
+        path = dataset.wav_path(CLIP)
+        good = path.read_bytes()
+        old = path.stat().st_mtime_ns - 3_600_000_000_000  # an hour before the skip
+        path.write_bytes(b"XXXX" + good[4:])  # the same size, not a WAV
+        os.utime(path, ns=(old, old))
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+        self.assertEqual(dataset.get(CLIP)["ai_error_kind"], ai_review.CLIP_DAMAGED)
+        self.assertEqual(dataset.to_review(), [])
+        path.write_bytes(good)
+        os.utime(path, ns=(old, old))  # restored, time and all
+        self.assertEqual(dataset.to_review(), [CLIP])
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_APPLIED)
+        self.assertIsNone(dataset.get(CLIP)["ai_audio_sig"])
+
+    def test_an_unchanged_damaged_file_stays_skipped(self):
+        """However often runs look, and even when the file is touched after the skip."""
+        self.clip(CLIP)
+        path = dataset.wav_path(CLIP)
+        path.write_bytes(b"RIFF nope")
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+        later = time.time() + 3600
+        os.utime(path, (later, later))
+        for _ in range(3):
+            self.assertEqual(dataset.to_review(), [])
+        speech = FakeSpeech("Hey Juniper")
+        self.assertEqual(ai_review.start(self.cfg, "k", speech), "nothing")
+        self.assertEqual(speech.calls, [])
+
+    def test_only_a_missing_file_is_gone(self):
+        """Any other read failure is a file that is there but unreadable: damaged (a run doesn't
+        retry it until it changes), never "no longer on the hub"."""
+        for exc, kind in ((FileNotFoundError(2, "No such file"), ai_review.CLIP_GONE),
+                          (PermissionError(13, "Permission denied"), ai_review.CLIP_DAMAGED),
+                          (IsADirectoryError(21, "Is a directory"), ai_review.CLIP_DAMAGED),
+                          (OSError(5, "Input/output error"), ai_review.CLIP_DAMAGED),
+                          (ValueError("need 16 kHz mono 16-bit"), ai_review.CLIP_DAMAGED)):
+            with self.subTest(exc=exc):
+                self.assertEqual(ai_review.clip_kind(exc), kind)
+                self.clip(CLIP)
+                with patch.object(ai_review, "read_wav", side_effect=exc):
+                    self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+                self.assertEqual(dataset.get(CLIP)["ai_error_kind"], kind)
+
+    def test_a_skip_from_before_fingerprints_is_tried_once_more(self):
+        self.clip(CLIP)
+        dataset.wav_path(CLIP).write_bytes(b"RIFF nope")
+        self.review("Hey Juniper")
+        raw("UPDATE clips SET ai_audio_sig = NULL WHERE id = ?", (CLIP,))  # as an earlier b16 left it
+        self.assertEqual(dataset.to_review(), [CLIP])
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+        self.assertEqual(dataset.to_review(), [])
 
 
 class RunTableMigrationTests(_DataDir, SimpleTestCase):
@@ -1903,7 +1989,7 @@ class NoRawTextTests(_Clips, TestCase):
         card, data = self.card()
         self.assertPlain(card, data)
         self.assertIn("7 clips not checked:", card)
-        self.assertIn("and 4 more", card)
+        self.assertIn("4\u00a0· Other reasons", card)
         self.assertIn("1 clip skipped: its audio file is damaged.", card)
         self.assertNotIn(DETAIL, card)
         self.assertIn(DETAIL, dataset.get(ids[3])["ai_error"])  # the raw detail stays in the index, for support
@@ -1951,4 +2037,129 @@ class NoRawTextTests(_Clips, TestCase):
         card, data = self.card()
         self.assertIn("The last review stopped part-way", card)
         self.assertNotIn('class="vd-ai-err"', card)
-        self.assertEqual(json.loads(data)["interrupted"], True)
+        self.assertEqual(json.loads(data)["interrupted"], True)# Credentials as a failure might quote them: the key itself (32 hex, as Azure's are), a bearer token
+# (a JWT) and a token in a URL. None may reach the log, the index, the page, the JSON or the export.
+SECRET = "5ec7e7a1b2c3d4e5f60718293a4b5c6d"
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJodWIifQ.c2lnbmF0dXJlLXNlbnRpbmVs"
+QUERY_TOKEN = "qT0kenSentinel42"
+SENTINELS = (SECRET, JWT, QUERY_TOKEN, "eyJhbGci", "c2lnbmF0dXJl")
+
+
+def leaky():
+    return RuntimeError(
+        f"InvalidHandshake: GET wss://westus3.stt.speech.microsoft.com/speech/v1?language=en-US&token={QUERY_TOKEN} "
+        f"headers {{'Ocp-Apim-Subscription-Key': '{SECRET}', 'Authorization': 'Bearer {JWT}'}} "
+        "ConnectionId: 4f1c2d9e8b7a4c3d9e8f7a6b5c4d3e2f")
+
+
+class RedactTests(SimpleTestCase):
+    def test_credentials_are_taken_out(self):
+        key84 = "A1b2C3d4" * 10 + "E5f6"  # the length of Azure's newer keys
+        cases = [  # (text, what must go)
+            ("Ocp-Apim-Subscription-Key: abcDEF123", "abcDEF123"),
+            ("{'Ocp-Apim-Subscription-Key': 'abcDEF123'}", "abcDEF123"),
+            ('"authorization": "Bearer abc.def-ghi"', "abc.def-ghi"),
+            ("Authorization: Bearer abc.def-ghi", "abc.def-ghi"),
+            ("sent Bearer abc.def-ghi", "abc.def-ghi"),
+            ("GET /v1?language=en&key=abcDEF123&x=1", "abcDEF123"),
+            ("wss://h/v1?token=abcDEF123", "abcDEF123"),
+            ("wss://h/v1?access_token=abcDEF123#x", "abcDEF123"),
+            ("api_key=abcDEF123", "abcDEF123"), ("subscription-key: abcDEF123", "abcDEF123"),
+            ("got " + JWT, "eyJ"), ("key " + key84 + " refused", key84),
+        ]
+        for text, secret in cases:
+            with self.subTest(text):
+                out = redact(text)
+                self.assertNotIn(secret, out)
+                self.assertIn(REDACTED, out)
+        self.assertEqual(redact("refused s3cr3tvalue here", "s3cr3tvalue"), f"refused {REDACTED} here")
+        self.assertEqual(redact("x", "", None, "ab"), "x")  # no secret, or too short to be one
+        self.assertEqual(redact(None), "")
+
+    def test_the_support_detail_stays(self):
+        """A URL's host and path, a status, a ConnectionId: support needs them, and they aren't secret."""
+        self.assertEqual(redact(DETAIL), DETAIL)
+        for text in ("server rejected WebSocket connection: HTTP 401",
+                     'File "/usr/local/lib/python3.12/site-packages/websockets/asyncio/client.py", line 9',
+                     "TimeoutError: Azure Speech didn't answer within 30 s"):
+            self.assertEqual(redact(text), text)
+
+
+class SecretTests(_Clips, TestCase):
+    """A failure that quotes a credential: it is taken out before the detail is logged or stored,
+    so the page, the row and Undo replies, the progress JSON, the index and the export never hold it."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.force_login(self.admin)
+        p = patch.object(config, "speech_key", return_value=SECRET)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def assertClean(self, text, where):
+        for s in SENTINELS:
+            self.assertNotIn(s, text, f"{s[:8]}... in {where}")
+
+    def test_no_credential_anywhere(self):
+        ids = ids_for(4, "e")
+        for clip_id in ids:
+            self.clip(clip_id)
+        dataset.wav_path(ids[3]).write_bytes(b"RIFF nope")  # a skip, too
+        with patch.object(ai_review, "MAX_ERRORS_IN_A_ROW", 100), self.assertLogs("voice.ai_review", "INFO") as logs:
+            ai_review.run(ids, self.cfg, SECRET, FakeSpeech(*[leaky()] * 9), pause=0)
+            with patch.object(dataset, "get", side_effect=leaky()):  # a crash, traceback and all
+                ai_review.run(ids[:1], self.cfg, SECRET, FakeSpeech(), pause=0)
+        logged = "\n".join(logs.output)
+        self.assertClean(logged, "the log")
+        self.assertIn("ConnectionId: 4f1c2d9e8b7a4c3d9e8f7a6b5c4d3e2f", logged)  # the support detail stays
+        self.assertIn("Traceback", logged)
+        self.assertIn(REDACTED, logged)
+        for clip_id in ids:
+            self.assertClean(dataset.get(clip_id)["ai_error"] or "", f"{clip_id}'s ai_error")
+        self.assertIn(REDACTED, dataset.get(ids[0])["ai_error"])
+        for f in dataset.root().glob("index.sqlite3*"):  # every byte of the index, the WAL too
+            self.assertClean(f.read_bytes().decode("latin-1"), f.name)
+        # The page (every filter), the progress JSON.
+        for flt in ("", "unlabelled", dataset.AI_NEEDS_REVIEW):
+            body = self.client.get(reverse("voice_dataset") + (f"?label={flt}" if flt else "")).content.decode()
+            self.assertClean(body, f"the page ({flt or 'All'})")
+        self.assertClean(self.client.get(reverse("voice_dataset_ai_review_json")).content.decode(), "the progress JSON")
+        # A label on a failed clip, and its Undo: the rows they send back.
+        rev = dataset.get(ids[0])["label_rev"] or 0
+        resp = self.client.post(reverse("voice_dataset_label_json", args=(ids[0],)),
+                                {"label": "true", "filter": "unlabelled", "rev": rev})
+        self.assertEqual(resp.status_code, 200)
+        self.assertClean(resp.content.decode(), "the label reply")
+        resp = self.client.post(reverse("voice_dataset_restore_json"),
+                                {"token": resp.json()["token"], "filter": "unlabelled"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("row_html", resp.json())
+        self.assertClean(resp.content.decode(), "the Undo reply")
+        # The export: no failure text at all, only its kind.
+        resp = self.client.get(reverse("voice_dataset_zip"))
+        data = b"".join(resp.streaming_content)
+        self.assertClean(data.decode("latin-1"), "the ZIP")
+        meta = [json.loads(line) for line in
+                zipfile.ZipFile(io.BytesIO(data)).read("metadata.jsonl").decode().splitlines()]
+        self.assertEqual(len(meta), 4)
+        for m in meta:
+            self.assertFalse({"ai_error", "ai_audio_sig", "last_error"} & set(m), m["id"])
+            self.assertIn("ai_error_kind", m)
+        self.assertEqual({m["ai_error_kind"] for m in meta}, {ai_review.UNEXPECTED, ai_review.CLIP_DAMAGED})
+
+    def test_the_no_key_line_is_with_the_other_messages(self):
+        """Under "Last run", above the description; red, with no Hide."""
+        self.clip(CLIP)
+        self.assertTrue(ai_review._claim(1))  # as start() does: the run has a "Last run" line
+        ai_review.run([CLIP], self.cfg, "k", FakeSpeech("Hey Juniper"), pause=0)
+        with patch.object(config, "speech_key", return_value=""):
+            body = self.client.get(reverse("voice_dataset")).content.decode()
+        line = f'<small class="vd-no vd-ai-nokey" id="vd-ai-nokey">{escape(ai_review.NO_KEY)}</small>'
+        self.assertEqual(body.count(line), 1)
+        at = body.index(line)
+        self.assertLess(body.index('id="vd-ai-last"'), at)
+        self.assertLess(at, body.index('id="vd-ai-msg"'))
+        self.assertLess(at, body.index("Sends each unlabelled clip"))
+        self.assertNotIn(line, self.client.get(reverse("voice_dataset")).content.decode())  # a key: no line
+

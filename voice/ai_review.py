@@ -29,6 +29,7 @@ import math
 import re
 import threading
 import time
+import traceback
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,7 @@ import websockets.exceptions  # submodules aren't attributes until imported
 
 from . import config, dataset
 from .detector import SAMPLE_RATE, WAKE_WORDS, read_wav
+from .redaction import redact
 
 log = logging.getLogger(__name__)
 
@@ -157,10 +159,12 @@ def clip_kind(exc):
     """The kind of a clip's failed review: :func:`classify`, or a skip for its audio."""
     if isinstance(exc, ReviewError):
         return exc.kind
-    if isinstance(exc, ValueError):  # not a 16 kHz mono WAV
+    if isinstance(exc, ValueError):  # not a 16 kHz mono WAV, or cut short
         return CLIP_DAMAGED
-    if isinstance(exc, OSError):
+    if isinstance(exc, FileNotFoundError):
         return CLIP_GONE
+    if isinstance(exc, OSError):  # there, but unreadable (permissions, a disk error)
+        return CLIP_DAMAGED
     return classify(exc)
 
 
@@ -221,9 +225,12 @@ def describe(run):
     ranked = _ranked(kinds)
     lines = []
     if len(ranked) > 1:
-        lines = [f"{n}\u00a0· {_cap(KINDS[k][0])}" for k, n in ranked[:3]]  # the dot never starts a line
-        if len(ranked) > 3:
-            lines.append(f"and {sum(n for _, n in ranked[3:])} more")
+        # Up to four lines: three reasons and "Other reasons" for the rest, or, when only one
+        # reason is left over, that reason's own line. The dot never starts a line.
+        shown = ranked if len(ranked) <= 4 else ranked[:3]
+        lines = [f"{n}\u00a0· {_cap(KINDS[k][0])}" for k, n in shown]
+        if len(ranked) > 4:
+            lines.append(f"{sum(n for _, n in ranked[3:])}\u00a0· Other reasons")
     if stop == CRASHED:
         error = {"heading": f"Stopped: {KINDS[CRASHED][0]}.", "lines": lines, "advice": KINDS[CRASHED][1]}
     elif total:
@@ -609,7 +616,8 @@ def _call(wav, key, region, hints, connect, timeout=None):
         if isinstance(exc, asyncio.TimeoutError):
             raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s", kind=kind) from exc
         retry_after = _retry_after(exc) if _status_code(exc) == 429 else None
-        raise ReviewError(f"{type(exc).__name__}: {exc}"[:300], retry_after=retry_after, kind=kind) from exc
+        raise ReviewError(redact(f"{type(exc).__name__}: {exc}", key)[:300], retry_after=retry_after,
+                          kind=kind) from exc
 
 
 def phrase_of(row, cfg=None):
@@ -693,16 +701,18 @@ def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
                                                   stats=stats, beat=beat)
     except (ReviewError, ValueError, OSError) as exc:  # ValueError: not a 16 kHz mono WAV
         kind = clip_kind(exc)
-        # The raw detail (an exception's text: a URL, a connection id) goes to the log only.
-        log.warning("AI review of clip %s failed (%s): %s", clip_id, kind, exc)
+        # The raw detail (an exception's text: a URL, a connection id) goes to the log and the
+        # index's ai_error only, with any credential taken out first; the page shows the kind.
+        detail = redact(exc, key)
+        log.warning("AI review of clip %s failed (%s): %s", clip_id, kind, detail)
         stats["kind"] = kind
         if getattr(exc, "defer", False):
             stats["defer"] = True
             stats["wait"] = exc.retry_after
         if kind in SKIP_KINDS:
-            dataset.set_ai_no_audio(clip_id, exc, kind, MODEL)
+            dataset.set_ai_no_audio(clip_id, detail, kind, MODEL, dataset.audio_sig(path))
             return dataset.AI_NO_AUDIO
-        dataset.set_ai_error(clip_id, exc, MODEL, kind)
+        dataset.set_ai_error(clip_id, detail, MODEL, kind)
         return dataset.AI_ERROR
     dataset.set_ai_verdict(clip_id, verdict, MODEL, label, decision, reason)
     return (dataset.get(clip_id) or {}).get("ai_decision") or decision
@@ -859,7 +869,8 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
                 stop = {"stop_kind": last_kind}
                 break
     except Exception:
-        log.exception("AI review crashed")
+        # The traceback, credentials taken out (an exception's text may quote a request).
+        log.error("AI review crashed:\n%s", redact(traceback.format_exc(), key))
         stop = {"stop_kind": CRASHED}
     finally:
         _update(running=0, finished_at=datetime.now(timezone.utc).isoformat(), last_error=None,

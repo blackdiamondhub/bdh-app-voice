@@ -393,16 +393,32 @@ Failures (network, rate limits, a wrong key) leave the clip unlabelled with
 in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
 `key`, `refused`, `busy`, `unreachable`, `timeout`, `service`, `unexpected`),
 and the AI card says what happened and what to do in plain words built from
-the kind; the raw detail goes to the app log (and `ai_error`), never to the
-page or the progress JSON. A 403 (Speech says `Forbidden`, which is also what
-F0 sends when the month's free hours run out) is `refused`. A clip whose audio
-is gone or isn't a readable WAV is skipped (`ai_decision = no_audio`,
-`clip_gone` or `clip_damaged`): it is not retried on every run and doesn't
-count towards the three in a row, but is reviewed again once its audio is back
-(the file exists again, or was written after the review). The card's message
+the kind; the detail goes to the app log and the clip's `ai_error` in the
+index on the hub (support only: never on the page, in the progress JSON or in
+the download's `metadata.jsonl`), with credentials taken out first (the key,
+`Ocp-Apim-Subscription-Key` and `Authorization` values, `key=`/`token=` in a
+URL, anything key-like). A 403 (Speech says `Forbidden`, which is also what
+F0 sends when the month's free hours run out) is `refused`. A 429 is `busy`
+when the clip's retries run out without a usable wait; if Azure asks the hub
+to wait (`Retry-After`), the run instead stops as **Paused** with the wait in
+words, and the clip isn't counted as not checked: it waits for the next press.
+A clip whose audio is gone or damaged (not a 16 kHz mono WAV, cut short, or
+there but unreadable) is skipped (`ai_decision = no_audio`, `clip_gone` only
+when the file doesn't exist, else `clip_damaged`): it is not retried on every
+run and doesn't count towards the three in a row. The skip remembers the
+audio as it was (`ai_audio_sig`: missing, or its size and SHA-256), and the
+clip is reviewed again only once the audio differs (a missing file is back, a
+damaged one replaced), whatever its modification time says. Rolling back to
+0.3.0b15 or b11 leaves skipped clips alone: those releases review only clips
+with no decision or `error`, so `no_audio` clips stay unlabelled until an
+admin labels them or the app is upgraded again. The card's message
 stays across the 3 s progress poll and after the run, until the next run
 starts or an admin presses **Hide message** (remembered in the browser per run
-and message). AI-labelled clips show an **AI** badge with what Speech
+and message). The poll has one request out at a time (10 s, then it counts as
+failed); after three failed polls in a row the card says it can't get the
+progress, and a signed-out reply stops the polling. When the run ends the card
+shows how at once; the page reloads (for the AI's labels) only once no label
+is being saved and no conflict is open. AI-labelled clips show an **AI** badge with what Speech
 heard, and **Labelled by AI** filters them. Needs-you clips go to
 `unlabelled/` in the download until an admin labels them.
 

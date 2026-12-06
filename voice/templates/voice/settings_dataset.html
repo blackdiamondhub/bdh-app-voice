@@ -159,6 +159,7 @@
     .vd-ai-adv { margin: 4px 0 0 22px; color: var(--fg); font-size: 14px; font-weight: 400; line-height: 1.45; }
     .vd-ai .vd-ai-hide { margin: 8px 0 0 22px; min-height: 48px; height: auto; padding: 0 16px; }
     .vd-ai .txt small.vd-ai-skip { margin-top: 4px; }
+    .vd-ai .txt small.vd-ai-nokey { margin: 6px 0; }
     .vd-ai form { margin: 0; }
     .vd-ai button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
     .vd-ai button[disabled] { opacity: .5; cursor: default; }
@@ -302,16 +303,16 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     </div>
 </div>
 
-<div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}">
+<div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}" data-key-set="{% if speech_key_set %}1{% endif %}">
     <div class="txt">
         <b>Review with AI</b>&nbsp;·
         <span id="vd-ai-state">{% if ai.running %}Reviewing… {{ ai.done|default:0 }} of {{ ai.total|default:0 }}{% elif ai.pending %}{{ ai.pending }} unlabelled clip{{ ai.pending|pluralize }} not reviewed yet{% else %}nothing to review{% endif %}</span>
         {% if ai_result %}<small{% if ai_result.1 %} class="vd-no"{% endif %}>{{ ai_result.0 }}</small>{% endif %}
         {% if ai.started_at %}<small id="vd-ai-last" tabindex="-1">{% if ai.running %}So far{% else %}Last run{% endif %}: {{ ai.summary }}</small>{% endif %}
+        {% if not speech_key_set %}<small class="vd-no vd-ai-nokey" id="vd-ai-nokey">{{ no_key_text }}</small>{% endif %}
         <div class="vd-ai-msg" id="vd-ai-msg" aria-live="polite">{% include "voice/_ai_message.html" with m=ai.message %}</div>
         <small class="vd-ai-poll" id="vd-ai-poll" role="status" hidden></small>
         <small>Sends each unlabelled clip's audio once to Azure Speech (speech to text) and labels it from the words it hears; unclear clips wait under “Needs you”. Your labels always win.</small>
-        {% if not speech_key_set %}<small class="vd-no">{{ no_key_text }}</small>{% endif %}
     </div>
     <form method="post" action="{% url 'voice_dataset_ai_review' %}">
         {% csrf_token %}<input type="hidden" name="filter" value="{{ label }}">
@@ -401,14 +402,19 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         applyHidden();
         if (!running) return;
 
-        // Reload once the run ends, but not while a label is being saved or undone on this page
-        // (a page script may set window.voiceDatasetBusy to say so).
+        // Reload once the run ends (for the rows the AI labelled), but not while a label is being
+        // saved or undone on this page (a page script may set window.voiceDatasetBusy to say so).
+        // The card shows the run's end at once; only the reload waits.
         function reloadWhenIdle() {
             if (window.voiceDatasetBusy && window.voiceDatasetBusy()) { setTimeout(reloadWhenIdle, 1000); return; }
             window.location.reload();
         }
-        var ended = false, failed = 0, timer = null;
+        var card = document.getElementById('vd-ai');
+        var btn = document.getElementById('vd-ai-btn');
+        var ended = false, failed = 0, timer = null, inFlight = false, seq = 0;
+        var WAIT_MS = 10000;  // a poll with no answer by then is a failed poll
         var OFFLINE = "Can't get the review's progress right now. It may still be running; this page catches up when the Voice app answers.";
+        var SIGNED_OUT = 'Signed out. Reload the page and sign in.';
         function note(text, red) {
             pollLine.classList.toggle('vd-no', !!red);
             if (pollLine.textContent !== text) pollLine.textContent = text;
@@ -418,34 +424,79 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             failed += 1;
             if (failed >= 3) note(OFFLINE, false);
         }
+        function stop() {
+            ended = true;
+            clearInterval(timer);
+        }
+        function strings(a) {
+            return Array.isArray(a) && a.every(function (x) { return typeof x === 'string'; });
+        }
+        // A reply the page can draw: anything else (an empty object, a proxy's page) is a failed poll.
+        function valid(s) {
+            if (!s || typeof s !== 'object' || typeof s.running !== 'boolean') return false;
+            if (typeof s.summary !== 'string' || typeof s.done !== 'number' || typeof s.total !== 'number') return false;
+            var m = s.message;
+            if (!m || typeof m !== 'object' || !strings(m.notes) || !strings(m.skipped)) return false;
+            if (m.error !== null && (typeof m.error !== 'object' || typeof m.error.heading !== 'string' ||
+                    !strings(m.error.lines) || typeof m.error.advice !== 'string')) return false;
+            return true;
+        }
+        function progress(s) {
+            var st = 'Reviewing… ' + s.done + ' of ' + s.total;
+            if (state.textContent !== st) state.textContent = st;
+            if (bar && s.total) bar.style.width = Math.round(100 * s.done / s.total) + '%';
+            var so = 'So far: ' + s.summary;
+            if (last && last.textContent !== so) last.textContent = so;
+            show(s.message);
+        }
+        // The run is over: its final state and message now (Paused, Stopped, finished), as the
+        // server would draw them; the reload that brings the rows up to date may wait.
+        function finish(s) {
+            stop();
+            var pending = typeof s.pending === 'number' ? s.pending : 0;
+            state.textContent = pending ? pending + ' unlabelled clip' + (pending === 1 ? '' : 's') + ' not reviewed yet'
+                : 'nothing to review';
+            var wrap = bar && bar.parentNode;
+            if (wrap) wrap.parentNode.removeChild(wrap);
+            bar = null;
+            if (last) last.textContent = 'Last run: ' + s.summary;
+            card.removeAttribute('data-running');
+            if (btn) btn.disabled = !(pending && card.getAttribute('data-key-set'));
+            show(s.message);
+            reloadWhenIdle();
+        }
         function poll() {
-            if (document.hidden || ended) return;
-            fetch(url, {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}})
+            if (document.hidden || ended || inFlight) return;  // one at a time
+            inFlight = true;
+            var mine = ++seq, settled = false;
+            var ctl = window.AbortController ? new AbortController() : null;
+            // Settle once: the reply, a failure, or no answer in time (whichever comes first).
+            function settle(res) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                inFlight = false;
+                if (ended || mine !== seq) return;  // signed out or over meanwhile, or an older reply
+                if (res === 'out') {
+                    stop();
+                    note(SIGNED_OUT, true);
+                } else if (!res) {
+                    fail();
+                } else {
+                    failed = 0;
+                    note('', false);
+                    if (res.running) progress(res); else finish(res);
+                }
+            }
+            var timeout = setTimeout(function () { if (ctl) ctl.abort(); settle(null); }, WAIT_MS);
+            fetch(url, {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'},
+                        signal: ctl ? ctl.signal : undefined})
                 .then(function (r) {
-                    if (ended) return;
-                    if (r.status === 403 || r.redirected) {  // signed out: stop asking
-                        ended = true;
-                        clearInterval(timer);
-                        note('Signed out. Reload the page and sign in.', true);
-                        return;
-                    }
-                    if (!r.ok) { fail(); return; }
-                    return r.json().then(function (s) {
-                        if (ended) return;
-                        if (!s || typeof s !== 'object') { fail(); return; }
-                        failed = 0;
-                        note('', false);
-                        if (!s.running) { ended = true; clearInterval(timer); reloadWhenIdle(); return; }
-                        var done = s.done || 0, total = s.total || 0;
-                        var st = 'Reviewing… ' + done + ' of ' + total;
-                        if (state.textContent !== st) state.textContent = st;
-                        if (bar && total) bar.style.width = Math.round(100 * done / total) + '%';
-                        var so = 'So far: ' + (s.summary || '');
-                        if (last && s.summary && last.textContent !== so) last.textContent = so;
-                        show(s.message);
-                    }, fail);
+                    if (r.status === 403 || r.redirected) return 'out';  // signed out: stop asking
+                    if (!r.ok) return null;
+                    return r.json().then(function (s) { return valid(s) ? s : null; }, function () { return null; });
                 })
-                .catch(fail);
+                .then(settle, function () { settle(null); });
         }
         timer = setInterval(poll, 3000);
     })();

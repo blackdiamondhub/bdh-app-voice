@@ -19,6 +19,7 @@ the container), never in ``MEDIA_ROOT``: only the admin-only review page
 serves it. Clips leave the hub only when an admin runs the AI review
 (:mod:`voice.ai_review`), which sends them to the app's Azure Speech resource.
 """
+import hashlib
 import io
 import json
 import logging
@@ -34,6 +35,7 @@ from datetime import datetime, timezone
 from . import clips
 from .config import DEFAULT_MAX_CLIPS
 from .detector import SAMPLE_RATE
+from .redaction import redact
 
 log = logging.getLogger(__name__)
 
@@ -79,11 +81,18 @@ _COLUMNS = (
     # change exactly when this is its id; the revision alone never says whose a write was.
     ("label_req", "TEXT"),
     # What went wrong when the AI review failed or skipped a clip (a voice.ai_review kind:
-    # "unreachable", "clip_gone"...). ``ai_error`` keeps the raw detail for support; only
-    # the kind is ever shown. NULL on an error from before kinds (shown as "unknown").
+    # "unreachable", "clip_gone"...). ``ai_error`` keeps the detail for support (credentials
+    # taken out; never shown or exported); only the kind is ever shown. NULL on an error from
+    # before kinds (shown as "unknown").
     ("ai_error_kind", "TEXT"),
+    # A skipped clip's audio as it was when skipped (see audio_sig): "missing", or its size and
+    # hash. The clip is reviewed again once its audio differs from this (restored, rewritten).
+    ("ai_audio_sig", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
+# Not in the export's metadata.jsonl: support detail (the failure's text, even redacted) and
+# bookkeeping. The verdict, and ai_error_kind (what went wrong, in a word), stay.
+EXPORT_OMIT = ("ai_error", "ai_audio_sig")
 
 # ai_decision values
 AI_APPLIED = "applied"  # the verdict was confident: it set the label
@@ -210,6 +219,7 @@ _BUMP = "label_rev = COALESCE(label_rev, 0) + 1, label_req = NULL"
 # Every AI verdict field: cleared together when a verdict is dropped.
 _AI_CLEAR = ("ai_wake = NULL, ai_confidence = NULL, ai_heard = NULL, ai_intelligible = NULL, "
              "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, ai_error_kind = NULL, "
+             "ai_audio_sig = NULL, "
              "ai_reason = NULL, ai_version = NULL, ai_reset = 1")
 
 
@@ -555,6 +565,7 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
                 cur = db.execute(
                     "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
                     "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, ai_error_kind = NULL, "
+                    "ai_audio_sig = NULL, "
                     "ai_reason = ?, ai_version = ?, "
                     "ai_reset = CASE WHEN label IS NULL THEN NULL ELSE ai_reset END, "
                     "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
@@ -575,53 +586,75 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
 def set_ai_error(clip_id, error, model, kind=None):
     """The AI review of a clip failed: note why; the clip stays unlabelled and is retried.
 
-    ``error`` is the raw detail (support only; never shown) and ``kind`` what went wrong
-    (a voice.ai_review kind; the page's words come from it). It carries no
+    ``error`` is the detail (support only; never shown, never exported; credentials are taken
+    out of it here too) and ``kind`` what went wrong (a voice.ai_review kind; the page's words
+    come from it). It carries no
     :data:`AI_VERSION` (an older release may review the clip after a rollback, and its
     verdict must not pass for a current one) and keeps any ``ai_reset`` quarantine.
     """
-    _set_ai_failure(clip_id, AI_ERROR, error, kind, model)
+    _set_ai_failure(clip_id, AI_ERROR, error, kind, model, None)
 
 
-def set_ai_no_audio(clip_id, error, kind, model):
-    """The clip's audio is missing or damaged (``kind``): skip it until the audio is back."""
-    _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model)
+def set_ai_no_audio(clip_id, error, kind, model, sig=None):
+    """The clip's audio is missing or damaged (``kind``): skip it until the audio is back.
+
+    ``sig`` is the audio as it was (:func:`audio_sig`); the clip is reviewed again once the
+    audio differs from it.
+    """
+    _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model, sig)
 
 
-def _set_ai_failure(clip_id, decision, error, kind, model):
+def _set_ai_failure(clip_id, decision, error, kind, model, sig):
     at = datetime.now(timezone.utc).isoformat()
     with _db_lock:
         db = _connect()
         try:
             with db:
                 db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_error_kind = ?, ai_model = ?, "
-                           "ai_at = ?, ai_reason = NULL, ai_version = NULL, " + _BUMP +
+                           "ai_at = ?, ai_audio_sig = ?, ai_reason = NULL, ai_version = NULL, " + _BUMP +
                            " WHERE id = ? AND label IS NULL",
-                           (decision, str(error)[:300], kind, model, at, clip_id))
+                           (decision, redact(error)[:300], kind, model, at, sig, clip_id))
         finally:
             db.close()
 
 
-def _audio_back(row):
-    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: a missing
-    file is there again, or a damaged one was written after it was skipped."""
-    path = wav_path(row["id"])
+MISSING = "missing"
+UNREADABLE = "unreadable"
+
+
+def audio_sig(path):
+    """A clip's audio as it is now: :data:`MISSING`, :data:`UNREADABLE`, or its size and sha256.
+
+    The content decides, not the times: a damaged file touched later stays skipped, and a good
+    copy restored with its old modification time is reviewed again. (Only skipped clips whose
+    file is there are hashed, a few small WAVs.)
+    """
     try:
-        if path is None or not path.is_file():
-            return False
-        if row["ai_error_kind"] != "clip_damaged":
-            return True
-        skipped_at = datetime.fromisoformat(row["ai_at"]).timestamp()
-        return path.stat().st_mtime > skipped_at
-    except (OSError, TypeError, ValueError):
+        if path is None:
+            return MISSING
+        return f"{path.stat().st_size}:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    except FileNotFoundError:
+        return MISSING
+    except OSError:  # there, but unreadable (or a directory)
+        return UNREADABLE
+
+
+def _audio_back(row):
+    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: its audio is
+    there and differs from when it was skipped (a missing file is back, a damaged one was
+    replaced). A skip from before fingerprints is tried again once, if the file is there."""
+    path = wav_path(row["id"])
+    now = audio_sig(path)
+    if now == MISSING:
         return False
+    return now != row["ai_audio_sig"]
 
 
 def to_review():
     """Ids of the clips the AI should review: unlabelled and not reviewed yet (or that
     failed, or were skipped for their audio and it is back)."""
     return [r["id"] for r in _query(
-        "SELECT id, ai_decision, ai_error_kind, ai_at FROM clips WHERE label IS NULL "
+        "SELECT id, ai_decision, ai_error_kind, ai_audio_sig FROM clips WHERE label IS NULL "
         "AND (ai_decision IS NULL OR ai_decision IN (?, ?)) ORDER BY at, id", (AI_ERROR, AI_NO_AUDIO))
         if r["ai_decision"] != AI_NO_AUDIO or _audio_back(r)]
 
@@ -1084,8 +1117,9 @@ def zip_stream():
     suggestion (near-misses are negatives, unknowns stay unlabelled); clips
     left for a human or whose old AI verdict was dropped stay unlabelled (see
     :func:`folder`). Each
-    metadata line has the clip's whole index row, including ``label_source``
-    (``human`` or ``ai``) and the AI verdict. WAVs are stored, not compressed.
+    metadata line has the clip's index row, including ``label_source``
+    (``human`` or ``ai``) and the AI verdict, less :data:`EXPORT_OMIT` (a failure's
+    detail stays on the hub). WAVs are stored, not compressed.
     """
     sink = _Sink()
     lines = []
@@ -1102,7 +1136,8 @@ def zip_stream():
                     continue
                 name = f"{folder(row)}/{row['id']}.wav"
                 zf.write(path, name)
-                lines.append(json.dumps(dict(row, file=name), ensure_ascii=False))
+                lines.append(json.dumps({**{k: v for k, v in dict(row).items() if k not in EXPORT_OMIT},
+                                         "file": name}, ensure_ascii=False))
                 yield sink.take()
         zf.writestr("metadata.jsonl", "\n".join(lines) + ("\n" if lines else ""))
     yield sink.take()

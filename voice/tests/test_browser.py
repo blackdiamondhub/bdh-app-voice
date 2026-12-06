@@ -6,6 +6,7 @@ Set ``VD_SHOTS`` to a directory to also save the screenshots bdh-ux reviews
 import copy
 import importlib.util
 import itertools
+import json
 import os
 import pathlib
 import threading
@@ -295,24 +296,42 @@ def run_status(running=True, done=1, total=4, pending=3, applied=0, needs_review
     return out
 
 
-# The AI card's longest message: stopped, four kinds ("and 2 more"), the longest advice, both
-# kinds of skipped clip.
+# The AI card's longest message: stopped, five kinds (three and "2 · Other reasons"), the longest
+# advice, both kinds of skipped clip.
 LONGEST = dict(kinds={ai_review.UNREACHABLE: 14, ai_review.UNEXPECTED: 12, ai_review.REFUSED: 11,
                       ai_review.SERVICE: 1, ai_review.KEY: 1},
                skipped={ai_review.CLIP_GONE: 12, ai_review.CLIP_DAMAGED: 13}, stop_kind=ai_review.UNREACHABLE,
                done=88, total=120, applied=37, needs_review=12)
 OFFLINE = ("Can't get the review's progress right now. It may still be running; this page catches up when "
            "the Voice app answers.")
-# Lets a test fail the AI card's poll ('down': no answer; '502': the hub's proxy) and count it.
+# Lets a test fail the AI card's poll ('down': no answer; '502': the hub's proxy; 'empty': a 200 with
+# {}) and count it. With window.vdHold set, each poll is held in window.vdHeld until the test
+# settles it with vdRelease(i, how): 'real' (the server's reply), 'down', or {status, body}. A held
+# poll ignores its abort signal, like a reply already on its way.
 POLL_STUB = """
 (function () {
     var real = window.fetch;
     window.vdPolls = 0;
+    window.vdHeld = [];
+    window.vdRelease = function (i, how) {
+        var h = window.vdHeld[i];
+        if (how === 'real') real(h.url, {credentials: 'same-origin', cache: 'no-store'}).then(h.resolve, h.reject);
+        else if (how === 'down') h.reject(new TypeError('Failed to fetch'));
+        else h.resolve(new Response(how.body, {status: how.status, headers: {'Content-Type': 'application/json'}}));
+    };
     window.fetch = function (url) {
         if (String(url).indexOf('ai-review.json') >= 0) {
             window.vdPolls++;
             if (window.vdPollFail === 'down') return Promise.reject(new TypeError('Failed to fetch'));
             if (window.vdPollFail === '502') return Promise.resolve(new Response('Bad gateway', {status: 502}));
+            if (window.vdPollFail === 'empty') {
+                return Promise.resolve(new Response('{}', {status: 200, headers: {'Content-Type': 'application/json'}}));
+            }
+            if (window.vdHold) {
+                return new Promise(function (resolve, reject) {
+                    window.vdHeld.push({url: url, resolve: resolve, reject: reject});
+                });
+            }
         }
         return real.apply(this, arguments);
     };
@@ -1699,7 +1718,7 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
                                   "var lines = [].slice.call(m.querySelectorAll('.vd-ai-kinds li'));"
                                   # the reasons line up under the heading, as the advice does (the
                                   # hub's base.html styles every li as a centred, padded flex card)
-                                  "return /and 2 more/.test(m.textContent) && m.querySelectorAll('.vd-ai-skip').length == 2"
+                                  "return /2\\u00a0· Other reasons/.test(m.textContent) && m.querySelectorAll('.vd-ai-skip').length == 2"
                                   " && lines.length == 4 && lines.every(function (li) {"
                                   "     var r = document.createRange(); r.selectNodeContents(li);"
                                   "     return Math.abs(r.getBoundingClientRect().left - adv) < 1; })"
@@ -1856,6 +1875,101 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.until(lambda d: self.js("return document.querySelectorAll('#vd-ai-msg .vd-ai-note, #vd-ai-msg .vd-ai-skip')"
                                      ".length") == 2, "a note and a skipped line", timeout=10)
         self.assertEqual(self.js("return document.querySelectorAll('#vd-ai-msg button').length"), 0)
+
+    def test_one_poll_at_a_time_and_late_replies_are_ignored(self):
+        """A slow poll overlapped the next, and an older reply could land last. Now one poll is out
+        at a time; one with no answer in 10 s is a failed poll, and its reply, if it comes after
+        all, is dropped. A reply the page can't draw ({}) is a failed poll, not a blank card.
+        "Signed out" stays, whatever older polls do after it."""
+        self.ai_run(kinds={ai_review.UNREACHABLE: 2}, done=2, total=9)
+        self.stub_polls()
+        self.open()
+        state = "return document.getElementById('vd-ai-state').textContent"
+        poll_line = "return (function (p) { return p.hidden ? null : p.textContent; })(document.getElementById('vd-ai-poll'))"
+        held = lambda: self.js("return window.vdHeld.length")  # noqa: E731
+        five = "5 clips not checked: couldn't reach Azure Speech."
+        self.js("window.vdHold = true")
+        self.until(lambda d: held() == 1, "a poll held", timeout=10)
+        sent = self.polls()
+        time.sleep(7)  # two more ticks: neither sends while the first is out
+        self.assertEqual(self.polls(), sent)
+        # No answer in 10 s: a failed poll (quietly: one isn't three); the next one goes out.
+        self.until(lambda d: held() == 2, "the next poll, once the first gave up", timeout=10)
+        self.assertIsNone(self.js(poll_line))
+        self.ai_fields.update(kinds={ai_review.UNREACHABLE: 5}, done=5)
+        self.js("vdRelease(1, 'real')")
+        self.until(lambda d: self.ai_heading() == five, "the newer reply")
+        # The first poll's reply comes after all, with older counts: dropped.
+        older = json.dumps(run_status(kinds={ai_review.UNREACHABLE: 1}, done=1, total=9))
+        self.js("vdRelease(0, {status: 200, body: arguments[0]})", older)
+        time.sleep(1)
+        self.assertEqual((self.ai_heading(), self.js(state)), (five, "Reviewing… 5 of 9"))
+        # {} three times: the quiet line, and the card as it was.
+        self.until(lambda d: held() == 3, "the next poll", timeout=10)
+        self.js("window.vdPollFail = 'empty'; window.vdHold = false; vdRelease(2, 'real')")
+        self.until(lambda d: self.js(poll_line) == OFFLINE, "three unusable replies", timeout=15)
+        self.assertEqual((self.ai_heading(), self.js(state)), (five, "Reviewing… 5 of 9"))
+        self.assertTrue(self.js("return !!document.getElementById('vd-ai-last').textContent.startsWith('So far: ')"))
+        self.js("window.vdPollFail = null")
+        self.until(lambda d: self.js(poll_line) is None, "a good reply clears it", timeout=10)
+        # Two polls give up (two failures), then one says signed out; the two fail after that.
+        n = held()
+        self.js("window.vdHold = true")
+        self.until(lambda d: held() == n + 3, "three polls, each after the last gave up", timeout=45)
+        self.js("vdRelease(arguments[0], {status: 403, body: '{}'})", n + 2)
+        self.until(lambda d: self.js(poll_line) == "Signed out. Reload the page and sign in.", "signed out")
+        self.js("vdRelease(arguments[0], 'down'); vdRelease(arguments[1], {status: 502, body: 'Bad gateway'})",
+                n, n + 1)
+        stopped = self.polls()
+        time.sleep(4)
+        self.assertEqual(self.js(poll_line), "Signed out. Reload the page and sign in.")
+        self.assertIn("vd-no", self.js("return document.getElementById('vd-ai-poll').className"))
+        self.assertEqual(self.polls(), stopped)
+        self.assertEqual(self.ai_heading(), five)
+
+    def test_the_runs_end_shows_at_once_while_a_conflict_holds_the_reload(self):
+        """The run ends while a label conflict (#26) is open: the reload that brings the rows up to
+        date waits, but the card says how the run ended straight away (Stopped, Last run, the
+        clips left), and the conflict keeps its reason and its buttons."""
+        p = patch.object(config, "speech_key", return_value="k")
+        p.start()
+        self.addCleanup(p.stop)
+        self.ai_run(kinds={ai_review.UNREACHABLE: 2}, done=2, total=9)
+        self.stub_polls()
+        self.open("unlabelled")
+        self.js("window.vdMark = 1")
+        self.gate.hold()
+        self.click(FIRST, "true")
+        self.until(lambda d: self.gate.calls == 1, "the press reaches the server")
+        dataset.set_ai_verdict(FIRST, SURE_WAKE, ai_review.MODEL, "true", dataset.AI_APPLIED)
+        self.gate.open()
+        self.until(lambda d: self.err(FIRST) == AI_FIRST, "the conflict", timeout=10)
+        self.assertTrue(self.busy())
+        self.ai_fields.update(running=False, stop_kind=ai_review.UNREACHABLE, kinds={ai_review.UNREACHABLE: 3},
+                              done=3, pending=2)
+        stopped = "Stopped: couldn't reach Azure Speech (3 clips not checked)."
+        self.until(lambda d: self.ai_heading() == stopped, "the final message, at once", timeout=10)
+        self.assertEqual(self.js("return document.getElementById('vd-ai-last').textContent"),
+                         "Last run: 0 labelled by AI, 1 need you, 3 not checked")
+        self.assertEqual(self.js("return document.getElementById('vd-ai-state').textContent"),
+                         "2 unlabelled clips not reviewed yet")
+        self.assertFalse(self.js("return !!document.getElementById('vd-ai-bar')"))
+        self.assertFalse(self.js("return document.getElementById('vd-ai-btn').disabled"))
+        polls = self.polls()
+        time.sleep(4)
+        self.assertEqual(self.js("return window.vdMark"), 1)  # no reload while the conflict is open
+        self.assertEqual(self.polls(), polls)  # and no more polls
+        self.assertEqual(self.ai_heading(), stopped)
+        self.assertEqual(self.err(FIRST), AI_FIRST)
+        confirm = self.driver.find_element("css selector", f"#c-{FIRST} .vd-b-true")
+        self.assertEqual((confirm.text, confirm.get_attribute("aria-label")), ("Confirm", "Confirm True wake"))
+        self.assertTrue(self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").is_displayed())
+        self.assertTrue(self.busy())
+        # Settled: now the reload, and the same message from the server.
+        self.driver.find_element("css selector", f"#c-{FIRST} .vd-hide").click()
+        self.until(lambda d: self.safe_js("return document.readyState === 'complete' && !window.vdMark"),
+                   "the reload", timeout=15)
+        self.assertEqual(self.ai_heading(), stopped)
 
     def test_ai_card_screenshots(self):
         """For bdh-ux: the AI card's states (#32) at 1920x1080, 1440, 1280 and 390 px wide."""
