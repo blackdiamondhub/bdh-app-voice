@@ -29,8 +29,9 @@
         .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
         .vc-tbl td.vc-at { flex: 1 1 100%; font-weight: 600; }
         .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; }
-        .vc-tbl td.vc-ended br { display: none; }
+        .vc-tbl td.vc-ended br, .vc-tbl td.vc-scr br { display: none; }
         .vc-tbl td.vc-ended small::before { content: ", "; }
+        .vc-tbl td.vc-scr small::before { content: " \00b7  "; }  /* the escape ends at the first space */
     }</style>
 
 <div class="hst-head vc-head">
@@ -52,7 +53,7 @@
         {% for c in items %}
         <tr>
             <td class="vc-at"><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
-            <td data-l="Screen">{{ c.screen }}<br><small>{{ c.mode|default:"no gateway" }}</small></td>
+            <td class="vc-scr" data-l="Screen">{{ c.screen }}<br><small>{{ c.mode|default:"no gateway" }}</small></td>
             <td data-l="Stay">{{ c.stay_name }}</td>
             <td class="num" data-l="Turns">{{ c.turn_count|default:0 }}</td>
             <td class="num" data-l="Tools">{{ c.tool_calls|default:0 }}</td>
