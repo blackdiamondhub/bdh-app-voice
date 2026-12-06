@@ -3,11 +3,13 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from bdh_sdk import rpc
@@ -264,7 +266,14 @@ class ConversationTests(_Assistant, SimpleTestCase):
                     await until(lambda: rt.closed, what="realtime socket closed")
                     return rt, kiosk
 
-        with self.assertLogs("voice.assistant", "INFO") as logs:
+        threads = []
+
+        def hub_tz():
+            threads.append(threading.current_thread())
+            return ZoneInfo("Asia/Kolkata")
+
+        with self.assertLogs("voice.assistant", "INFO") as logs, \
+                patch.object(assistant.localtime, "hub_tz", side_effect=hub_tz):
             rt, kiosk = asyncio.run(go())
         # Both sides of the conversation are in the log, so a reply can be checked later.
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: user: Turn on the fireplace",
@@ -278,6 +287,10 @@ class ConversationTests(_Assistant, SimpleTestCase):
         session = rt.events("session.update")[0]["session"]
         self.assertEqual(session["type"], "realtime")
         self.assertIn("Black Diamond Lodge", session["instructions"])
+        # The time is the hub's, looked up once off the event loop (it asks the broker).
+        self.assertIn("The current local time here (IST (UTC+5:30)) is", session["instructions"])
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads[0], threading.main_thread())
         self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant", "fireplace_on"])
         self.assertEqual(session["tools"][2]["parameters"]["required"], ["level"])
         self.assertEqual(session["audio"]["output"]["voice"], "marin")
@@ -1179,10 +1192,12 @@ class HelperTests(SimpleTestCase):
         self.assertEqual(assistant.realtime_url("http://127.0.0.1:9/openai/v1/realtime", "a b"),
                          "ws://127.0.0.1:9/openai/v1/realtime?model=a+b")
 
-    def test_lodge_time_is_utc_minus_seven(self):
+    def test_instructions_carry_the_hubs_local_time(self):
+        """More in test_localtime: both sites, DST, fallbacks (#27)."""
         now = datetime(2026, 12, 24, 20, 5, tzinfo=timezone.utc)
-        text = assistant.instructions(config.Config(instructions="Checkout is at 10."), now)
-        self.assertIn("Thursday, December 24, 2026, 1:05 PM", text)
+        text = assistant.instructions(config.Config(instructions="Checkout is at 10."), now,
+                                      tz=ZoneInfo("America/Los_Angeles"))
+        self.assertIn("(PST (UTC-8)) is Thursday, December 24, 2026, 12:05 PM", text)
         self.assertTrue(text.endswith("Checkout is at 10."))
 
     def test_screen_room(self):

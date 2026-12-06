@@ -1,5 +1,4 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
-import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -9,10 +8,9 @@ from django.http import FileResponse, Http404, HttpResponseRedirect, JsonRespons
 from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.urls import reverse
-from django.utils import timezone as dj_timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from . import ai_review, clips, config, conversations, dataset
+from . import ai_review, clips, config, conversations, dataset, localtime
 from .detector import WAKE_WORDS
 from .listen import screens
 
@@ -27,20 +25,8 @@ def _now():
 
 
 def _tz():
-    """The hub's time zone (Settings → Location), else the site's default.
-
-    The SDK answers ``datetime.timezone.utc`` when the hub has no (known) zone; a hub
-    set to UTC gives ``ZoneInfo("UTC")``, which is kept.
-    """
-    try:
-        from bdh_sdk.location import tzinfo
-
-        tz = tzinfo()
-    except Exception:
-        tz = None
-    if tz is None or tz is timezone.utc:
-        tz = dj_timezone.get_default_timezone()
-    return tz
+    """The hub's time zone (Settings → Location), else the site's default (see :mod:`voice.localtime`)."""
+    return localtime.hub_tz()
 
 
 def _fmt(when):
@@ -48,28 +34,13 @@ def _fmt(when):
     return f"{when:%b} {when.day}, {hour}:{when:%M:%S} {'AM' if when.hour < 12 else 'PM'}"
 
 
-def _offset(when):
-    """``UTC-8``, ``UTC+5:30`` or ``UTC``: an aware datetime's offset from UTC."""
-    minutes = round(when.utcoffset().total_seconds() / 60)
-    if not minutes:
-        return "UTC"
-    sign, minutes = ("-" if minutes < 0 else "+"), abs(minutes)
-    return f"UTC{sign}{minutes // 60}" + (f":{minutes % 60:02d}" if minutes % 60 else "")
-
-
-def _zone(when):
-    """The zone's short name at ``when`` ("PST", "MST"), or its offset when it has none ("-03")."""
-    name = when.tzname() or ""
-    return name if re.search(r"[A-Za-z]", name) else _offset(when)
+_offset = localtime.offset
+_zone = localtime.zone_name
 
 
 def tz_note(tz, at=None):
     """"Times are PST (UTC-8).": the zone the page's times are in, as of ``at`` (now)."""
-    when = (at or _now()).astimezone(tz)
-    zone, offset = _zone(when), _offset(when)
-    if offset == "UTC" or zone == offset:
-        return f"Times are {offset}."
-    return f"Times are {zone} ({offset})."
+    return f"Times are {localtime.describe((at or _now()).astimezone(tz))}."
 
 
 def _local(iso, tz, header=None, always=False, default=""):
