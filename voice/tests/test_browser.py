@@ -2746,13 +2746,13 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         further right than on the other cards; "Connected since" broke as "Dec 3," / "6:15:00 PM"; and
         a valid 32-letter app version pushed the time out of its card (reviewer). On phones: "No clip"
         in Play's place, right-aligned; Score's right edge the same on every card; the time one piece,
-        inside its field; the long version cut with "…", its whole text the tooltip."""
+        inside its field. (The long version: test_the_version_is_whole_and_labels_never_wrap.)"""
         problems = []
         for width, height in PHONES:
             self.viewport(width, height)
             self.open_status()
             got = self.js(r"""
-                var rights = [], clip = [], since = [], ver = null;
+                var rights = [], clip = [], since = [];
                 document.querySelectorAll('.vo-dets tbody tr').forEach(function (tr) {
                     var s = tr.querySelector('td.vo-score'), rg = document.createRange(); rg.selectNodeContents(s);
                     var rs = rg.getClientRects(), sr = rs[rs.length - 1].right; rights.push(Math.round(sr));
@@ -2766,9 +2766,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                     var r = v.getBoundingClientRect(), c = td.getBoundingClientRect();
                     since.push([v.textContent, tops.length, r.right <= c.right + 0.5]);
                 });
-                var v = [].filter.call(document.querySelectorAll('.vo-ver'), function (e) { return e.title.length > 20; })[0];
-                if (v) ver = [v.title === v.textContent, v.scrollWidth > v.clientWidth + 0.5];
-                return {rights: rights, clip: clip, since: since, ver: ver};
+                return {rights: rights, clip: clip, since: since};
             """)
             where = f"Status at {width}x{height}"
             if max(got["rights"]) - min(got["rights"]) > 1:
@@ -2778,8 +2776,86 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                 problems.append(f"{where}: the clip slot {got['clip']} (want Play or No clip, right-aligned)")
             if any(lines != 1 or not inside for _, lines, inside in got["since"]):
                 problems.append(f"{where}: Connected since {got['since']} (want one line, inside its field)")
-            if got["ver"] != [True, True] and width <= 400:
-                problems.append(f"{where}: the long version {got['ver']} (want cut, whole as the tooltip)")
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_the_version_is_whole_and_labels_never_wrap(self):
+        """UX on b17: a version names the build, so it is never cut ("1.12.0-b…" on phones,
+        "1.12.0-beta.3+de…" on the wall; a tooltip can't be reached by touch), and a label never
+        wraps ("Connected / since:"). The 32-letter test version shows whole, with no "…", breaking
+        only after "+" or "-"; on phones every label is on one line."""
+        problems = []
+        for width, height in PHONES + ((1280, 800), (1920, 1080)):
+            self.viewport(width, height)
+            self.open_status()
+            got = self.js(r"""
+                var v = [].filter.call(document.querySelectorAll('.vo-ver'), function (e) { return e.textContent.length > 20; })[0];
+                if (!v) return null;
+                var cs = getComputedStyle(v), td = v.closest('td').getBoundingClientRect(), r = v.getBoundingClientRect();
+                // Where each line starts: a line may only start after "+" or "-".
+                var chars = [], walk = document.createTreeWalker(v, NodeFilter.SHOW_TEXT), t;
+                while ((t = walk.nextNode())) for (var i = 0; i < t.data.length; i++) {
+                    var rg = document.createRange(); rg.setStart(t, i); rg.setEnd(t, i + 1);
+                    var b = rg.getClientRects()[0]; chars.push([t.data[i], b ? b.top : null]);
+                }
+                var breaks = [];
+                for (var j = 1; j < chars.length; j++)
+                    if (chars[j][1] - chars[j - 1][1] > 2) breaks.push(chars[j - 1][0] + '|' + chars[j][0]);
+                var labels = [];
+                if (getComputedStyle(v.closest('tr')).display === 'grid')
+                    document.querySelectorAll('.vo-tbl td[data-l]').forEach(function (c) {
+                        var s = document.createElement('span');
+                        s.style.cssText = 'position:absolute;visibility:hidden;white-space:nowrap';
+                        s.textContent = c.getAttribute('data-l') + ':\u00a0';
+                        c.appendChild(s);
+                        var w = s.getBoundingClientRect().width, cc = getComputedStyle(c);
+                        var room = c.clientWidth - parseFloat(cc.paddingLeft) - parseFloat(cc.paddingRight);
+                        c.removeChild(s);
+                        if (w > room + 0.5) labels.push(c.getAttribute('data-l') + ' ' + Math.round(w) + ' px in ' + Math.round(room));
+                    });
+                return {text: v.textContent, ellipsis: cs.textOverflow === 'ellipsis', hidden: v.scrollWidth > v.clientWidth + 0.5,
+                        inside: r.left >= td.left - 0.5 && r.right <= td.right + 0.5, breaks: breaks, labels: labels};
+            """)
+            where = f"Status at {width}x{height}"
+            if got is None:
+                problems.append(f"{where}: the long version isn't on the page")
+                continue
+            if got["text"] != LONG_VERSION or got["ellipsis"] or got["hidden"] or not got["inside"]:
+                problems.append(f"{where}: the version shows {got['text']!r} (cut: {got['ellipsis'] or got['hidden']}, "
+                                f"inside its field: {got['inside']}); want {LONG_VERSION!r} whole")
+            if any(b[0] not in "+-" for b in got["breaks"]):
+                problems.append(f"{where}: the version breaks at {got['breaks']} (only after + or -)")
+            if got["labels"]:
+                problems.append(f"{where}: labels that wrap: {got['labels']}")
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_a_failed_tool_is_one_tinted_note(self):
+        """UX on b17: "✕ Didn't work" was bare red text on the card. It is one red-tinted note with
+        padding, "Details for support" inside it, under the words; its toggle at least 48 px."""
+        from voice.tests.test_conversations import TOOL_CALLS, record
+        record(self.recorder, "tools", tools=TOOL_CALLS)
+        problems = []
+        for width, height in ((390, 844), (1920, 1080)):
+            self.viewport(width, height)
+            self.driver.get(self.live_server_url + reverse("voice_conversation", args=["tools"]))
+            self.loaded()
+            got = self.js(r"""
+                var n = document.querySelectorAll('.vc-note'), note = n[0];
+                if (!note) return {notes: 0};
+                var card = note.closest('.hst-card'), cs = getComputedStyle(note);
+                var box = note.getBoundingClientRect(), fail = note.querySelector('.vc-fail'), sum = note.querySelector('summary');
+                function inside(e) { var r = e.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom; }
+                return {notes: n.length, bg: cs.backgroundColor, card: getComputedStyle(card).backgroundColor,
+                        pad: parseFloat(cs.paddingLeft), words: !!fail && inside(fail), details: !!sum && inside(sum),
+                        under: !!fail && !!sum && sum.getBoundingClientRect().top >= fail.getBoundingClientRect().bottom - 0.5,
+                        toggle: sum ? Math.round(sum.getBoundingClientRect().height) : 0};
+            """)
+            where = f"a failed tool call at {width}x{height}"
+            transparent = got.get("bg") in (None, "transparent", "rgba(0, 0, 0, 0)") or got.get("bg") == got.get("card")
+            if got["notes"] != 1 or transparent or got["pad"] < 8 or not (got["words"] and got["details"] and got["under"]) \
+                    or got["toggle"] < 48:
+                problems.append(f"{where}: {got} (want one tinted note, padded, the words then Details inside, toggle >= 48 px)")
         if problems:
             self.fail("\n".join(problems))
 

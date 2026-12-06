@@ -26,15 +26,16 @@
     .vo-id { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
     .vo-nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .vo-ip { flex: 0 0 auto; white-space: nowrap; font-weight: 400; }
-    .vo-tbl td.vo-mic, .vo-tbl td.vo-app { white-space: nowrap; }
-    /* An app version (up to 32 letters) never widens its column: cut with "…", the whole version in its tooltip. */
-    .vo-ver { display: inline-block; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+    .vo-tbl td.vo-mic { white-space: nowrap; }
+    /* An app version (up to 32 letters) names the build, so it is never cut: a long one takes another line,
+       breaking only after "+" or "-" (a <wbr> there); a part with neither breaks only rather than run out. */
+    .vo-ver { overflow-wrap: break-word; }
     .vo-noclip { color: var(--mut); white-space: nowrap; }
     #vo-status { color: var(--mut); font-size: 14px; }
     /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per screen and per
        detection, nothing behind sideways scrolling (Play stays in reach). Each card has fixed lines, the same on every card:
        a long value wraps inside its own line and never pulls the next field up.
-         screen:    name / IP / App + Connected since / Mic level / Peak score
+         screen:    name / IP / App / Connected since / Mic level / Peak score
          detection: time + Play / name / IP / word + score */
     @media (max-width: 760px), (max-height: 500px) {
         .vo-tbl, .vo-tbl tbody { display: block; }
@@ -43,19 +44,13 @@
                      padding: 12px 14px; border-bottom: 1px solid var(--line); }
         .vo-tbl tr:last-child { border-bottom: 0; }
         .vo-tbl td, .vo-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: none; width: auto; }
-        .vo-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
+        .vo-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); white-space: nowrap; }  /* a label never wraps */
         .vo-tbl td.vo-scr, .vo-tbl td.vo-where { max-width: none; width: auto; }
         .vo-id { display: block; }
         .vo-nm, .vo-ip { display: block; }
         .vo-scrs td.vo-scr { grid-column: 1 / -1; font-weight: 600; }
-        /* App + Connected since: the time keeps its whole width (it moves under its label as one piece);
-           a long version gives way, cut with "…". App takes what is left (a flexible column with no
-           minimum, so the long screen name spanning both columns can't widen the card either). */
-        .vo-scrs tr { grid-template-columns: minmax(0, 1fr) fit-content(60%); }
-        .vo-scrs td.vo-app { grid-column: 1; display: flex; min-width: 0; }
-        .vo-scrs td.vo-app::before { flex: 0 0 auto; }
-        .vo-scrs .vo-ver { flex: 0 1 auto; min-width: 0; max-width: none; }
-        .vo-scrs td.vo-since { grid-column: 2; min-width: min-content; }  /* the cells' min-width: 0 would let fit-content() squeeze the time */
+        /* App and Connected since: a line each, so neither label wraps and the version is never cut. */
+        .vo-scrs td.vo-app, .vo-scrs td.vo-since { grid-column: 1 / -1; }
         .vo-scrs td.vo-mic, .vo-scrs td.vo-peak { grid-column: 1 / -1; }
         .vo-dets tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
         .vo-dets td.vo-at { grid-column: 1; grid-row: 1; font-weight: 600; }
@@ -134,7 +129,7 @@
             var pct = Math.max(0, Math.min(100, (s.level + 80) / 80 * 100));
             var hot = s.peak >= d.threshold ? ' class="num vo-peak vo-hot"' : ' class="num vo-peak"';
             return '<tr><td class="vo-scr">' + who(s.display, s.ip) +
-                '</td><td class="vo-app" data-l="App"><span class="vo-ver" title="' + esc(s.version) + '">' + esc(s.version || '—') + '</span>' +
+                '</td><td class="vo-app" data-l="App"><span class="vo-ver">' + esc(s.version || '—').replace(/([+-])/g, '$1<wbr>') + '</span>' +
                 '</td><td class="vo-since" data-l="Connected since">' + whole(s.since_local) +
                 '</td><td class="num vo-mic" data-l="Mic level"><span class="vo-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span>' +
                 s.level.toFixed(0) + '&nbsp;dBFS</td><td' + hot + ' data-l="Peak score (10&nbsp;s)">' + s.peak.toFixed(2) + '</td></tr>';

@@ -182,6 +182,8 @@ class ToolResultTests(_Page):
         self.assertIsNotNone(fail, "no failure note")
         self.assertIn("<svg", fail.group(1))
         self.assertEqual(text(fail.group(1)), "Didn't work: the hub said no")
+        # One note: the words and Details for support in the same tinted box.
+        self.assertRegex(body, re.compile(r'<div class="vc-note"><div class="vc-fail">.*?</div>\s*<details[^>]*>.*?</details></div>', re.S))
         details = re.findall(r"<details[^>]*>.*?</details>", body, re.S)
         self.assertEqual(len(details), 1, "one Details, for the one failure")
         self.assertNotIn(" open", details[0].split(">", 1)[0])
