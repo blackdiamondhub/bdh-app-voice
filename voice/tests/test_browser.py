@@ -2248,8 +2248,8 @@ def needs_you():
 # --- the Status page (#36) ---------------------------------------------------------------
 
 # Everything in each card of a page (Status, Conversations) stays inside the card: every element and every line
-# of text, each table no wider than its card, the card never scrolling sideways; each Play button
-# at least ``arguments[0]`` px tall; and in every cell each word on one line (a display's name
+# of text, each table no wider than its card, the card never scrolling sideways; every control on
+# the page (link, button, field) at least ``arguments[0]`` px tall; and in every cell each word on one line (a display's name
 # stops with "…" instead).
 PAGE_FITS = """
 function shown(r) { return r.width > 0.5 && r.height > 0.5; }
@@ -2293,9 +2293,9 @@ document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
     }
 });
 var minH = arguments[0];
-document.querySelectorAll('.vo-play').forEach(function (b) {
-    var h = b.getBoundingClientRect().height;
-    if (h < minH - 0.5) bad(small, Math.round(h) + ' px');
+document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input, .hst-main select').forEach(function (b) {
+    var r = b.getBoundingClientRect();
+    if (shown(r) && r.height < minH - 0.5) bad(small, name(b) + ' ' + Math.round(r.height) + ' px');
 });
 var sc = document.scrollingElement, vw = document.documentElement.clientWidth;
 return {n: n, out: out, tables: tables, rows: rows, ns: ns, split: split, small: small,
@@ -2402,7 +2402,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                    "the Status page's two tables")
 
     def fits(self, where, phone, tables=2, rows=7, plays=3):
-        got = self.js(PAGE_FITS, 48 if phone else 0)
+        got = self.js(PAGE_FITS, 48)  # every control, every size: the 1920 view is the wall's touch screen
         problems = []
         if not got["runtime"]:
             problems.append(f"{where}: not the runtime's layout")
@@ -2415,7 +2415,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         if got["ns"]:
             problems.append(f"{where}: {got['ns']} words split over lines, e.g. {got['split']}")
         if got["small"]:
-            problems.append(f"{where}: Play buttons under 48 px tall: {got['small']}")
+            problems.append(f"{where}: controls under 48 px tall: {got['small']}")
         if phone and not got["cards"]:
             problems.append(f"{where}: still a table, not one card per row")
         return problems
@@ -2440,7 +2440,8 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.fail("\n".join(problems))
 
     def test_the_tables_fit_their_cards_at_every_width(self):
-        """The width sweep (601-1920 px, zoom 125% and 150%): the tables (or cards, up to 760 px) fit."""
+        """The width sweep (601-1920 px, zoom 125% and 150%; 1920x1080 is the wall touch screen): the tables
+        (or cards, up to 760 px) fit and every control, Play included, is at least 48 px tall."""
         problems = []
         for width, zoom in self.SIZES:
             self.desktop(width, zoom)
@@ -2471,7 +2472,8 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
 
     def test_the_conversations_table_fits_its_card(self):
         """Its table had the same fault: at 390x844 Ended and Record were cut off, so a phone never
-        showed why a conversation ended. Phones (one card per conversation) and the width sweep."""
+        showed why a conversation ended. Phones (one card per conversation) and the width sweep;
+        one conversation's page too. Every control at least 48 px tall at every size."""
         self.seed_conversations()
         problems = []
         for width, height in PHONES:
@@ -2484,6 +2486,15 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.open_conversations()
             problems.extend(self.fits(self.where("Conversations", width, zoom),
                                       phone=round(width / zoom) <= 760, tables=1, rows=13, plays=0))
+        # One conversation: its cards fit and its back button is a 48 px target, on a phone and on the wall.
+        for width, height in ((390, 844), (844, 390), (1920, 1080)):
+            if width == 1920:
+                self.desktop(width, height=height)
+            else:
+                self.viewport(width, height)
+            self.driver.get(self.live_server_url + reverse("voice_conversation", args=["c01"]))
+            self.loaded()
+            problems.extend(self.fits(f"a conversation at {width}x{height}", phone=False, tables=0, rows=0, plays=0))
         if problems:
             self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
 

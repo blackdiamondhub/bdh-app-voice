@@ -15,7 +15,8 @@
     .vo-bar i { display: block; height: 100%; background: var(--ok); }
     .vo-hot { color: var(--ok); font-weight: 600; }
     .vo-off { color: var(--red); }
-    .vo-play { padding: 5px 12px; font-size: 13px; white-space: nowrap; }
+    /* A touch target at every size: the 1920 view is the wall's touch screen. */
+    .vo-play { min-height: 48px; min-width: 96px; padding: 0 16px; font-size: 14px; white-space: nowrap; }
     .vo-tbl small { color: var(--mut); }
     /* A display's name never widens the table: cut short with "…", the whole name in its tooltip. */
     .vo-nm { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
@@ -38,7 +39,6 @@
         .vo-tbl td.vo-where { order: 3; }
         .vo-tbl td.vo-word { order: 4; }
         .vo-tbl td.vo-score { order: 5; }
-        .vo-play { min-height: 48px; min-width: 96px; padding: 0 16px; font-size: 14px; }
     }
 </style>
 

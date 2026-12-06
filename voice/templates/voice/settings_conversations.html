@@ -16,8 +16,10 @@
     .vc-pages { display: flex; gap: 10px; justify-content: flex-end; margin: 12px 4px; }
     .vc-head { flex-wrap: wrap; align-items: center; }
     .vc-head > div { flex: 1 1 320px; min-width: 0; }
-    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; text-decoration: none; }
+    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; min-width: 48px; min-height: 48px; text-decoration: none; }
     .vc-tbl td.vc-ended small { white-space: nowrap; }
+    /* The start time opens the conversation: a 48 px touch target at every size (the wall's touch screen too). */
+    .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; }
     /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per conversation,
        nothing behind sideways scrolling (Ended and Record stay in view). */
     @media (max-width: 760px), (max-height: 500px) {
@@ -28,7 +30,6 @@
         .vc-tbl td, .vc-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: 100%; }
         .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
         .vc-tbl td.vc-at { flex: 1 1 100%; font-weight: 600; }
-        .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; }
         .vc-tbl td.vc-ended br, .vc-tbl td.vc-scr br { display: none; }
         .vc-tbl td.vc-ended small::before { content: ", "; }
         .vc-tbl td.vc-scr small::before { content: " \00b7  "; }  /* the escape ends at the first space */
