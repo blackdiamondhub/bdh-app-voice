@@ -35,7 +35,8 @@ LABELS = {"idle": "went quiet", "done": "assistant ended it", "max_seconds": "ti
 
 def stored_codes(sources):
     """Every end reason the code in ``sources`` ({file name: source}) can store:
-    - the reason given to ``end(screen, reason)`` and ``.stop(reason)``;
+    - the reason given to ``end(screen, reason)`` and ``.stop(reason)``, by position or as
+      ``reason=``, and any ``end_reason=`` keyword;
     - what a function that sets ``self.reason`` assigns to ``reason`` or ``self.reason``;
     - what ``_converse`` returns (``run`` stores it);
     - the value of an ``"end_reason"`` key in a dict literal.
@@ -82,6 +83,9 @@ def stored_codes(sources):
                         add(n.args[1], n)
                     elif called == "stop" and n.args:
                         add(n.args[0], n)
+                    for kw in n.keywords:
+                        if kw.arg == "end_reason" or (kw.arg == "reason" and called in ("end", "stop")):
+                            add(kw.value, n)
                 elif isinstance(n, ast.Assign) and sets_reason and any(is_reason(t) for t in n.targets):
                     add(n.value, n)
                 elif isinstance(n, ast.Return) and fn.name == "_converse" and n.value is not None:
@@ -145,6 +149,10 @@ class Conversation:
 async def socket(screen, assistant, conv):
     await assistant.end(screen, "kicked out")
     await conv.stop("preempted")
+    await assistant.end(screen, reason="network_lost")
+    await conv.stop(reason="replaced")
+    save(row, end_reason="evicted")
+    log.info("x", reason="not_an_end")  # not end() or stop(): not a reason
 def close():
     return {"end_reason": "abandoned" if True else "idle", "x": 1}
 def issue(err):
@@ -152,7 +160,8 @@ def issue(err):
 '''
         found = stored_codes({"new.py": src})
         new = {c for c in found if c not in views.END_REASONS}
-        self.assertEqual(new, {"gone_away", "too_long", "kicked out", "preempted", "abandoned"})
+        self.assertEqual(new, {"gone_away", "too_long", "kicked out", "preempted", "abandoned",
+                               "network_lost", "replaced", "evicted"})
 
     def test_templates_show_reasons_only_through_the_map(self):
         for path in (APP / "templates").rglob("*.html"):
