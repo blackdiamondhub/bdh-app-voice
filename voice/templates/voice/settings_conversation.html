@@ -11,7 +11,8 @@
     .vc-turn:last-child { border-bottom: 0; }
     .vc-turn small { color: var(--mut); }
     .vc-who { color: var(--mut); font-weight: 600; margin-right: 6px; }
-    .vc-tool { font-family: ui-monospace, monospace; font-size: 12.5px; color: #cfe4fa; margin: 4px 0 0 16px; word-break: break-word; }
+    .vc-tool { margin: 4px 0 0; word-break: break-word; }
+    .vc-res { display: block; font-family: ui-monospace, monospace; font-size: 12.5px; color: var(--mut); margin-left: 16px; }
     .vc-bad { color: var(--red); }
     .vc-partial { color: var(--red); font-weight: 600; }
     .vc-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; }
@@ -30,10 +31,9 @@
 
 <div class="hst-card"><dl class="vc-meta">
     <dt>Conversation</dt><dd>{{ c.id }}</dd>
-    <dt>Gateway session</dt><dd>{{ c.sid|default:"none" }} ({{ c.mode|default:"no gateway" }})</dd>
     <dt>Model</dt><dd>{{ c.model }}</dd>
     <dt>Ended</dt><dd>{% if c.final %}{{ c.end_label }}{% if c.seconds %} after {{ c.seconds|floatformat:0 }} s{% endif %}{% else %}in progress{% endif %}</dd>
-    <dt>Turns</dt><dd>{{ c.turn_count|default:0 }} ({{ c.user_turns|default:0 }} spoken, {{ c.replies|default:0 }} replies, {{ c.tool_calls|default:0 }} tool calls)</dd>
+    <dt>Turns</dt><dd>{{ c.turn_count|default:0 }} ({{ c.user_turns|default:0 }} spoken, {{ c.replies|default:0 }} repl{{ c.replies|default:0|pluralize:"y,ies" }}, {{ c.tool_calls|default:0 }} tool call{{ c.tool_calls|default:0|pluralize }})</dd>
     <dt>Record</dt><dd>{% if c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% if c.missing %} ({{ c.missing|join:", " }}){% endif %}{% endif %}</dd>
     <dt>Deleted after</dt><dd>{{ c.expires_local }}</dd>
 </dl></div>
@@ -44,11 +44,11 @@
         <small>#{{ t.seq }} · {{ t.at_local }}</small>
         {% if t.user %}<div><span class="vc-who">Heard</span>{{ t.user }}</div>{% endif %}
         {% for tool in t.tools %}
-        <div class="vc-tool{% if not tool.ok %} vc-bad{% endif %}">→ {{ tool.name }} {{ tool.args|default_if_none:"(bad arguments)" }}{% if tool.ok %} ✓{% if tool.result %} {{ tool.result }}{% endif %}{% else %} ✗ {{ tool.error }}{% endif %}</div>
+        <div class="vc-tool{% if not tool.ok %} vc-bad{% endif %}"><span class="vc-who">Tool</span>{{ tool.words }}{% if not tool.ok and tool.error %}: {{ tool.error }}{% endif %}{% if tool.ok and tool.result %}<small class="vc-res">{{ tool.result }}</small>{% endif %}</div>
         {% endfor %}
         {% if t.assistant %}<div><span class="vc-who">Assistant</span>{{ t.assistant }}</div>{% endif %}
         {% for issue in t.issues %}
-        <div class="vc-tool vc-bad">⚠ {% if issue.recovery %}recovery {% endif %}{{ issue.kind }}: {{ issue.reason }}{% if issue.message %} ({{ issue.message }}){% endif %}</div>
+        <div class="vc-tool vc-bad"><span class="vc-who">Problem</span>{% if issue.recovery %}recovery {% endif %}{{ issue.kind }}: {{ issue.reason }}{% if issue.message %} ({{ issue.message }}){% endif %}</div>
         {% endfor %}
     </div>
     {% empty %}

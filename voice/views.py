@@ -632,6 +632,26 @@ def conversations_page(request):
     })
 
 
+# The assistant's own tools (assistant.END_TOOL, assistant.OFF_TOOL), in words: (done, couldn't).
+OWN_TOOLS = {"end_conversation": ("Ended the conversation", "Couldn't end the conversation"),
+             "turn_off_assistant": ("Turned the voice assistant off", "Couldn't turn the voice assistant off")}
+
+
+def tool_words(tool):
+    """A tool call in a conversation's record as a sentence: "Used fireplace on (level 3)",
+    "Ended the conversation", "Couldn't use fireplace on (level 3)"."""
+    name, ok = tool.get("name") or "", bool(tool.get("ok"))
+    if name in OWN_TOOLS:
+        return OWN_TOOLS[name][0 if ok else 1]
+    args = tool.get("args")
+    what = " ".join(name.replace("_", " ").split()) or "a tool"
+    if args is None:
+        what += " (arguments it couldn't read)"
+    elif isinstance(args, dict) and args:
+        what += " (" + ", ".join(f"{' '.join(str(k).replace('_', ' ').split())} {v}" for k, v in args.items()) + ")"
+    return ("Used " if ok else "Couldn't use ") + what
+
+
 @require_GET
 def conversation_page(request, conversation_id):
     _admin_only(request)
@@ -643,4 +663,6 @@ def conversation_page(request, conversation_id):
     rec = _conversation_row(rec, tz, always=True)
     for turn in rec["turns"]:
         turn["at_local"] = _local(turn.get("at"), tz, always=True, default=turn.get("at") or "")
+        for tool in turn.get("tools") or ():
+            tool["words"] = tool_words(tool)
     return render(request, "voice/settings_conversation.html", {"active": "voice", "c": rec})
