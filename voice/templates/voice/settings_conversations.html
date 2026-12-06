@@ -27,7 +27,7 @@
     .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; white-space: nowrap; }
     /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per conversation,
        nothing behind sideways scrolling (Ended and Record stay in view). Each card has fixed lines, the same on every card:
-       start time / Screen + Stay / Turns + Tools / Ended / Record. A long value stays inside its own line. */
+       start time / Screen / Stay / Turns + Tools / Ended / Record. A long value stays inside its own line. */
     @media (max-width: 760px), (max-height: 500px) {
         .vc-tbl, .vc-tbl tbody { display: block; }
         .vc-tbl thead { display: none; }
@@ -38,8 +38,10 @@
         .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
         .vc-tbl td.vc-at { grid-column: 1 / -1; font-weight: 600; }
         .vc-tbl td.vc-at a::after { content: "\00a0›"; }  /* the card's way in */
-        .vc-tbl td.vc-scr { grid-column: 1; max-width: none; width: auto; }  /* not the table's max-width: 0, which hid the name */
-        .vc-tbl td.vc-stay { grid-column: 2; }
+        /* Its own line, so a short name ("lobby") is never squeezed by the mode beside it or by Stay; not the
+           table's max-width: 0, which hid the name. */
+        .vc-tbl td.vc-scr { grid-column: 1 / -1; max-width: none; width: auto; }
+        .vc-tbl td.vc-stay { grid-column: 1 / -1; }
         .vc-tbl td.vc-turns { grid-column: 1; }
         .vc-tbl td.vc-tools { grid-column: 2; }
         .vc-tbl td.vc-ended, .vc-tbl td.vc-rec { grid-column: 1 / -1; }
@@ -48,7 +50,7 @@
         /* Screen: "name · mode" on one line, a long name cut short with "…" */
         .vc-tbl td.vc-scr { display: flex; align-items: baseline; white-space: nowrap; }
         .vc-tbl td.vc-scr::before { flex: 0 0 auto; }
-        .vc-nm { flex: 0 1 auto; min-width: 0; }
+        .vc-nm { flex: 0 1 auto; min-width: 2.5em; }
         .vc-tbl td.vc-scr small { flex: 0 0 auto; }
         .vc-tbl td.vc-scr small::before { content: " \00b7  "; white-space: pre; }  /* the escape ends at the first space */
     }</style>

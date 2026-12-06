@@ -221,7 +221,7 @@ _WORDS = """
 function shown(r) { return r.width > 0.5 && r.height > 0.5; }
 var bad = [], n = 0, words = 0;
 function words_in(el, freeText) {
-    var walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), t, prevTop = null;
+    var walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), t, prevTop = null, prevTok = null;
     while ((t = walk.nextNode())) {
         if (!t.parentElement || !t.parentElement.getClientRects().length) continue;
         var re = /\\S+/g, m;
@@ -237,8 +237,10 @@ function words_in(el, freeText) {
             if (tops.length > 1 && !(freeText && m[0].length > 20)) why = 'on ' + tops.length + ' lines';
             else if (!freeText && /^[\\u00b7,.;:!?)\\]\\u201d\\u2019%]/.test(m[0]) && (prevTop === null || Math.abs(prevTop - tops[0]) > 2))
                 why = 'starts a line';
+            // A separator never ends a line (UpstairsGue… · / 192.168.10.195): it goes with what follows.
+            if (!why && prevTok !== null && /\\u00b7$/.test(prevTok) && Math.abs(prevTop - tops[0]) > 2) why = 'follows a line ending in ' + JSON.stringify(prevTok);
             if (why) { n++; if (bad.length < 4) bad.push('"' + m[0] + '" ' + why + ' in ' + el.className); }
-            prevTop = tops[tops.length - 1];
+            prevTop = tops[tops.length - 1]; prevTok = m[0];
         }
     }
 }
@@ -2279,18 +2281,20 @@ function pairs_in(el, list) {
 }
 """
 
-# Every control on the page (link, button, field, player) is a touch target at least ``minS`` px
-# both ways: the 1920 view is the wall's touch screen. ``exempt`` (a selector) is reported apart.
+# Every control on the page (link, button, field, player, a Details toggle) is a touch target at least
+# ``minS`` px both ways: the 1920 view is the wall's touch screen. ``exempt`` (a selector: the hub's shared
+# buttons) is reported apart only when its sole shortfall is the shared style's height ``sharedH``
+# (at least that tall, at least ``minS`` wide); a narrow one fails like any other.
 TOUCH = r"""
-function touch(minS, exempt) {
+function touch(minS, exempt, sharedH) {
     var small = [], ex = [], n = 0;
-    document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input:not([type=hidden]), .hst-main select, .hst-main audio').forEach(function (b) {
+    document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input:not([type=hidden]), .hst-main select, .hst-main audio, .hst-main summary').forEach(function (b) {
         var r = b.getBoundingClientRect();
         if (!(r.width > 0.5 && r.height > 0.5) || getComputedStyle(b).visibility === 'hidden') return;
         if (r.width >= minS - 0.5 && r.height >= minS - 0.5) return;
         var what = b.tagName.toLowerCase() + (b.className ? '.' + String(b.className.baseVal !== undefined ? b.className.baseVal : b.className).trim().split(/\s+/).join('.') : '') +
             ' "' + (b.textContent || b.getAttribute('aria-label') || '').trim().slice(0, 16) + '" ' + Math.round(r.width) + 'x' + Math.round(r.height);
-        if (exempt && b.matches(exempt)) { if (ex.indexOf(what) < 0) ex.push(what); return; }
+        if (exempt && b.matches(exempt) && r.width >= minS - 0.5 && r.height >= sharedH - 0.5) { if (ex.indexOf(what) < 0) ex.push(what); return; }
         n++; if (small.length < 6) small.push(what);
     });
     return {n: n, small: small, exempt: ex};
@@ -2373,9 +2377,34 @@ document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
     np += pairs_in(card, pairs);
 });
 document.querySelectorAll('.hst-main .hst-head p').forEach(function (p) { np += pairs_in(p, pairs); });
+// On a card (a grid row), everything in a field stays inside that field: a value that runs into the
+// field beside it (Stay, Connected since) is cut off there even when the card still holds it.
+var cellsOut = [];
+document.querySelectorAll('.hst-main .hst-card tbody tr').forEach(function (tr) {
+    if (getComputedStyle(tr).display !== 'grid') return;
+    [].forEach.call(tr.children, function (td) {
+        var c = td.getBoundingClientRect();
+        if (!shown(c)) return;
+        var walk = document.createTreeWalker(td, NodeFilter.SHOW_TEXT), t;
+        while ((t = walk.nextNode())) {
+            if (!t.data.trim() || !t.parentElement.getClientRects().length) continue;
+            var pcs = getComputedStyle(t.parentElement);
+            if (pcs.textOverflow === 'ellipsis' && pcs.overflowX !== 'visible') {
+                var e = t.parentElement.getBoundingClientRect();
+                if (shown(e) && (e.left < c.left - 0.5 || e.right > c.right + 0.5)) bad(cellsOut, td.className + ': "' + t.data.trim().slice(0, 20) + '" box past its field');
+                continue;
+            }
+            var rg = document.createRange(); rg.selectNodeContents(t);
+            [].forEach.call(rg.getClientRects(), function (b) {
+                if (shown(b) && (b.left < c.left - 0.5 || b.right > c.right + 0.5))
+                    bad(cellsOut, td.className + ': "' + t.data.trim().slice(0, 20) + '" ' + Math.round(b.left) + '-' + Math.round(b.right) + ' past its field ' + Math.round(c.left) + '-' + Math.round(c.right));
+            });
+        }
+    });
+});
 var sc = document.scrollingElement, vw = document.documentElement.clientWidth;
 return {n: n, out: out, tables: tables, rows: rows, ns: ns, split: split, np: np, pairs: pairs,
-        touch: touch(arguments[0], arguments[1]), lines: lines(),
+        touch: touch(arguments[0], arguments[1], arguments[2]), lines: lines(), cells: cellsOut,
         page: sc.scrollWidth - sc.clientWidth, plays: document.querySelectorAll('.vo-play').length,
         cards: [].every.call(document.querySelectorAll('.hst-main .hst-card tbody tr'), function (tr) { return getComputedStyle(tr).display === 'grid'; }),
         runtime: !!document.querySelector('.hst.hst-embedded') && !document.querySelector('.hst-nav'), vw: vw};
@@ -2396,12 +2425,16 @@ var lines = [], longCut = false, hidden = [], gaps = [];
 document.querySelectorAll('.vc-tbl td.vc-scr').forEach(function (td) {
     var nm = td.querySelector('.vc-nm'), mode = td.querySelector('small');
     var a = nm.getBoundingClientRect(), b = mode.getBoundingClientRect();
-    // The name is shown, at least its first letters ("lobby" is ~40 px).
-    if (a.width < 20) hidden.push(nm.textContent.slice(0, 20) + ' ' + Math.round(a.width) + ' px');
+    // A short name ("lobby") is shown whole; a long one at least its first letters. The mode stays in the cell.
+    var cut = nm.scrollWidth > nm.clientWidth + 0.5, c = td.getBoundingClientRect();
+    if (a.width < 20 || (nm.textContent.length <= 12 && cut)) hidden.push(nm.textContent.slice(0, 20) + ' ' + Math.round(a.width) + ' px (' + mode.textContent + ')');
+    if (b.right > c.right + 0.5) hidden.push('"' + mode.textContent + '" past its field by ' + Math.round(b.right - c.right) + ' px');
     if (getComputedStyle(td).display === 'flex') {
         if (Math.abs(a.top - b.top) > 2) lines.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent);
     } else if (b.top - a.bottom > 4) gaps.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent + ' ' + Math.round(b.top - a.bottom) + ' px apart');
-    if (nm.textContent.length === 64) longCut = nm.title === nm.textContent && nm.scrollWidth > nm.clientWidth + 0.5;
+    // The 64-letter name: cut short with "…" (its whole name the tooltip), or, on its own line in a wide card, whole and inside.
+    if (nm.textContent.length === 64) longCut = nm.title === nm.textContent && (nm.scrollWidth > nm.clientWidth + 0.5
+        || nm.getBoundingClientRect().right <= td.getBoundingClientRect().right + 0.5);
 });
 var going = null, comma = false, finishedComma = 0;
 document.querySelectorAll('.vc-tbl tbody tr').forEach(function (tr) {
@@ -2431,11 +2464,15 @@ document.querySelectorAll('.vo-tbl td.vo-scr, .vo-tbl td.vo-where').forEach(func
     }
 });
 return {ips: ips, short: short.slice(0, 4), under: under};
-"""# The hub's shared .hst-btn is 44 px tall (the pager's Newer/Older, the clips page's Download and Review
-# with AI): reported, not failed. The ones this app sizes (Play, the back buttons, the label buttons) are not exempt.
-PAGER = ".hst-btn:not(.vo-play):not(.vc-ico):not(.vd-b)"# Phones (rule: at most 600 px wide or 500 px tall), portrait and landscape, as CSS px.
+"""# The hub's shared .hst-btn is 44 px tall: on the controls that use it as it is (the pager's Newer/Older,
+# the clips page's Download dataset and Review with AI) that height is reported, not failed. Never a width,
+# and never a control this app sizes.
+SHARED = ".vc-pages a.hst-btn, a.hst-btn[download], #vd-ai-btn"
+SHARED_H = 44# Phones (rule: at most 600 px wide or 500 px tall), portrait and landscape, as CSS px.
 PHONES = ((390, 844), (360, 740), (320, 640), (844, 390), (740, 360), (667, 375))
 SINCE = "2026-12-04T02:15:00+00:00"  # yesterday, 6:15 PM Pacific: a long date
+# A valid app version at the 32-letter limit the kiosk may send (SemVer with build metadata).
+LONG_VERSION = "1.12.0-beta.3+dev.20261206.abcdef"
 
 
 def status_screens():
@@ -2444,7 +2481,7 @@ def status_screens():
     return [
         {"id": "1", "ip": "192.168.1.99", "display": "192.168.1.99", "version": "0.9.12", "since": SINCE,
          "level": -80.0, "peak": 0.0, "conversation": None},
-        {"id": "2", "ip": "192.168.10.195", "display": NAME_64, "version": "1.12.0-beta.3",
+        {"id": "2", "ip": "192.168.10.195", "display": NAME_64, "version": LONG_VERSION,
          "since": "2026-12-05T03:20:28+00:00", "level": -3.2, "peak": 0.912, "conversation": None},
         {"id": "3", "ip": "192.168.10.196", "display": NAME_64_UNBROKEN, "version": "", "since": SINCE,
          "level": -45.6, "peak": 0.4, "conversation": None},
@@ -2534,7 +2571,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                    "the Status page's two tables")
 
     def fits(self, where, phone, tables=2, rows=7, plays=3):
-        got = self.js(PAGE_FITS, 48, PAGER)  # every control, every size: the 1920 view is the wall's touch screen
+        got = self.js(PAGE_FITS, 48, SHARED, SHARED_H)  # every control, every size: the 1920 view is the wall's touch screen
         self.pager.update(got["touch"]["exempt"])
         problems = []
         if not got["runtime"]:
@@ -2551,6 +2588,8 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             problems.append(f"{where}: {got['np']} pairs split over lines, e.g. {got['pairs']}")
         if got["touch"]["n"]:
             problems.append(f"{where}: {got['touch']['n']} controls under 48x48, e.g. {got['touch']['small']}")
+        if got["cells"]:
+            problems.append(f"{where}: text runs out of its field on a card: {got['cells']}")
         if phone and not got["cards"]:
             problems.append(f"{where}: still a table, not one card per row")
         if phone and got["lines"]["moved"]:
@@ -2602,8 +2641,10 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         broker.start()
         self.addCleanup(broker.stop)
         for i, code in enumerate(sorted(KNOWN), 1):
-            record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i})
-        record(self.recorder, "c13", finish=False)
+            # Every mode the list shows: guest, admin, and none ("no gateway", the longest).
+            mode = {1: "admin", 2: None}.get(i, "guest")
+            record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i}, mode=mode)
+        record(self.recorder, "c13", finish=False, mode=None)
         record(self.recorder, "c14", screen=NAME_64_UNBROKEN)  # the longest name, no spaces to break at
 
     def open_conversations(self):
@@ -2644,10 +2685,11 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         phone card; "lobby · guest" stays on one line and a 64-letter name stops with "…" before
         it; a conversation still going reads "in progress", with no comma before it. b17 after UX
         showed "Screen: · guest" on phones (the name squeezed to 0 px) and an empty line between
-        "lobby" and "guest" on the wall."""
+        "lobby" and "guest" on the wall; at 320 px "lobby" was cut beside "admin" and gone beside
+        "no gateway", which ran 20 px out of its field. Guest, admin and no gateway, 320 px up."""
         self.seed_conversations()
         problems = []
-        for width, height in ((390, 844), (844, 390), (1920, 1080)):
+        for width, height in ((320, 640), (360, 740), (390, 844), (844, 390), (1920, 1080)):
             phone = width < 1920
             if phone:
                 self.viewport(width, height)
@@ -2667,7 +2709,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             if got["gaps"]:
                 problems.append(f"{where}: an empty line between the screen's name and its mode: {got['gaps']}")
             if not got["long_cut"]:
-                problems.append(f"{where}: the 64-letter name isn't cut short with its whole name as the tooltip")
+                problems.append(f"{where}: the 64-letter name neither fits nor is cut short with its whole name as the tooltip")
             if got["going"] != "in progress" or got["comma"]:
                 problems.append(f"{where}: the conversation still going reads {got['going']!r} (comma before: {got['comma']})")
             if phone and got["finished_comma"] != 13:
@@ -2699,15 +2741,58 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         if problems:
             self.fail("\n".join(problems))
 
+    def test_status_cards_line_up(self):
+        """UX on b17: a detection card with no clip had "—" floating mid-row and its Score ended 22 px
+        further right than on the other cards; "Connected since" broke as "Dec 3," / "6:15:00 PM"; and
+        a valid 32-letter app version pushed the time out of its card (reviewer). On phones: "No clip"
+        in Play's place, right-aligned; Score's right edge the same on every card; the time one piece,
+        inside its field; the long version cut with "…", its whole text the tooltip."""
+        problems = []
+        for width, height in PHONES:
+            self.viewport(width, height)
+            self.open_status()
+            got = self.js(r"""
+                var rights = [], clip = [], since = [], ver = null;
+                document.querySelectorAll('.vo-dets tbody tr').forEach(function (tr) {
+                    var s = tr.querySelector('td.vo-score'), rg = document.createRange(); rg.selectNodeContents(s);
+                    var rs = rg.getClientRects(), sr = rs[rs.length - 1].right; rights.push(Math.round(sr));
+                    var c = tr.querySelector('td.vo-clip > *'), r = c.getBoundingClientRect();
+                    clip.push([c.textContent.trim(), Math.round(sr - r.right)]);  // Play / No clip ends where Score does
+                });
+                document.querySelectorAll('.vo-scrs td.vo-since').forEach(function (td) {
+                    var v = td.querySelector('.vo-nw'), rg = document.createRange(); rg.selectNodeContents(v);
+                    var tops = [].map.call(rg.getClientRects(), function (r) { return Math.round(r.top); })
+                        .filter(function (y, i, a) { return a.indexOf(y) === i; });
+                    var r = v.getBoundingClientRect(), c = td.getBoundingClientRect();
+                    since.push([v.textContent, tops.length, r.right <= c.right + 0.5]);
+                });
+                var v = [].filter.call(document.querySelectorAll('.vo-ver'), function (e) { return e.title.length > 20; })[0];
+                if (v) ver = [v.title === v.textContent, v.scrollWidth > v.clientWidth + 0.5];
+                return {rights: rights, clip: clip, since: since, ver: ver};
+            """)
+            where = f"Status at {width}x{height}"
+            if max(got["rights"]) - min(got["rights"]) > 1:
+                problems.append(f"{where}: Score ends at {got['rights']} (want one right edge)")
+            labels = [t for t, _ in got["clip"]]
+            if "No clip" not in labels or any(abs(gap) > 1 for _, gap in got["clip"]):
+                problems.append(f"{where}: the clip slot {got['clip']} (want Play or No clip, right-aligned)")
+            if any(lines != 1 or not inside for _, lines, inside in got["since"]):
+                problems.append(f"{where}: Connected since {got['since']} (want one line, inside its field)")
+            if got["ver"] != [True, True] and width <= 400:
+                problems.append(f"{where}: the long version {got['ver']} (want cut, whole as the tooltip)")
+        if problems:
+            self.fail("\n".join(problems))
+
     def test_every_control_is_a_48px_target(self):
         """The wall screen is a touch screen: every link, button and player on Status, Clips and
-        Conversations (with the pager: over 50 conversations) is at least 48x48 at every size. The
-        hub's shared .hst-btn (pager Newer/Older, clips Download dataset and Review with AI) is 44 px tall:
-        those are reported apart, not failed."""
+        Conversations (with the pager: over 50 conversations) is at least 48x48 at every size, a
+        Details toggle too. The hub's shared .hst-btn (pager Newer/Older, clips Download dataset and
+        Review with AI) is 44 px tall: that height alone is reported apart, never a width. The pager is
+        checked for on its own, so the test still passes once the shared style is 48 px."""
         from bdh_sdk.testing import FakeBroker
 
         from voice.plugin import spec
-        from voice.tests.test_conversations import record
+        from voice.tests.test_conversations import TOOL_CALLS, record
 
         broker = FakeBroker.for_plugin(spec, install=True)
         broker.start()
@@ -2715,11 +2800,14 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         real_length_clips()
         for i in range(views.CONVERSATIONS_PAGE + 5):
             record(self.recorder, f"p{i:03d}")
+        record(self.recorder, "tools", tools=TOOL_CALLS)  # a failed call: its Details toggle
         pages = [("Status", reverse("voice_status")), ("Clips", reverse("voice_dataset")),
                  ("Conversations", reverse("voice_conversations")),
                  ("Conversations page 2", reverse("voice_conversations") + "?page=2"),
-                 ("a conversation", reverse("voice_conversation", args=["p000"]))]
+                 ("a conversation", reverse("voice_conversation", args=["p000"])),
+                 ("a failed tool call", reverse("voice_conversation", args=["tools"]))]
         problems, pager = [], set()
+        pages_seen = {}
         for width, height in ((390, 844), (844, 390), (1280, 800), (1920, 1080)):
             if width in (390, 844):
                 self.viewport(width, height)
@@ -2728,25 +2816,37 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             for name, url in pages:
                 self.driver.get(self.live_server_url + url)
                 self.loaded()
-                got = self.js(TOUCH + "return touch(arguments[0], arguments[1]);", 48, PAGER)
+                got = self.js(TOUCH + "var o = touch(arguments[0], arguments[1], arguments[2]);"
+                              " o.pager = [].map.call(document.querySelectorAll('.vc-pages a[href]'), function (a) { return a.textContent.trim(); });"
+                              " o.summaries = document.querySelectorAll('.hst-main summary').length; return o;", 48, SHARED, SHARED_H)
                 pager.update(got["exempt"])
+                pages_seen.setdefault(name, []).append((got["pager"], got["summaries"]))
                 if got["n"]:
                     problems.append(f"{name} at {width}x{height}: {got['n']} controls under 48x48, e.g. {got['small']}")
+        # The pager is there to measure (whatever its size): Older on page 1, Newer on page 2.
+        for name, want in (("Conversations", "Older"), ("Conversations page 2", "Newer")):
+            for links, _ in pages_seen[name]:
+                if not any(want in t for t in links):
+                    problems.append(f"{name}: no {want} link to measure ({links})")
+        if not all(n == 1 for _, n in pages_seen["a failed tool call"]):
+            problems.append(f"a failed tool call: Details toggles {pages_seen['a failed tool call']} (want 1 at each size)")
         # The check catches the class: a link 40 px tall and a button 40 px wide (that the old, height-only
-        # check let through) are both reported.
-        self.driver.get(self.live_server_url + reverse("voice_status"))
+        # check let through), and a shared-style pager link 40 px wide (the old exemption let any size
+        # through), are all reported; a 44 px-tall shared one is the only thing set apart.
+        self.driver.get(self.live_server_url + reverse("voice_conversations"))
         self.loaded()
         probe = self.js(
             "var m = document.querySelector('.hst-main');"
-            " m.insertAdjacentHTML('beforeend', '<a href=\"#\" id=\"t-low\" style=\"display:inline-block;width:120px;height:40px\">low</a>'"
-            " + '<button id=\"t-thin\" style=\"width:40px;height:120px;min-width:0;min-height:0;padding:0\">thin</button>');"
-            " " + TOUCH + "return touch(48, arguments[0]);", PAGER)
+            " m.insertAdjacentHTML('beforeend', '<a href=\"#\" style=\"display:inline-block;width:120px;height:40px\">low</a>'"
+            " + '<button style=\"width:40px;height:120px;min-width:0;min-height:0;padding:0\">thin</button>'"
+            " + '<div class=\"vc-pages\"><a class=\"hst-btn ghost\" href=\"#\" style=\"width:40px;min-width:0;padding:0;height:44px;min-height:0\">narrow</a>'"
+            " + '<a class=\"hst-btn ghost\" href=\"#\" style=\"width:120px;height:44px;min-height:0\">shared</a></div>');"
+            " " + TOUCH + "return touch(48, arguments[0], arguments[1]);", SHARED, SHARED_H)
         caught = " ".join(probe["small"])
-        if "low" not in caught or "thin" not in caught:
-            problems.append(f"the check missed a 120x40 link or a 40x120 button: {probe['small']}")
-        if not any("Newer" in p for p in pager) or not any("Older" in p for p in pager):
-            problems.append(f"the pager wasn't measured: {sorted(pager)}")
-        print(f"\npager (the hub's .hst-btn, not failed): {sorted(pager)}")
+        if not all(w in caught for w in ("low", "thin", "narrow")) or "shared" in caught:
+            problems.append(f"the check: failed {probe['small']}, set apart {probe['exempt']} (want low, thin and "
+                            f"narrow failed, only shared set apart)")
+        print(f"\nthe hub's shared .hst-btn at 44 px, not failed: {sorted(pager)}")
         if problems:
             self.fail("\n".join(problems))
 
@@ -2756,7 +2856,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         from bdh_sdk.testing import FakeBroker
 
         from voice.plugin import spec
-        from voice.tests.test_conversations import record
+        from voice.tests.test_conversations import TOOL_CALLS, record
         from voice.tests.test_end_reasons import KNOWN
 
         if not SHOTS:
@@ -2770,6 +2870,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                     end_reason=code, user_turns=i % 3 * 3, replies=1, screen="192.168.1.99",
                     ip="192.168.1.99", word="hey_juniper", score=0.8)
             record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i})
+        record(self.recorder, "tools", tools=TOOL_CALLS, summary={"tool_calls": 2})  # one worked, one the hub refused
         for width, height, size in ((390, 844, "phone"), (1920, 1080, "kiosk")):
             if size == "phone":
                 self.viewport(width, height)
@@ -2798,3 +2899,9 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.driver.get(self.live_server_url + reverse("voice_conversation", args=["c12"]))
             self.loaded()
             self.shot(f"{size}-conversation")
+            self.driver.get(self.live_server_url + reverse("voice_conversation", args=["tools"]))
+            self.loaded()
+            self.shot(f"{size}-conversation-tools")
+            self.js("document.querySelector('details.vc-det').open = true;")
+            time.sleep(0.2)
+            self.shot(f"{size}-conversation-tools-details")
