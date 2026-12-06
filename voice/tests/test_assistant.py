@@ -272,8 +272,13 @@ class ConversationTests(_Assistant, SimpleTestCase):
             threads.append(threading.current_thread())
             return ZoneInfo("Asia/Kolkata")
 
+        def place():
+            threads.append(threading.current_thread())
+            return "Testhaus in Springfield"
+
         with self.assertLogs("voice.assistant", "INFO") as logs, \
-                patch.object(assistant.localtime, "hub_tz", side_effect=hub_tz):
+                patch.object(assistant.localtime, "hub_tz", side_effect=hub_tz), \
+                patch.object(assistant.sitefacts, "place", side_effect=place):
             rt, kiosk = asyncio.run(go())
         # Both sides of the conversation are in the log, so a reply can be checked later.
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: user: Turn on the fireplace",
@@ -281,16 +286,16 @@ class ConversationTests(_Assistant, SimpleTestCase):
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: assistant: The fireplace is on.",
                       logs.output)
 
-        # The model was set up for the lodge with the gateway's tools, and authenticated.
+        # The model was set up for the hub's site with the gateway's tools, and authenticated.
         self.assertEqual(rt.headers[0]["api-key"], KEY)
         self.assertEqual(rt.paths[0], "/openai/v1/realtime?model=gpt-realtime-2.1-mini")
         session = rt.events("session.update")[0]["session"]
         self.assertEqual(session["type"], "realtime")
-        self.assertIn("Black Diamond Lodge", session["instructions"])
-        # The time is the hub's, looked up once off the event loop (it asks the broker).
+        self.assertIn("on a wall screen at Testhaus in Springfield.", session["instructions"])
+        # The time and place are the hub's, each looked up once off the event loop (the broker).
         self.assertIn("The current local time here (IST (UTC+5:30)) is", session["instructions"])
-        self.assertEqual(len(threads), 1)
-        self.assertIsNot(threads[0], threading.main_thread())
+        self.assertEqual(len(threads), 2)
+        self.assertNotIn(threading.main_thread(), threads)
         self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant", "fireplace_on"])
         self.assertEqual(session["tools"][2]["parameters"]["required"], ["level"])
         self.assertEqual(session["audio"]["output"]["voice"], "marin")
