@@ -2243,3 +2243,295 @@ def needs_you():
                                      (THIRD, CLOSE, "detector")):
         dataset.set_label(clip_id, None)
         dataset.set_ai_verdict(clip_id, verdict, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, reason)
+
+
+# --- the Status page (#36) ---------------------------------------------------------------
+
+# Everything in each card of a page (Status, Conversations) stays inside the card: every element and every line
+# of text, each table no wider than its card, the card never scrolling sideways; each Play button
+# at least ``arguments[0]`` px tall; and in every cell each word on one line (a display's name
+# stops with "…" instead).
+PAGE_FITS = """
+function shown(r) { return r.width > 0.5 && r.height > 0.5; }
+function name(e) { return e.tagName.toLowerCase() + (e.className ? '.' + String(e.className).trim().split(/\\s+/).join('.') : ''); }
+var out = [], n = 0, tables = 0, rows = 0, split = [], ns = 0, small = [];
+function bad(list, s) { if (list.length < 4) list.push(s); }
+document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
+    var c = card.getBoundingClientRect(), l = c.left + card.clientLeft, r = l + card.clientWidth;
+    if (card.scrollWidth > card.clientWidth + 0.5) { n++; bad(out, 'card scrolls sideways ' + (card.scrollWidth - card.clientWidth) + ' px'); }
+    card.querySelectorAll('table').forEach(function (t) {
+        tables++;
+        var w = t.getBoundingClientRect().width;
+        if (w > card.clientWidth + 0.5) { n++; bad(out, 'table ' + Math.round(w) + ' px in a ' + card.clientWidth + ' px card'); }
+    });
+    rows += card.querySelectorAll('tbody tr').length;
+    card.querySelectorAll('*').forEach(function (e) {
+        var b = e.getBoundingClientRect();
+        if (shown(b) && (b.left < l - 0.5 || b.right > r + 0.5)) {
+            n++; bad(out, name(e) + ' ' + Math.round(b.left) + '-' + Math.round(b.right) + ' (card ' + Math.round(l) + '-' + Math.round(r) + ')');
+        }
+    });
+    var walk = document.createTreeWalker(card, NodeFilter.SHOW_TEXT), t;
+    while ((t = walk.nextNode())) {
+        if (!t.data.trim() || !t.parentElement.getClientRects().length) continue;
+        // Text cut off on purpose with "…" (a long display name): its box is checked, not the letters it hides.
+        if (getComputedStyle(t.parentElement).textOverflow === 'ellipsis') continue;
+        var rg = document.createRange(); rg.selectNodeContents(t);
+        [].forEach.call(rg.getClientRects(), function (b) {
+            if (shown(b) && (b.left < l - 0.5 || b.right > r + 0.5)) { n++; bad(out, 'text "' + t.data.trim().slice(0, 24) + '"'); }
+        });
+        if (t.parentElement.closest('.vo-nm, .vo-msg, .vc-msg')) continue;
+        var re = /\\S+/g, m;
+        while ((m = re.exec(t.data))) {
+            var w = document.createRange(); w.setStart(t, m.index); w.setEnd(t, m.index + m[0].length);
+            var tops = [];
+            [].forEach.call(w.getClientRects(), function (b) {
+                if (shown(b) && !tops.some(function (y) { return Math.abs(y - b.top) < 2; })) tops.push(b.top);
+            });
+            if (tops.length > 1) { ns++; bad(split, '"' + m[0] + '" on ' + tops.length + ' lines'); }
+        }
+    }
+});
+var minH = arguments[0];
+document.querySelectorAll('.vo-play').forEach(function (b) {
+    var h = b.getBoundingClientRect().height;
+    if (h < minH - 0.5) bad(small, Math.round(h) + ' px');
+});
+var sc = document.scrollingElement, vw = document.documentElement.clientWidth;
+return {n: n, out: out, tables: tables, rows: rows, ns: ns, split: split, small: small,
+        page: sc.scrollWidth - sc.clientWidth, plays: document.querySelectorAll('.vo-play').length,
+        cards: [].every.call(document.querySelectorAll('.hst-main .hst-card tbody tr'), function (tr) { return getComputedStyle(tr).display === 'flex'; }),
+        runtime: !!document.querySelector('.hst.hst-embedded') && !document.querySelector('.hst-nav'), vw: vw};
+"""
+# Phones (rule: at most 600 px wide or 500 px tall), portrait and landscape, as CSS px.
+PHONES = ((390, 844), (360, 740), (320, 640), (844, 390), (740, 360), (667, 375))
+SINCE = "2026-12-04T02:15:00+00:00"  # yesterday, 6:15 PM Pacific: a long date
+
+
+def status_screens():
+    """Screens as listen.screens() gives them: an IP, a long name with spaces, 64 letters with
+    none, a long kiosk version, the quietest and loudest levels."""
+    return [
+        {"id": "1", "ip": "192.168.1.99", "display": "192.168.1.99", "version": "0.9.12", "since": SINCE,
+         "level": -80.0, "peak": 0.0, "conversation": None},
+        {"id": "2", "ip": "192.168.10.195", "display": NAME_64, "version": "1.12.0-beta.3",
+         "since": "2026-12-05T03:20:28+00:00", "level": -3.2, "peak": 0.912, "conversation": None},
+        {"id": "3", "ip": "192.168.10.196", "display": NAME_64_UNBROKEN, "version": "", "since": SINCE,
+         "level": -45.6, "peak": 0.4, "conversation": None},
+    ]
+
+
+def status_detections():
+    """Detections, newest first: with and without a saved clip, long screen names."""
+    out = []
+    for i, (screen, word, clip) in enumerate(((NAME_64_UNBROKEN, "hey_juniper", True),
+                                               ("192.168.1.99", "hey_jarvis", True),
+                                               (NAME_64, "hey_juniper", False),
+                                               (NAME_27, "hey_jarvis", True))):
+        name = f"{i + 1}.wav" if clip else None
+        if name:
+            clips.save_clip(name, silence(0.1))
+        out.append({"id": str(i + 1), "at": f"2026-12-0{4 + i % 2}T0{i}:20:28+00:00", "screen": screen,
+                    "word": word, "score": 0.5 + i / 10, "clip": name})
+    return out
+
+
+@tag("selenium")
+class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
+    """The Status page (Settings → Voice) in a real browser: its tables fit their cards (#36)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from selenium import webdriver
+
+        options = webdriver.ChromeOptions()
+        for arg in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1920,1080"):
+            options.add_argument(arg)
+        if os.environ.get("CHROME_BIN"):
+            options.binary_location = os.environ["CHROME_BIN"]
+        options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+        cls.driver = webdriver.Chrome(options=options)
+        cls.driver.execute_cdp_cmd("Network.enable", {})
+        cls.driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*/display/api/*", "*/ws/*"]})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.driver.quit()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        cookie_name = override_settings(SESSION_COOKIE_NAME=next(_COOKIE_NAMES))
+        cookie_name.enable()
+        self.addCleanup(cookie_name.disable)
+        self.addCleanup(self.leave_page)
+        self.expect_signed_in = False
+        hub_zone(self, "America/Los_Angeles", now=NOW)
+        p = patch.object(views, "screens", side_effect=status_screens)
+        p.start()
+        self.addCleanup(p.stop)
+        for d in reversed(status_detections()):
+            clips.record(d)
+        self.wait = WebDriverWait(self.driver, 15)
+        self.in_the_hub()
+        self.sign_in()
+
+    # The clips page's helpers, shared (not inherited, so its tests don't run twice).
+    leave_page = ClipsReviewBrowserTests.leave_page
+    sign_in = ClipsReviewBrowserTests.sign_in
+    has_session_cookie = ClipsReviewBrowserTests.has_session_cookie
+    check_signed_in = ClipsReviewBrowserTests.check_signed_in
+    viewport = ClipsReviewBrowserTests.viewport
+    desktop = ClipsReviewBrowserTests.desktop
+    loaded = ClipsReviewBrowserTests.loaded
+    js = ClipsReviewBrowserTests.js
+    until = ClipsReviewBrowserTests.until
+    in_the_hub = ClipsReviewBrowserTests.in_the_hub
+    shot = ClipsReviewBrowserTests.shot
+    SIZES = ClipsReviewBrowserTests.SIZES
+    where = staticmethod(ClipsReviewBrowserTests.where)
+
+    def open_status(self):
+        self.driver.get(self.live_server_url + reverse("voice_status"))
+        self.loaded()
+        self.check_signed_in("while loading the Status page")
+        self.until(lambda d: d.execute_script("return document.querySelectorAll('.vo-tbl').length === 2"),
+                   "the Status page's two tables")
+
+    def fits(self, where, phone, tables=2, rows=7, plays=3):
+        got = self.js(PAGE_FITS, 48 if phone else 0)
+        problems = []
+        if not got["runtime"]:
+            problems.append(f"{where}: not the runtime's layout")
+        if got["tables"] != tables or got["rows"] != rows or got["plays"] != plays:
+            problems.append(f"{where}: missing what it checks ({got['tables']} tables, {got['rows']} rows, "
+                            f"{got['plays']} Play buttons)")
+        if got["n"] or got["page"] > 0:
+            problems.append(f"{where}: {got['n']} things stick out of their card (page scrolls sideways "
+                            f"{got['page']} px), e.g. {got['out']}")
+        if got["ns"]:
+            problems.append(f"{where}: {got['ns']} words split over lines, e.g. {got['split']}")
+        if got["small"]:
+            problems.append(f"{where}: Play buttons under 48 px tall: {got['small']}")
+        if phone and not got["cards"]:
+            problems.append(f"{where}: still a table, not one card per row")
+        return problems
+
+    def test_the_tables_fit_their_cards_on_phones(self):
+        """Mercer Island, Dec 6: on a 390x844 phone the Screens listening table was 409 px and the
+        detections table 385 px in a 340 px card, so Mic level and Play were cut off. On phones,
+        portrait and landscape, each row is a card: nothing past its card, no sideways scroll,
+        whole words, Play at least 48 px tall; long display names stop with "…"."""
+        problems = []
+        for width, height in PHONES:
+            self.viewport(width, height)
+            self.open_status()
+            problems.extend(self.fits(f"phone {width}x{height}", phone=True))
+            names = self.js("return [].map.call(document.querySelectorAll('.vo-nm'), function (s) {"
+                            " return [s.title === s.textContent, s.scrollWidth > s.clientWidth + 0.5]; });")
+            # The whole name is always the tooltip; at portrait widths the 64-letter name can't fit, so is cut.
+            if not all(ok for ok, _ in names) or (width <= 400 and not any(cut for _, cut in names)):
+                problems.append(f"phone {width}x{height}: display names {names} (want the whole name as "
+                                f"the tooltip and the 64-letter one cut short)")
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_the_tables_fit_their_cards_at_every_width(self):
+        """The width sweep (601-1920 px, zoom 125% and 150%): the tables (or cards, up to 760 px) fit."""
+        problems = []
+        for width, zoom in self.SIZES:
+            self.desktop(width, zoom)
+            self.open_status()
+            problems.extend(self.fits(self.where("Status", width, zoom), phone=round(width / zoom) <= 760))
+        if problems:
+            self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
+
+    def seed_conversations(self):
+        """Twelve finished conversations, one per end reason, and one still going."""
+        from bdh_sdk.testing import FakeBroker
+
+        from voice.plugin import spec
+        from voice.tests.test_conversations import record
+        from voice.tests.test_end_reasons import KNOWN
+
+        broker = FakeBroker.for_plugin(spec, install=True)
+        broker.start()
+        self.addCleanup(broker.stop)
+        for i, code in enumerate(sorted(KNOWN), 1):
+            record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i})
+        record(self.recorder, "c13", finish=False)
+
+    def open_conversations(self):
+        self.driver.get(self.live_server_url + reverse("voice_conversations"))
+        self.loaded()
+        self.check_signed_in("while loading Conversations")
+
+    def test_the_conversations_table_fits_its_card(self):
+        """Its table had the same fault: at 390x844 Ended and Record were cut off, so a phone never
+        showed why a conversation ended. Phones (one card per conversation) and the width sweep."""
+        self.seed_conversations()
+        problems = []
+        for width, height in PHONES:
+            self.viewport(width, height)
+            self.open_conversations()
+            problems.extend(self.fits(f"Conversations, phone {width}x{height}", phone=True,
+                                      tables=1, rows=13, plays=0))
+        for width, zoom in self.SIZES:
+            self.desktop(width, zoom)
+            self.open_conversations()
+            problems.extend(self.fits(self.where("Conversations", width, zoom),
+                                      phone=round(width / zoom) <= 760, tables=1, rows=13, plays=0))
+        if problems:
+            self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
+
+    def test_screenshots(self):
+        """For bdh-ux (#31, #36): Status, clips and Conversations (list and one conversation) at
+        390x844 and 1920x1080, with one clip and one conversation per end reason."""
+        from bdh_sdk.testing import FakeBroker
+
+        from voice.plugin import spec
+        from voice.tests.test_conversations import record
+        from voice.tests.test_end_reasons import KNOWN
+
+        if not SHOTS:
+            self.skipTest("set VD_SHOTS to save screenshots")
+        broker = FakeBroker.for_plugin(spec, install=True)
+        broker.start()
+        self.addCleanup(broker.stop)
+        real_length_clips()
+        for i, code in enumerate(sorted(KNOWN), 1):
+            add_row(f"202611{i:02d}T180000-{i:08x}", f"2026-11-{i:02d}T18:00:00+00:00", fired=1,
+                    end_reason=code, user_turns=i % 3 * 3, replies=1, screen="192.168.1.99",
+                    ip="192.168.1.99", word="hey_juniper", score=0.8)
+            record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i})
+        for width, height, size in ((390, 844, "phone"), (1920, 1080, "kiosk")):
+            if size == "phone":
+                self.viewport(width, height)
+            else:
+                self.desktop(width, height=height)
+            self.open_status()
+            self.shot(f"{size}-status")
+            self.js("document.getElementById('vo-detections').scrollIntoView({block: 'start'}); scrollBy(0, -80);")
+            time.sleep(0.3)
+            self.shot(f"{size}-status-detections")
+            self.driver.get(self.live_server_url + reverse("voice_dataset"))
+            self.loaded()
+            self.js("document.getElementById('c-' + arguments[0]).scrollIntoView({block: 'start'}); scrollBy(0, -80);",
+                    REAL)
+            time.sleep(0.3)
+            self.shot(f"{size}-clips")
+            self.js("var r = document.querySelectorAll('#vd-list tr.vd-row'); r[r.length - 1].scrollIntoView({block: 'end'});")
+            time.sleep(0.3)
+            self.shot(f"{size}-clips-reasons")
+            self.driver.get(self.live_server_url + reverse("voice_conversations"))
+            self.loaded()
+            self.shot(f"{size}-conversations")
+            self.js("var r = document.querySelectorAll('.vc-tbl tbody tr'); r[r.length - 1].scrollIntoView({block: 'end'});")
+            time.sleep(0.3)
+            self.shot(f"{size}-conversations-end")
+            self.driver.get(self.live_server_url + reverse("voice_conversation", args=["c12"]))
+            self.loaded()
+            self.shot(f"{size}-conversation")

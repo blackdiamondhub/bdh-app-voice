@@ -17,7 +17,21 @@
     .vc-head { flex-wrap: wrap; align-items: center; }
     .vc-head > div { flex: 1 1 320px; min-width: 0; }
     .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; text-decoration: none; }
-</style>
+    .vc-tbl td.vc-ended small { white-space: nowrap; }
+    /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per conversation,
+       nothing behind sideways scrolling (Ended and Record stay in view). */
+    @media (max-width: 760px), (max-height: 500px) {
+        .vc-tbl, .vc-tbl tbody { display: block; }
+        .vc-tbl thead { display: none; }
+        .vc-tbl tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding: 4px 14px 12px; border-bottom: 1px solid var(--line); }
+        .vc-tbl tr:last-child { border-bottom: 0; }
+        .vc-tbl td, .vc-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: 100%; }
+        .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
+        .vc-tbl td.vc-at { flex: 1 1 100%; font-weight: 600; }
+        .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; }
+        .vc-tbl td.vc-ended br { display: none; }
+        .vc-tbl td.vc-ended small::before { content: ", "; }
+    }</style>
 
 <div class="hst-head vc-head">
     <a class="hst-btn ghost vc-ico" href="{% url 'voice_status' %}" aria-label="Back to Voice"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
@@ -37,13 +51,13 @@
         <tbody>
         {% for c in items %}
         <tr>
-            <td><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
-            <td>{{ c.screen }}<br><small>{{ c.mode|default:"no gateway" }}</small></td>
-            <td>{{ c.stay_name }}</td>
-            <td class="num">{{ c.turn_count|default:0 }}</td>
-            <td class="num">{{ c.tool_calls|default:0 }}</td>
-            <td>{% if c.final %}{{ c.end_label }}{% if c.seconds %}<br><small>{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
-            <td>{% if not c.final %}<small>open</small>{% elif c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% endif %}</td>
+            <td class="vc-at"><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
+            <td data-l="Screen">{{ c.screen }}<br><small>{{ c.mode|default:"no gateway" }}</small></td>
+            <td data-l="Stay">{{ c.stay_name }}</td>
+            <td class="num" data-l="Turns">{{ c.turn_count|default:0 }}</td>
+            <td class="num" data-l="Tools">{{ c.tool_calls|default:0 }}</td>
+            <td class="vc-ended" data-l="Ended">{% if c.final %}{{ c.end_label }}{% if c.seconds %}<br><small>{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
+            <td data-l="Record">{% if not c.final %}<small>open</small>{% elif c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% endif %}</td>
         </tr>
         {% endfor %}
         </tbody>

@@ -15,8 +15,31 @@
     .vo-bar i { display: block; height: 100%; background: var(--ok); }
     .vo-hot { color: var(--ok); font-weight: 600; }
     .vo-off { color: var(--red); }
-    .vo-play { padding: 5px 12px; font-size: 13px; }
+    .vo-play { padding: 5px 12px; font-size: 13px; white-space: nowrap; }
+    .vo-tbl small { color: var(--mut); }
+    /* A display's name never widens the table: cut short with "…", the whole name in its tooltip. */
+    .vo-nm { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+    .vo-tbl td.vo-mic, .vo-tbl td.vo-kiosk { white-space: nowrap; }
     #vo-status { color: var(--mut); font-size: 14px; }
+    /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per screen and per
+       detection, nothing behind sideways scrolling (Play stays in reach). */
+    @media (max-width: 760px), (max-height: 500px) {
+        .vo-tbl, .vo-tbl tbody { display: block; }
+        .vo-tbl thead { display: none; }
+        .vo-tbl tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+        .vo-tbl tr:last-child { border-bottom: 0; }
+        .vo-tbl td, .vo-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: 100%; }
+        .vo-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
+        .vo-tbl td.vo-scr { flex: 1 1 100%; font-weight: 600; }
+        .vo-tbl td.vo-scr small { font-weight: 400; }
+        .vo-nm { max-width: 100%; }
+        .vo-tbl td.vo-at { order: 1; flex: 1 1 calc(100% - 128px); font-weight: 600; }
+        .vo-tbl td.vo-clip { order: 2; flex: 0 0 auto; margin-left: auto; }
+        .vo-tbl td.vo-where { order: 3; }
+        .vo-tbl td.vo-word { order: 4; }
+        .vo-tbl td.vo-score { order: 5; }
+        .vo-play { min-height: 48px; min-width: 96px; padding: 0 16px; font-size: 14px; }
+    }
 </style>
 
 <div class="hst-head">
@@ -48,6 +71,9 @@
         });
     }
 
+    // A display's name, cut short with "…" if long, the whole name in its tooltip.
+    function name(s) { return '<span class="vo-nm" title="' + esc(s) + '">' + esc(s) + '</span>'; }
+
     function summary(d) {
         var el = document.getElementById('vo-summary');
         if (!d.switched_on) {
@@ -68,11 +94,12 @@
         if (!d.screens.length) { el.innerHTML = '<div class="vo-msg">No screens are connected.</div>'; return; }
         var rows = d.screens.map(function (s) {
             var pct = Math.max(0, Math.min(100, (s.level + 80) / 80 * 100));
-            var hot = s.peak >= d.threshold ? ' class="num vo-hot"' : ' class="num"';
-            return '<tr><td>' + esc(s.display) + (s.display !== s.ip ? ' <small style="color:var(--mut)">' + esc(s.ip) + '</small>' : '') +
-                '</td><td>' + esc(s.version || '—') + '</td><td>' + esc(s.since_local) +
-                '</td><td class="num"><span class="vo-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span>' +
-                s.level.toFixed(0) + ' dBFS</td><td' + hot + '>' + s.peak.toFixed(2) + '</td></tr>';
+            var hot = s.peak >= d.threshold ? ' class="num vo-peak vo-hot"' : ' class="num vo-peak"';
+            return '<tr><td class="vo-scr">' + name(s.display) + (s.display !== s.ip ? ' <small>' + esc(s.ip) + '</small>' : '') +
+                '</td><td class="vo-kiosk" data-l="Kiosk">' + esc(s.version || '—') +
+                '</td><td class="vo-since" data-l="Connected since">' + esc(s.since_local) +
+                '</td><td class="num vo-mic" data-l="Mic level"><span class="vo-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span>' +
+                s.level.toFixed(0) + '&nbsp;dBFS</td><td' + hot + ' data-l="Peak score (10 s)">' + s.peak.toFixed(2) + '</td></tr>';
         });
         el.innerHTML = '<table class="vo-tbl"><thead><tr><th>Screen</th><th>Kiosk</th><th>Connected since</th>' +
             '<th class="num">Mic level</th><th class="num">Peak score (10 s)</th></tr></thead><tbody>' +
@@ -87,8 +114,9 @@
                 ? '<button type="button" class="hst-btn ghost vo-play" data-clip="' + esc(x.clip) + '">' +
                   (playing === x.clip ? '■ Stop' : '▶ Play') + '</button>'
                 : '<small style="color:var(--mut)">—</small>';
-            return '<tr><td>' + esc(x.at_local) + '</td><td>' + esc(x.screen) + '</td><td>' + esc(x.label) +
-                '</td><td class="num">' + Number(x.score).toFixed(2) + '</td><td class="num">' + play + '</td></tr>';
+            return '<tr><td class="vo-at">' + esc(x.at_local) + '</td><td class="vo-where">' + name(x.screen) +
+                '</td><td class="vo-word">' + esc(x.label) + '</td><td class="num vo-score" data-l="Score">' +
+                Number(x.score).toFixed(2) + '</td><td class="num vo-clip">' + play + '</td></tr>';
         });
         el.innerHTML = '<table class="vo-tbl"><thead><tr><th>Time</th><th>Screen</th><th>Word</th>' +
             '<th class="num">Score</th><th class="num">Clip</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
