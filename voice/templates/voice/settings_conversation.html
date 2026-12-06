@@ -32,7 +32,7 @@
     <dt>Conversation</dt><dd>{{ c.id }}</dd>
     <dt>Gateway session</dt><dd>{{ c.sid|default:"none" }} ({{ c.mode|default:"no gateway" }})</dd>
     <dt>Model</dt><dd>{{ c.model }}</dd>
-    <dt>Ended</dt><dd>{% if c.final %}{{ c.end_reason }}{% if c.seconds %} after {{ c.seconds|floatformat:0 }} s{% endif %}{% else %}in progress{% endif %}</dd>
+    <dt>Ended</dt><dd>{% if c.final %}{{ c.end_label }}{% if c.seconds %} after {{ c.seconds|floatformat:0 }} s{% endif %}{% else %}in progress{% endif %}</dd>
     <dt>Turns</dt><dd>{{ c.turn_count|default:0 }} ({{ c.user_turns|default:0 }} spoken, {{ c.replies|default:0 }} replies, {{ c.tool_calls|default:0 }} tool calls)</dd>
     <dt>Record</dt><dd>{% if c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% if c.missing %} ({{ c.missing|join:", " }}){% endif %}{% endif %}</dd>
     <dt>Deleted after</dt><dd>{{ c.expires_local }}</dd>

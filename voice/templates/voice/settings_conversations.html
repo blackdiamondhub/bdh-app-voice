@@ -42,7 +42,7 @@
             <td>{{ c.stay_name }}</td>
             <td class="num">{{ c.turn_count|default:0 }}</td>
             <td class="num">{{ c.tool_calls|default:0 }}</td>
-            <td>{% if c.final %}{{ c.end_reason }}{% if c.seconds %}<br><small>{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
+            <td>{% if c.final %}{{ c.end_label }}{% if c.seconds %}<br><small>{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
             <td>{% if not c.final %}<small>open</small>{% elif c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% endif %}</td>
         </tr>
         {% endfor %}

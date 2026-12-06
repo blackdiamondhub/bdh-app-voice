@@ -1,4 +1,5 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
+import logging
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -13,6 +14,8 @@ from django.views.decorators.http import require_GET, require_POST
 from . import ai_review, clips, config, conversations, dataset, localtime
 from .detector import WAKE_WORDS
 from .listen import screens
+
+log = logging.getLogger(__name__)
 
 
 def _admin_only(request):
@@ -122,6 +125,38 @@ FILTERS = (("", "All"), ("unlabelled", "Unlabelled"), (dataset.AI_NEEDS_REVIEW, 
            (dataset.NEAR_MISS, "Near miss"), (dataset.UNKNOWN, "Unknown"))
 AUTO_NAMES = {dataset.LIKELY_TRUE: "Likely true", dataset.LIKELY_FALSE: "Likely false",
               dataset.NEAR_MISS: "Near miss", dataset.UNKNOWN: "Unknown"}
+# How a conversation ended, in plain words: every code the app stores (assistant.py,
+# listen.py, conversations.py), the same on the clips, Conversations and conversation
+# pages (#31). test_end_reasons fails on a stored code that has no label here.
+END_REASONS = {
+    "idle": "went quiet",  # no one spoke within the follow-up window
+    "done": "assistant ended it",  # the model called end_conversation
+    "max_seconds": "time limit",  # "Longest conversation"
+    "switched_off": "turned off by voice",  # turn_off_assistant
+    "switched off": "assistant turned off",  # the hub switch (or voice-off on another screen)
+    "disabled": "listening off",  # the app's Listen setting
+    "ended": "screen stopped it",  # the screen took the mic back
+    "disconnected": "screen disconnected",
+    "session_ended": "hub ended it",  # admin signed out, or Preferences turned off
+    "error": "error",
+    "stopped": "interrupted",  # cancelled with no reason (app restart)
+    "lost": "interrupted",  # the record was never closed
+}
+END_OTHER = "other"
+_unlabelled = set()  # unknown codes already logged
+
+
+def end_label(code):
+    """The plain words for an end reason code; "" for none, "other" (logged once) if unknown."""
+    if not code:
+        return ""
+    label = END_REASONS.get(code)
+    if label:
+        return label
+    if code not in _unlabelled:
+        _unlabelled.add(code)
+        log.warning("no label for end reason %r; shown as %r", str(code)[:40], END_OTHER)
+    return END_OTHER
 
 
 def score_percent(score):
@@ -221,6 +256,7 @@ def _row(row, tz, header, today=None):
     today = today or _now().astimezone(tz).date()
     row["at_day"], row["at_time"], row["at_name"] = _when(row["at"], tz, header, today)
     row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
+    row["end_label"] = end_label(row.get("end_reason"))
     row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
     row["reason_text"] = reason_text(row)
     row["now_text"] = _now_text(row)
@@ -571,6 +607,7 @@ STAY_NAMES = {"guest": "Guest stay", "admin": "Admin stay", "none": "Between sta
 def _conversation_row(row, tz, header=None, always=False):
     row["started_local"] = _local(row.get("started_at"), tz, header, always, row.get("started_at") or "")
     row["stay_name"] = STAY_NAMES.get(row.get("stay"), row.get("stay") or "")
+    row["end_label"] = end_label(row.get("end_reason"))
     cfg = config.current()
     expires = conversations.expires_at(row, cfg.transcript_guest_days, cfg.transcript_days).isoformat()
     row["expires_local"] = _local(expires, tz, header, always, expires)

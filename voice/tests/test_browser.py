@@ -340,9 +340,9 @@ POLL_STUB = """
 
 
 def real_length_clips():
-    """Clips like Mercer Island's (b14 escaped with these): an end reason with no spaces, six
-    turns, the display's IP as its name, a long transcript, a word longer than a column. One needs
-    you, one the AI labelled (Confirm, the other label and Clear)."""
+    """Clips like Mercer Island's (b14 escaped with these): an end reason (max_seconds, shown as
+    "time limit"), six turns, the display's IP as its name, a long transcript, a word longer than a
+    column. One needs you, one the AI labelled (Confirm, the other label and Clear)."""
     transcript = ("Can you show me the seasonal pies available at Pagliacci? Okay, that's how you do it. "
                   "UW is better than Harvard for physics and computer science. "
                   "Pneumonoultramicroscopicsilicovolcanoconiosis.")
@@ -367,10 +367,10 @@ def real_length_clips():
 def fixture_clips():
     add_row(FIRST, "2026-12-05T03:20:28+00:00", fired=1, end_reason="idle", user_turns=0,
             transcript="")
-    add_row(SECOND, "2026-12-04T02:15:00+00:00", fired=1, end_reason="model", user_turns=2, replies=1,
+    add_row(SECOND, "2026-12-04T02:15:00+00:00", fired=1, end_reason="done", user_turns=2, replies=1,
             transcript="Turn it up a bit.")
     add_row(THIRD, "2026-12-01T01:05:00+00:00", score=0.93)
-    add_row(LABELLED, "2026-11-30T00:01:00+00:00", fired=1, end_reason="model", user_turns=1, replies=1,
+    add_row(LABELLED, "2026-11-30T00:01:00+00:00", fired=1, end_reason="done", user_turns=1, replies=1,
             transcript="What's the weather?")
     dataset.set_ai_verdict(FIRST, NO_WORDS, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "no_words")
     dataset.set_ai_verdict(SECOND, CLOSE, ai_review.MODEL, None, dataset.AI_NEEDS_REVIEW, "close")
