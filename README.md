@@ -87,7 +87,7 @@ On a wake, the app:
 3. connects to `wss://<endpoint>/openai/v1/realtime?model=<model>` with the
    `api-key` header and sends `session.update`. That update sets the
    instructions (where it is: the site's name from the hub's brand and its
-   place from Settings → Location, "the home" when neither is set; the local
+   place from Settings → Location, "a home" when neither is set; the local
    time in the hub's time zone from Settings → Location, short replies, and
    no claims without a tool result), the tools, `semantic_vad` turn detection,
    `far_field` noise reduction, `whisper-1` transcription and the voice.

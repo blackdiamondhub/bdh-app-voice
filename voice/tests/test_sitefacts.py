@@ -105,12 +105,12 @@ class FallbackTests(_Site):
 
         self.hub({"name": DEFAULT_NAME}, None)
         with self.assertLogs("voice.sitefacts", "WARNING"):
-            self.assertIn("at the home. You talk", self.said())
+            self.assertIn("at a home. You talk", self.said())
 
     def test_nothing_known_is_neutral_and_logged_once(self):
         self.hub(None, None)
         with self.assertLogs("voice.sitefacts", "WARNING") as logs:
-            self.assertIn("at the home. You talk", self.said())
+            self.assertIn("at a home. You talk", self.said())
             self.said()
         self.assertEqual(len(logs.output), 1, logs.output)
         self.assertIn("no site name or location", logs.output[0])
@@ -118,7 +118,7 @@ class FallbackTests(_Site):
     def test_a_location_with_only_a_time_zone_names_no_place(self):
         self.hub(None, {"timezone": "America/Los_Angeles"})
         with self.assertLogs("voice.sitefacts", "WARNING"):
-            self.assertIn("at the home. You talk", self.said())
+            self.assertIn("at a home. You talk", self.said())
 
     def test_an_unreachable_broker_never_raises(self):
         self.hub(SUN_PEAKS[0], SUN_PEAKS[1], error=RuntimeError("broker down"))

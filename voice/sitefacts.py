@@ -11,7 +11,7 @@ import re
 
 log = logging.getLogger(__name__)
 
-NEUTRAL = "the home"
+NEUTRAL = "a home"  # "a wall screen at a home", as "a home in <place>"; "the home" read as a care home
 MAX_PART = 80  # characters of a name or place put in the instructions
 
 _said = set()
