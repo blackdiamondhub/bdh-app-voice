@@ -138,8 +138,28 @@
     .vd-head .act a { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; text-decoration: none; }
     .vd-ai { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 14px 16px; margin-bottom: 12px; }
     .vd-ai .txt { flex: 1 1 300px; min-width: 0; font-size: 14px; line-height: 1.5; }
-    .vd-ai .txt small { display: block; color: var(--mut); font-size: 12.5px; overflow-wrap: anywhere; }  /* an AI service's error can be one long word */
+    .vd-ai .txt small { display: block; color: var(--mut); font-size: 12.5px; }
     .vd-ai .txt small.vd-no { color: var(--red); font-weight: 600; }
+    /* The review's message (voice.ai_review.describe): a red block for clips not checked, with
+       one "what to do" line and Hide message; neutral notes (paused, interrupted); muted
+       skipped lines. */
+    .vd-ai-msg:empty { display: none; }
+    .vd-ai-err[hidden], .vd-ai-poll[hidden] { display: none !important; }
+    .vd-ai-err { margin: 6px 0 2px; }
+    .vd-ai-h, .vd-ai-note { display: flex; gap: 6px; align-items: flex-start; margin: 0; font-size: 14px; line-height: 1.45; }
+    .vd-ai-h { color: var(--red); font-weight: 600; }
+    .vd-ai-note { color: var(--fg); margin: 6px 0 2px; }
+    .vd-ai-h svg, .vd-ai-note svg { flex: 0 0 auto; width: 16px; height: 16px; margin-top: 2px; }
+    .vd-ai-note svg { color: var(--acc2); }
+    .vd-ai-h span, .vd-ai-note span { min-width: 0; }
+    .vd-ai-kinds { list-style: none; margin: 2px 0 0 22px; padding: 0; color: var(--red); font-size: 14px; line-height: 1.45; }
+    /* The hub's base.html makes every li a centred, padded flex column: undo it here. */
+    .vd-ai-kinds li { display: block; flex: none; min-width: 0; margin: 0; padding: 0; text-align: left; }
+    .vd-ai-msg:not(:empty), .vd-ai .txt small.vd-ai-poll { margin-bottom: 6px; }
+    .vd-ai-adv { margin: 4px 0 0 22px; color: var(--fg); font-size: 14px; font-weight: 400; line-height: 1.45; }
+    .vd-ai .vd-ai-hide { margin: 8px 0 0 22px; min-height: 48px; height: auto; padding: 0 16px; }
+    .vd-ai .txt small.vd-ai-skip { margin-top: 4px; }
+    .vd-ai .txt small.vd-ai-nokey { margin: 6px 0; }
     .vd-ai form { margin: 0; }
     .vd-ai button { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
     .vd-ai button[disabled] { opacity: .5; cursor: default; }
@@ -256,7 +276,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
         .vd-snack.enter { transform: translateY(16px); }
         .vd-snack kbd { display: none; }
         .vd-reason { font-size: 13.5px; }
-        .vd-ai button { width: 100%; justify-content: center; }
+        .vd-ai form button { width: 100%; justify-content: center; }
         .vd-ai form { flex: 1 1 100%; }
     }
     @media (max-width: 760px) and (prefers-reduced-motion: reduce) {
@@ -273,7 +293,7 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
             Collecting 3 s clips around scores of {{ pct.collect }}% or more (wakes need {{ pct.wake }}%),
             {% if cfg.collect_during_stays %}also during guest stays{% else %}not during guest stays{% endif %}.
             {% else %}
-            <span class="vd-no">Collecting is off.</span> Turn on “Collect wake-word training clips” in the Voice settings.
+            <span class="vd-no">Collecting is off.</span> Turn on “Collect wake-word training clips” in Settings → Voice.
             {% endif %}
             Clips stay on this hub unless you review them with AI. {{ tz_note }}
         </p>
@@ -283,14 +303,16 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     </div>
 </div>
 
-<div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}">
+<div class="hst-card vd-ai" id="vd-ai" data-running="{% if ai.running %}1{% endif %}" data-key-set="{% if speech_key_set %}1{% endif %}">
     <div class="txt">
         <b>Review with AI</b>&nbsp;·
         <span id="vd-ai-state">{% if ai.running %}Reviewing… {{ ai.done|default:0 }} of {{ ai.total|default:0 }}{% elif ai.pending %}{{ ai.pending }} unlabelled clip{{ ai.pending|pluralize }} not reviewed yet{% else %}nothing to review{% endif %}</span>
-        {% if ai_result %}<small class="vd-no">{{ ai_result }}</small>{% endif %}
-        {% if ai.started_at %}<small id="vd-ai-last">{% if ai.running %}So far{% else %}Last run{% endif %}: {{ ai.applied|default:0 }} labelled by AI, {{ ai.needs_review|default:0 }} need you, {{ ai.errors|default:0 }} error{{ ai.errors|pluralize }}{% if ai.last_error %} ({{ ai.last_error }}){% endif %}</small>{% endif %}
+        {% if ai_result %}<small{% if ai_result.1 %} class="vd-no"{% endif %}>{{ ai_result.0 }}</small>{% endif %}
+        {% if ai.started_at %}<small id="vd-ai-last" tabindex="-1">{% if ai.running %}So far{% else %}Last run{% endif %}: {{ ai.summary }}</small>{% endif %}
+        {% if not speech_key_set %}<small class="vd-no vd-ai-nokey" id="vd-ai-nokey">{{ no_key_text }}</small>{% endif %}
+        <div class="vd-ai-msg" id="vd-ai-msg" aria-live="polite">{% include "voice/_ai_message.html" with m=ai.message %}</div>
+        <small class="vd-ai-poll" id="vd-ai-poll" role="status" hidden></small>
         <small>Sends each unlabelled clip's audio once to Azure Speech (speech to text) and labels it from the words it hears; unclear clips wait under “Needs you”. Your labels always win.</small>
-        {% if not speech_key_set %}<small class="vd-no">Set the Azure Speech key in the Voice settings to use this.</small>{% endif %}
     </div>
     <form method="post" action="{% url 'voice_dataset_ai_review' %}">
         {% csrf_token %}<input type="hidden" name="filter" value="{{ label }}">
@@ -298,6 +320,187 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     </form>
     {% if ai.running %}<div class="vd-bar"><span id="vd-ai-bar" style="width: {% widthratio ai.done ai.total 100 %}%"></span></div>{% endif %}
 </div>
+{{ ai.message|json_script:"vd-ai-msg-data" }}
+<script>
+    // The review's message: drawn by the server, then redrawn whole from every poll (it never
+    // goes on its own). Hide message is remembered per run and message (the server's key).
+    (function () {
+        var url = "{% url 'voice_dataset_ai_review_json' %}";
+        var running = {% if ai.running %}true{% else %}false{% endif %};
+        var box = document.getElementById('vd-ai-msg');
+        var state = document.getElementById('vd-ai-state');
+        var bar = document.getElementById('vd-ai-bar');
+        var last = document.getElementById('vd-ai-last');
+        var pollLine = document.getElementById('vd-ai-poll');
+        var STORE = 'voice.aiReview.hidden';
+        var INFO = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="7.25" y="7" width="1.5" height="5" rx=".75" fill="currentColor"/><circle cx="8" cy="4.75" r="1" fill="currentColor"/></svg>';
+        var WARN = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 1.5 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><rect x="7.25" y="5.5" width="1.5" height="4.5" rx=".75" fill="currentColor"/><circle cx="8" cy="11.75" r="1" fill="currentColor"/></svg>';
+        var shown = JSON.parse(document.getElementById('vd-ai-msg-data').textContent || 'null');
+        var sig = JSON.stringify(shown);
+
+        function hiddenKeys() {
+            try { var v = JSON.parse(localStorage.getItem(STORE) || '[]'); return Array.isArray(v) ? v : []; }
+            catch (e) { return []; }
+        }
+        function applyHidden() {
+            var err = box.querySelector('.vd-ai-err');
+            if (err) err.hidden = hiddenKeys().indexOf(err.getAttribute('data-key')) !== -1;
+        }
+        function el(tag, cls, text) {
+            var e = document.createElement(tag);
+            if (cls) e.className = cls;
+            if (text != null) e.textContent = text;
+            return e;
+        }
+        function line(cls, icon, text) {
+            var p = el('p', cls);
+            p.innerHTML = icon;  // a fixed icon; the words go in as text
+            p.appendChild(el('span', null, text));
+            return p;
+        }
+        // The same markup as voice/_ai_message.html.
+        function draw(m) {
+            var frag = document.createDocumentFragment();
+            m = m || {};
+            (m.notes || []).forEach(function (n) { frag.appendChild(line('vd-ai-note', INFO, n)); });
+            if (m.error) {
+                var err = el('div', 'vd-ai-err');
+                err.setAttribute('data-key', m.key || '');
+                err.appendChild(line('vd-ai-h', WARN, m.error.heading));
+                if (m.error.lines && m.error.lines.length) {
+                    var ul = el('ul', 'vd-ai-kinds');
+                    m.error.lines.forEach(function (l) { ul.appendChild(el('li', null, l)); });
+                    err.appendChild(ul);
+                }
+                err.appendChild(el('p', 'vd-ai-adv', m.error.advice));
+                var hide = el('button', 'hst-btn ghost vd-ai-hide', 'Hide message');
+                hide.type = 'button';
+                err.appendChild(hide);
+                frag.appendChild(err);
+            }
+            (m.skipped || []).forEach(function (s) { frag.appendChild(el('small', 'vd-ai-skip', s)); });
+            box.textContent = '';
+            box.appendChild(frag);
+            applyHidden();
+        }
+        function show(m) {
+            var s = JSON.stringify(m || null);
+            if (s === sig) return;  // the same words: nothing changes (nor is announced again)
+            sig = s;
+            draw(m);
+        }
+        box.addEventListener('click', function (e) {
+            var btn = e.target.closest && e.target.closest('.vd-ai-hide');
+            if (!btn) return;
+            var err = btn.closest('.vd-ai-err');
+            var keys = hiddenKeys().filter(function (k) { return k !== err.getAttribute('data-key'); });
+            keys.push(err.getAttribute('data-key'));
+            try { localStorage.setItem(STORE, JSON.stringify(keys.slice(-20))); } catch (e2) {}
+            err.hidden = true;
+            if (last) last.focus();
+        });
+        applyHidden();
+        if (!running) return;
+
+        // Reload once the run ends (for the rows the AI labelled), but not while a label is being
+        // saved or undone on this page (a page script may set window.voiceDatasetBusy to say so).
+        // The card shows the run's end at once; only the reload waits.
+        function reloadWhenIdle() {
+            if (window.voiceDatasetBusy && window.voiceDatasetBusy()) { setTimeout(reloadWhenIdle, 1000); return; }
+            window.location.reload();
+        }
+        var card = document.getElementById('vd-ai');
+        var btn = document.getElementById('vd-ai-btn');
+        var ended = false, failed = 0, timer = null, inFlight = false, seq = 0;
+        var WAIT_MS = 10000;  // a poll with no answer by then is a failed poll
+        var OFFLINE = "Can't get the review's progress right now. It may still be running; this page catches up when the Voice app answers.";
+        var SIGNED_OUT = 'Signed out. Reload the page and sign in.';
+        function note(text, red) {
+            pollLine.classList.toggle('vd-no', !!red);
+            if (pollLine.textContent !== text) pollLine.textContent = text;
+            pollLine.hidden = !text;
+        }
+        function fail() {
+            failed += 1;
+            if (failed >= 3) note(OFFLINE, false);
+        }
+        function stop() {
+            ended = true;
+            clearInterval(timer);
+        }
+        function strings(a) {
+            return Array.isArray(a) && a.every(function (x) { return typeof x === 'string'; });
+        }
+        // A reply the page can draw: anything else (an empty object, a proxy's page) is a failed poll.
+        function valid(s) {
+            if (!s || typeof s !== 'object' || typeof s.running !== 'boolean') return false;
+            if (typeof s.summary !== 'string' || typeof s.done !== 'number' || typeof s.total !== 'number') return false;
+            var m = s.message;
+            if (!m || typeof m !== 'object' || !strings(m.notes) || !strings(m.skipped)) return false;
+            if (m.error !== null && (typeof m.error !== 'object' || typeof m.error.heading !== 'string' ||
+                    !strings(m.error.lines) || typeof m.error.advice !== 'string')) return false;
+            return true;
+        }
+        function progress(s) {
+            var st = 'Reviewing… ' + s.done + ' of ' + s.total;
+            if (state.textContent !== st) state.textContent = st;
+            if (bar && s.total) bar.style.width = Math.round(100 * s.done / s.total) + '%';
+            var so = 'So far: ' + s.summary;
+            if (last && last.textContent !== so) last.textContent = so;
+            show(s.message);
+        }
+        // The run is over: its final state and message now (Paused, Stopped, finished), as the
+        // server would draw them; the reload that brings the rows up to date may wait.
+        function finish(s) {
+            stop();
+            var pending = typeof s.pending === 'number' ? s.pending : 0;
+            state.textContent = pending ? pending + ' unlabelled clip' + (pending === 1 ? '' : 's') + ' not reviewed yet'
+                : 'nothing to review';
+            var wrap = bar && bar.parentNode;
+            if (wrap) wrap.parentNode.removeChild(wrap);
+            bar = null;
+            if (last) last.textContent = 'Last run: ' + s.summary;
+            card.removeAttribute('data-running');
+            if (btn) btn.disabled = !(pending && card.getAttribute('data-key-set'));
+            show(s.message);
+            reloadWhenIdle();
+        }
+        function poll() {
+            if (document.hidden || ended || inFlight) return;  // one at a time
+            inFlight = true;
+            var mine = ++seq, settled = false;
+            var ctl = window.AbortController ? new AbortController() : null;
+            // Settle once: the reply, a failure, or no answer in time (whichever comes first).
+            function settle(res) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                inFlight = false;
+                if (ended || mine !== seq) return;  // signed out or over meanwhile, or an older reply
+                if (res === 'out') {
+                    stop();
+                    note(SIGNED_OUT, true);
+                } else if (!res) {
+                    fail();
+                } else {
+                    failed = 0;
+                    note('', false);
+                    if (res.running) progress(res); else finish(res);
+                }
+            }
+            var timeout = setTimeout(function () { if (ctl) ctl.abort(); settle(null); }, WAIT_MS);
+            fetch(url, {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'},
+                        signal: ctl ? ctl.signal : undefined})
+                .then(function (r) {
+                    if (r.status === 403 || r.redirected) return 'out';  // signed out: stop asking
+                    if (!r.ok) return null;
+                    return r.json().then(function (s) { return valid(s) ? s : null; }, function () { return null; });
+                })
+                .then(settle, function () { settle(null); });
+        }
+        timer = setInterval(poll, 3000);
+    })();
+</script>
 
 <div class="vd-filters" id="vd-filters">
     {% for key, name, n in chips %}
@@ -1198,36 +1401,4 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
     })();
 </script>
 
-{% if ai.running %}
-<script>
-    (function () {
-        var url = "{% url 'voice_dataset_ai_review_json' %}";
-        var state = document.getElementById('vd-ai-state');
-        var bar = document.getElementById('vd-ai-bar');
-        var last = document.getElementById('vd-ai-last');
-        // Reload once the run ends, but not while a label is being saved or undone on this page
-        // (a page script may set window.voiceDatasetBusy to say so).
-        function reloadWhenIdle() {
-            if (window.voiceDatasetBusy && window.voiceDatasetBusy()) { setTimeout(reloadWhenIdle, 1000); return; }
-            window.location.reload();
-        }
-        var ended = false;
-        function poll() {
-            if (document.hidden || ended) return;
-            fetch(url, {credentials: 'same-origin', cache: 'no-store'})
-                .then(function (r) { return r.json(); })
-                .then(function (s) {
-                    if (!s.running) { ended = true; reloadWhenIdle(); return; }
-                    var done = s.done || 0, total = s.total || 0;
-                    state.textContent = 'Reviewing… ' + done + ' of ' + total;
-                    if (bar && total) bar.style.width = Math.round(100 * done / total) + '%';
-                    if (last) last.textContent = 'So far: ' + (s.applied || 0) + ' labelled by AI, ' + (s.needs_review || 0)
-                        + ' need you, ' + (s.errors || 0) + ' error' + (s.errors === 1 ? '' : 's');
-                })
-                .catch(function () {});
-        }
-        setInterval(poll, 3000);
-    })();
-</script>
-{% endif %}
 {% endblock %}

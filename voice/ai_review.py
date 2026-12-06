@@ -29,19 +29,21 @@ import math
 import re
 import threading
 import time
+import traceback
 import uuid
-import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
+from pathlib import PurePath
+from urllib.parse import urlsplit
 
 import numpy as np
 import websockets
 import websockets.exceptions  # submodules aren't attributes until imported
 
 from . import config, dataset
-from .detector import SAMPLE_RATE, WAKE_WORDS, read_wav
+from .detector import SAMPLE_RATE, WAKE_WORDS, parse_wav
 
 log = logging.getLogger(__name__)
 
@@ -69,17 +71,279 @@ STALE = 120.0  # a run whose heartbeat is older than this died with its process
 CLOSE, DETECTOR, QUIET, NO_WORDS = dataset.AI_REASONS
 
 
+# --- what went wrong, in plain words -------------------------------------------------------
+#
+# Every failure gets a kind. The page and the progress JSON are built from kinds only; the log
+# and the index get a diagnostic of structured fields (see diagnostic), and an exception's own
+# text goes nowhere.
+
+KEY, REFUSED, BUSY, UNREACHABLE, TIMEOUT, SERVICE, UNEXPECTED, CRASHED, UNKNOWN = (
+    "key", "refused", "busy", "unreachable", "timeout", "service", "unexpected", "crashed", "unknown")
+CLIP_GONE, CLIP_DAMAGED = "clip_gone", "clip_damaged"  # the clip is skipped, not "not checked"
+SKIP_KINDS = (CLIP_GONE, CLIP_DAMAGED)
+
+# kind -> (reason, a clause; what to do)
+KINDS = {
+    KEY: ("Azure Speech didn't accept the key",
+          "Check “Azure Speech key” and “Azure Speech region” in Settings → Voice, "
+          "then press Review with AI again."),
+    REFUSED: ("Azure Speech refused the request",
+              "The Speech resource may have used its free allowance. Check it in the Azure portal, "
+              "then press Review with AI again."),
+    BUSY: ("Azure Speech was too busy", "Wait a minute, then press Review with AI again."),
+    UNREACHABLE: ("couldn't reach Azure Speech",
+                  "Check the hub's internet connection and “Azure Speech region” in Settings → Voice, "
+                  "then press Review with AI again."),
+    TIMEOUT: ("Azure Speech didn't answer in time",
+              "Press Review with AI again. If it keeps happening, check the hub's internet connection."),
+    SERVICE: ("Azure Speech had a problem on its side", "Press Review with AI again in a few minutes."),
+    UNEXPECTED: ("Azure Speech's answer couldn't be read",
+                 "Press Review with AI to try again. If it keeps happening, label these clips yourself "
+                 "under “Unlabelled”."),
+    CRASHED: ("something went wrong in the Voice app", "Press Review with AI to carry on."),
+    UNKNOWN: ("the reason wasn't recorded", "Press Review with AI to try them again."),
+    CLIP_GONE: ("its audio is no longer on the hub", ""),
+    CLIP_DAMAGED: ("its audio file is damaged", "Label it yourself under “Unlabelled”."),
+}
+SKIPPED_MANY = {  # the skipped lines for more than one clip
+    CLIP_GONE: ("their audio is no longer on the hub", ""),
+    CLIP_DAMAGED: ("their audio files are damaged", "Label them yourself under “Unlabelled”."),
+}
+NO_KEY = "Review with AI needs an Azure Speech key. Add it in “Azure Speech key” in Settings → Voice."
+INTERRUPTED = ("The last review stopped part-way, probably because the Voice app restarted. "
+               "Press Review with AI to carry on.")
+
+# speech.phrase RecognitionStatus values that are a failure with a known meaning (the Speech SDK's
+# CancellationErrorCode: Forbidden is a free (F0) resource out of quota, TooManyRequests its limit
+# on requests at once, BadRequest a request the service didn't understand).
+STATUS_KINDS = {"Forbidden": REFUSED, "TooManyRequests": BUSY, "BadRequest": UNEXPECTED}
+# The only codes a diagnostic keeps: speech.phrase RecognitionStatus values and the Speech SDK's
+# CancellationErrorCode / CancellationReason names. Anything else the service sends in that field
+# is kept as ``unknown``: a field the hub doesn't control could carry anything, even a key.
+UNKNOWN_CODE = "unknown"
+KNOWN_CODES = frozenset({
+    # RecognitionStatus
+    "Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "Error", "EndOfDictation",
+    "TooManyRequests", "BadRequest", "Forbidden", "ServiceUnavailable", "Canceled",
+    # CancellationErrorCode / CancellationReason
+    "NoError", "AuthenticationFailure", "ConnectionFailure", "ServiceTimeout", "ServiceError",
+    "RuntimeError", "ServiceRedirectTemporary", "ServiceRedirectPermanent",
+    "EmbeddedModelError", "EndOfStream", "CancelledByUser",
+})
+
+
+def known_code(code):
+    """``code`` if it is a recognised Speech status or cancellation code, or an HTTP status
+    (an int, 100-599); else :data:`UNKNOWN_CODE`. None stays None."""
+    if code is None:
+        return None
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code if 100 <= code <= 599 else UNKNOWN_CODE
+    return code if isinstance(code, str) and code in KNOWN_CODES else UNKNOWN_CODE
+
+
 class ReviewError(Exception):
     """The clip couldn't be transcribed.
 
+    ``kind``: what went wrong (a :data:`KINDS` key). The message is never logged or stored;
+    :func:`diagnostic` is, built from the structured fields only:
+    ``status`` (an HTTP status, or the service's cancellation code), ``cls`` (the class of the
+    exception behind it), ``connection_id`` (the X-ConnectionId the hub sent) and ``url``
+    (:func:`safe_url` of the request).
     ``retry_after``: seconds Azure asked us to wait (HTTP 429 ``Retry-After``), or None.
     ``defer``: stop the run here; the clip and the rest wait for the next one.
+    ``audio``: for a skip, the audio that failed as ``(fingerprint, stat)`` (see
+    :func:`dataset.audio_sig` and :func:`dataset.stat_key`).
     """
 
-    def __init__(self, message, retry_after=None, defer=False):
+    def __init__(self, message, retry_after=None, defer=False, kind=UNEXPECTED, audio=None,
+                 status=None, cls=None):
         super().__init__(message)
         self.retry_after = retry_after
         self.defer = defer
+        self.kind = kind
+        self.audio = audio
+        self.status = status
+        self.cls = cls
+        self.connection_id = None
+        self.url = None
+
+    def note_call(self, held):
+        """The call it came from: its connection id and URL (scheme, host and path only)."""
+        self.connection_id = self.connection_id or held.get("connection_id")
+        self.url = self.url or safe_url(held.get("url"))
+        return self
+
+
+_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
+_CONNECTION_ID = re.compile(r"[0-9A-F]{32}")
+
+
+def safe_url(url):
+    """``scheme://host/path`` of a URL: no user, password, port, query or fragment. None if it
+    isn't a URL with a host."""
+    try:
+        parts = urlsplit(str(url)) if url else None
+        host = parts.hostname if parts else None
+    except ValueError:
+        return None
+    if not parts or not parts.scheme or not host:
+        return None
+    return f"{parts.scheme}://{host}{parts.path}"
+
+
+def diagnostic(kind, exc):
+    """What the log and the index keep about a failure, for support: an allow-list of structured
+    fields (``kind=… status=… class=… connection=… url=…``), never an exception's text, which
+    can quote a request, its headers or a credential."""
+    parts = [f"kind={kind}"]
+    status = known_code(getattr(exc, "status", None))
+    if status is not None:
+        parts.append(f"status={status}")
+    cls = getattr(exc, "cls", None)
+    if cls is None and not isinstance(exc, ReviewError):
+        cls = type(exc).__name__
+    if isinstance(cls, str) and _CLASS.fullmatch(cls):
+        parts.append(f"class={cls}")
+    cid = getattr(exc, "connection_id", None)
+    if isinstance(cid, str) and _CONNECTION_ID.fullmatch(cid):
+        parts.append(f"connection={cid}")
+    url = safe_url(getattr(exc, "url", None))
+    if url:
+        parts.append(f"url={url}")
+    return " ".join(parts)
+
+
+def crash_diagnostic(exc):
+    """A crash, for the log: its class and where it happened (file, line and function of each
+    frame), never its text."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = "; ".join(f"{PurePath(f.filename).name}:{f.lineno} {f.name}" for f in frames)
+    return f"kind={CRASHED} class={type(exc).__name__} at {where}"
+
+
+def classify(exc):
+    """The kind of a failed call to Azure Speech (any exception :func:`transcribe` can raise)."""
+    if isinstance(exc, ReviewError):
+        return exc.kind
+    code = _status_code(exc)
+    if code is not None:
+        if code == 401:
+            return KEY
+        if code == 403:  # a free (F0) resource out of quota, or a key the region turns away
+            return REFUSED
+        if code == 429:
+            return BUSY
+        if 500 <= code <= 599:
+            return SERVICE
+        return UNEXPECTED
+    if isinstance(exc, asyncio.TimeoutError):  # before OSError: TimeoutError is one
+        return TIMEOUT
+    if isinstance(exc, (OSError, websockets.exceptions.ConnectionClosed)):
+        return UNREACHABLE
+    return UNEXPECTED
+
+
+def clip_kind(exc):
+    """The kind of a clip's failed review: :func:`classify`, or a skip for its audio."""
+    if isinstance(exc, ReviewError):
+        return exc.kind
+    if isinstance(exc, ValueError):  # not a 16 kHz mono WAV, or cut short
+        return CLIP_DAMAGED
+    if isinstance(exc, FileNotFoundError):
+        return CLIP_GONE
+    if isinstance(exc, OSError):  # there, but unreadable (permissions, a disk error)
+        return CLIP_DAMAGED
+    return classify(exc)
+
+
+def _clips(n):
+    return f"{n} clip{'' if n == 1 else 's'}"
+
+
+def _cap(text):
+    return text[:1].upper() + text[1:]
+
+
+def wait_words(seconds):
+    """"about 10 minutes" for a wait Azure asked for, or None if it isn't a usable number (none,
+    infinite, or over a day: a date far off is no use as a countdown)."""
+    if seconds is None or not math.isfinite(seconds) or seconds < 0 or seconds > 86400:
+        return None
+    minutes = max(1, math.ceil(seconds / 60))
+    if minutes > 90:
+        hours = math.ceil(seconds / 3600)
+        return f"about {hours} hours"
+    return "about 1 minute" if minutes == 1 else f"about {minutes} minutes"
+
+
+def _counts(value):
+    """A stored ``{kind: count}`` (JSON), unknown kinds and bad values dropped."""
+    try:
+        counts = json.loads(value) if value else {}
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(counts, dict):
+        return {}
+    return {k: int(n) for k, n in counts.items()
+            if k in KINDS and isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0}
+
+
+def _ranked(counts):
+    order = list(KINDS)
+    return sorted(counts.items(), key=lambda kv: (-kv[1], order.index(kv[0])))
+
+
+def describe(run):
+    """The AI card's message for a run (:func:`status`), in plain words only.
+
+    ``{"notes": [...], "error": {"heading", "lines", "advice"} or None, "skipped": [...],
+    "key": str or None}``. ``notes`` are neutral (paused, interrupted); ``error`` is the red
+    block, hidden by Hide message under ``key`` (the run and the message's words).
+    """
+    notes, error, skipped = [], None, []
+    kinds = {k: n for k, n in (run.get("kinds") or {}).items() if k not in SKIP_KINDS and k != CRASHED}
+    stop = run.get("stop_kind")
+    total = sum(kinds.values())
+    if run.get("paused"):
+        wait = wait_words(run.get("wait_seconds"))
+        notes.append(f"Paused: Azure Speech asked the hub to wait {wait}. Press Review with AI again after that."
+                     if wait else "Paused: Azure Speech asked the hub to wait. Press Review with AI again later.")
+    if run.get("interrupted"):
+        notes.append(INTERRUPTED)
+    ranked = _ranked(kinds)
+    lines = []
+    if len(ranked) > 1:
+        # Up to four lines: three reasons and "Other reasons" for the rest, or, when only one
+        # reason is left over, that reason's own line. The dot never starts a line.
+        shown = ranked if len(ranked) <= 4 else ranked[:3]
+        lines = [f"{n}\u00a0· {_cap(KINDS[k][0])}" for k, n in shown]
+        if len(ranked) > 4:
+            lines.append(f"{sum(n for _, n in ranked[3:])}\u00a0· Other reasons")
+    if stop == CRASHED:
+        error = {"heading": f"Stopped: {KINDS[CRASHED][0]}.", "lines": lines, "advice": KINDS[CRASHED][1]}
+    elif total:
+        main = stop if stop in kinds else ranked[0][0]
+        if stop in kinds:
+            heading = f"Stopped: {KINDS[stop][0]} ({_clips(total)} not checked)."
+        elif len(ranked) == 1:
+            heading = f"{_clips(total)} not checked: {KINDS[main][0]}."
+        else:
+            heading = f"{_clips(total)} not checked:"
+        error = {"heading": heading, "lines": lines, "advice": KINDS[main][1]}
+    for k, n in _ranked({k: n for k, n in (run.get("skipped") or {}).items() if k in SKIP_KINDS and n}):
+        reason, advice = KINDS[k] if n == 1 else SKIPPED_MANY[k]
+        skipped.append(f"{_clips(n)} skipped: {reason}." + (f" {advice}" if advice else ""))
+    key = None
+    if error:
+        key = "\n".join([str(run.get("started_at") or ""), error["heading"], *error["lines"]])
+    return {"notes": notes, "error": error, "skipped": skipped, "key": key}
+
+
+def summary(run):
+    """"5 labelled by AI, 2 need you, 4 not checked" (the So far / Last run line)."""
+    return (f"{run.get('applied') or 0} labelled by AI, {run.get('needs_review') or 0} need you, "
+            f"{run.get('not_checked') or 0} not checked")
 
 
 class Clock:
@@ -263,7 +527,9 @@ def _phrase(body):
     if status == END_MARKER:
         return None
     if status not in RESULT_STATUSES:
-        raise ReviewError(f"Azure Speech: {status}"[:200])
+        kind = STATUS_KINDS.get(status, SERVICE) if isinstance(status, str) and status else UNEXPECTED
+        code = known_code(UNKNOWN_CODE if status is None else status)
+        raise ReviewError(f"Azure Speech: {code} status", kind=kind, status=code)
     nbest = result.get("NBest", [])
     if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
         raise _unreadable("NBest")
@@ -311,13 +577,15 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
     socket, for :func:`_call` to drop it if the call runs out of time.
     """
     connect = connect or websockets.connect
+    held = held if held is not None else {}
     request_id = uuid.uuid4().hex.upper()
     url = SPEECH_URL.format(region=region)
-    headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": uuid.uuid4().hex.upper()}
+    connection_id = uuid.uuid4().hex.upper()
+    held["url"], held["connection_id"] = url, connection_id  # for the diagnostic if it fails
+    headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": connection_id}
     async with connect(url, additional_headers=headers, open_timeout=CALL_TIMEOUT,
                        close_timeout=TEARDOWN) as ws:
-        if held is not None:
-            held["ws"] = ws
+        held["ws"] = ws
         await ws.send(_text("speech.config", request_id, {"context": {
             "system": {"name": "bdh-app-voice", "version": "1"},
             "os": {"platform": "Linux", "name": "bdh", "version": "1"},
@@ -353,7 +621,8 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
 
 def _status_code(exc):
     response = getattr(exc, "response", None)
-    return getattr(response, "status_code", None)
+    code = getattr(response, "status_code", None)
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def _retry_after(exc):
@@ -392,17 +661,21 @@ def _seconds(value):
     return seconds if math.isfinite(seconds) and seconds >= 0 else math.inf
 
 
-def _waiting(retry_after):
+def _waiting(problem):
+    """Stop the run: Azure asked ``problem`` (a ReviewError) to wait longer than this clip may."""
+    retry_after = problem.retry_after
     wait = f" {retry_after:.0f} s" if math.isfinite(retry_after) else ""
-    return ReviewError(f"Azure Speech asked to wait{wait}; stopped, press Review with AI again later",
-                       defer=True)
+    out = ReviewError(f"Azure Speech asked to wait{wait}; stopped, press Review with AI again later",
+                      retry_after=retry_after, defer=True, kind=BUSY, status=problem.status, cls=problem.cls)
+    out.connection_id, out.url = problem.connection_id, problem.url
+    return out
 
 
-def _run_bounded(make, timeout):
+def _run_bounded(make, timeout, held=None):
     """Run the coroutine ``make(held)`` for at most ``timeout`` s, then at most :data:`TEARDOWN`
     s more to drop its socket: :func:`asyncio.wait_for` (and ``asyncio.run``) would wait for
     the socket's close handshake however long it takes."""
-    held = {}
+    held = held if held is not None else {}
     loop = asyncio.new_event_loop()
     executor = ThreadPoolExecutor(max_workers=1)  # name lookups; never waited for at the end
     loop.set_default_executor(executor)
@@ -430,22 +703,22 @@ def _call(wav, key, region, hints, connect, timeout=None):
     """One transcription, socket closed included, within ``timeout`` s (plus at most
     :data:`TEARDOWN` s to drop a socket that ran out of time); :class:`ReviewError` if it failed."""
     timeout = CALL_TIMEOUT if timeout is None else timeout
+    held = {}
     try:
-        return _run_bounded(lambda held: transcribe(wav, key, region, hints, connect, held), timeout)
-    except ReviewError:
-        raise
-    except (OSError, asyncio.TimeoutError, ValueError, websockets.exceptions.WebSocketException) as exc:
-        code = _status_code(exc)
-        if code == 401:
-            raise ReviewError("Azure Speech turned the key away (HTTP 401): check the Azure Speech "
-                              "key and region, or the free tier is busy") from exc
-        if code == 429:
-            raise ReviewError("Azure Speech rate limit (HTTP 429)", retry_after=_retry_after(exc)) from exc
+        return _run_bounded(lambda h: transcribe(wav, key, region, hints, connect, h), timeout, held)
+    except ReviewError as exc:
+        raise exc.note_call(held)
+    except Exception as exc:  # anything the protocol throws up is this clip's failure, not the run's
+        # Only structured fields go on (diagnostic): the exception's text may quote the request.
+        kind = classify(exc)
+        name = type(exc).__name__
         if isinstance(exc, asyncio.TimeoutError):
-            raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s") from exc
-        raise ReviewError(f"{type(exc).__name__}: {exc}"[:300]) from exc
-    except Exception as exc:  # anything else the protocol throws up is this clip's failure, not the run's
-        raise ReviewError(f"Azure Speech: {type(exc).__name__}: {exc}"[:300]) from exc
+            raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s", kind=kind,
+                              cls=name).note_call(held) from exc
+        code = _status_code(exc)
+        retry_after = _retry_after(exc) if code == 429 else None
+        raise ReviewError(f"Azure Speech call failed ({name})", retry_after=retry_after, kind=kind,
+                          status=code, cls=name).note_call(held) from exc
 
 
 def phrase_of(row, cfg=None):
@@ -454,6 +727,42 @@ def phrase_of(row, cfg=None):
         if word in WAKE_WORDS:
             return WAKE_WORDS[word][1]
     return WAKE_PHRASE
+
+
+def _read_clip(path):
+    """The clip's bytes, read once, and its file's :func:`dataset.stat_key` from before the read.
+
+    The stat comes first: if the file changes after it (a repair), the stored stat no longer
+    matches and the next look hashes the file again.
+    """
+    st = path.stat()  # FileNotFoundError: gone
+    with open(path, "rb") as f:
+        return f.read(), dataset.stat_key(st)
+
+
+def load_audio(path):
+    """``(samples, wav)`` of the clip at ``path``: read once, checked, and those same bytes are
+    what is sent. :class:`ReviewError` (a skip kind) if the file is gone, can't be read or isn't
+    a whole 16 kHz mono WAV.
+
+    Only damage in the content (a bad header, cut short, the wrong format) carries the
+    fingerprint of the bytes that failed: the clip is skipped until they change. A file that
+    couldn't be read (a disk error, permissions, a directory) carries :data:`dataset.UNREADABLE`
+    and no stat: nothing is cached, and the next run tries it again.
+    """
+    try:
+        wav, stat = _read_clip(path)
+    except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error, a directory...
+        gone = isinstance(exc, FileNotFoundError)
+        raise ReviewError("the clip's audio couldn't be read", kind=CLIP_GONE if gone else CLIP_DAMAGED,
+                          cls=type(exc).__name__,
+                          audio=(dataset.MISSING if gone else dataset.UNREADABLE, None)) from exc
+    try:
+        samples = parse_wav(wav)
+    except ValueError as exc:  # not a WAV, not 16 kHz mono, cut short
+        raise ReviewError("the clip's audio is damaged", kind=CLIP_DAMAGED, cls=type(exc).__name__,
+                          audio=(dataset.audio_sig(wav), stat)) from exc
+    return samples, wav
 
 
 def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
@@ -465,13 +774,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
     stats = stats if stats is not None else {}
     beat = beat or (lambda: None)
     row = row or {}
-    try:
-        samples = read_wav(path)
-        wav = path.read_bytes()
-    except (wave.Error, EOFError) as exc:
-        raise ValueError(f"not a WAV file: {exc}") from exc  # ValueError too: not 16 kHz mono
-    except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error...
-        raise ReviewError(f"the clip's audio couldn't be read: {exc}"[:300]) from exc
+    samples, wav = load_audio(path)
     loud = loudness_dbfs(samples) >= LOUD_DBFS
     phrase = phrase_of(row, cfg)
     problem = None
@@ -481,7 +784,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
             wait = max(wait, problem.retry_after or 0.0)
             left = CLIP_BUDGET - (clock.now() - start) - wait - TEARDOWN
             if problem.retry_after is not None and left < CALL_TIMEOUT:
-                raise _waiting(problem.retry_after)
+                raise _waiting(problem)
             if left <= 0:
                 break
             clock.sleep(wait)
@@ -506,34 +809,47 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
         return label, decision, reason, verdict
     if problem is not None and problem.retry_after:
         # The last try was told to wait: the next clip must not go straight to Azure either.
-        raise _waiting(problem.retry_after)
-    raise problem or ReviewError("no time left for this clip")
+        raise _waiting(problem)
+    raise problem or ReviewError("no time left for this clip", kind=TIMEOUT)
 
 
 def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
-    """Review one clip and store the outcome; its decision (an ``AI_*`` value)."""
+    """Review one clip and store the outcome; its decision (an ``AI_*`` value).
+
+    A failure's kind is left in ``stats["kind"]``. A clip whose audio is missing or damaged is
+    skipped (:data:`dataset.AI_NO_AUDIO`): runs leave it alone until its audio changes.
+    """
     path = dataset.wav_path(clip_id)
     stats = stats if stats is not None else {}
+    stats.pop("kind", None)
+    # Outside the try: the index failing is the run's problem (it stops as crashed), not this
+    # clip's audio.
+    row = dataset.get(clip_id)
     try:
-        if path is None or not path.is_file():
-            raise ReviewError("the clip's audio is missing")
-        label, decision, reason, verdict = review(path, cfg, key, connect, row=dataset.get(clip_id),
-                                                  stats=stats, beat=beat)
-    except (ReviewError, ValueError, OSError) as exc:  # ValueError: not a 16 kHz mono WAV
-        log.warning("AI review of clip %s failed: %s", clip_id, exc)
+        if path is None:  # not a clip id: nothing on disk to look at
+            raise ReviewError("the clip has no audio path", kind=CLIP_GONE, audio=(dataset.MISSING, None))
+        label, decision, reason, verdict = review(path, cfg, key, connect, row=row, stats=stats, beat=beat)
+    except ReviewError as exc:  # the audio (load_audio) or every call to Azure (_call) failed
+        kind = clip_kind(exc)
+        # The log and the index's ai_error keep structured fields only (diagnostic), never an
+        # exception's text; the page shows the kind.
+        detail = diagnostic(kind, exc)
+        log.warning("AI review of clip %s failed: %s", clip_id, detail)
+        stats["kind"] = kind
         if getattr(exc, "defer", False):
             stats["defer"] = True
-        dataset.set_ai_error(clip_id, exc, MODEL)
+            stats["wait"] = exc.retry_after
+        if kind in SKIP_KINDS:
+            sig, stat = exc.audio or (dataset.UNREADABLE, None)
+            dataset.set_ai_no_audio(clip_id, detail, kind, MODEL, sig, stat)
+            return dataset.AI_NO_AUDIO
+        dataset.set_ai_error(clip_id, detail, MODEL, kind)
         return dataset.AI_ERROR
     dataset.set_ai_verdict(clip_id, verdict, MODEL, label, decision, reason)
     return (dataset.get(clip_id) or {}).get("ai_decision") or decision
 
 
 # --- runs (one at a time, in the background) ------------------------------------------
-
-_RUN_FIELDS = ("running", "heartbeat", "started_at", "finished_at", "total", "done", "applied",
-               "needs_review", "errors", "last_error")
-
 
 def _run_row(db):
     row = db.execute("SELECT * FROM ai_review_run WHERE id = 1").fetchone()
@@ -550,6 +866,7 @@ def _claim(total):
             if row and row["running"] and time.time() - (row["heartbeat"] or 0) < STALE:
                 db.rollback()
                 return False
+            # REPLACE: every column not named here (the kinds, the pause...) starts as NULL.
             db.execute("INSERT OR REPLACE INTO ai_review_run (id, running, heartbeat, started_at, "
                        "finished_at, total, done, applied, needs_review, errors, last_error) "
                        "VALUES (1, 1, ?, ?, NULL, ?, 0, 0, 0, 0, NULL)",
@@ -574,16 +891,36 @@ def _update(**fields):
 
 
 def status():
-    """The latest run and how many clips are waiting for one (for the page and its poll)."""
+    """The latest run and how many clips are waiting for one (for the page and its poll).
+
+    Plain words and codes only: ``message`` (:func:`describe`) and ``summary`` are what the
+    page shows; no exception text or diagnostic is in here.
+    """
     with dataset._db_lock:
         db = dataset._connect()
         try:
             row = _run_row(db) or {}
         finally:
             db.close()
-    out = {k: row.get(k) for k in _RUN_FIELDS}
-    out["running"] = bool(row.get("running")) and time.time() - (row.get("heartbeat") or 0) < STALE
-    out.pop("heartbeat")
+    fresh = time.time() - (row.get("heartbeat") or 0) < STALE
+    errors = row.get("errors") or 0
+    kinds = _counts(row.get("kinds"))
+    if errors and not kinds and row.get("kinds") is None:
+        kinds = {UNKNOWN: errors}  # a run from before kinds were recorded
+    wait = row.get("wait_seconds")
+    out = {
+        "running": bool(row.get("running")) and fresh,
+        "interrupted": bool(row.get("running")) and not fresh and not row.get("finished_at"),
+        "started_at": row.get("started_at"), "finished_at": row.get("finished_at"),
+        "total": row.get("total"), "done": row.get("done"),
+        "applied": row.get("applied"), "needs_review": row.get("needs_review"),
+        "not_checked": errors, "kinds": kinds, "skipped": _counts(row.get("skipped")),
+        "stop_kind": row.get("stop_kind") if row.get("stop_kind") in KINDS else None,
+        "paused": bool(row.get("paused")),
+        "wait_seconds": wait if isinstance(wait, (int, float)) and math.isfinite(wait) else None,
+    }
+    out["message"] = describe(out)
+    out["summary"] = summary(out)
     out["pending"] = len(dataset.to_review())
     return out
 
@@ -613,12 +950,20 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
     """Review ``ids`` in order, recording progress.
 
     Stops after :data:`MAX_ERRORS_IN_A_ROW` failed clips; the clips not
-    reached stay waiting for the next run.
+    reached stay waiting for the next run. A skipped clip (its audio is
+    missing or damaged) neither counts towards that nor breaks a streak.
+    The run row holds counts by kind, never an exception's text.
     """
     tally = {"done": 0, "applied": 0, "needs_review": 0, "errors": 0}
+    kinds, skipped = {}, {}
     stats = stats if stats is not None else {}
     in_a_row = 0
-    last_error = None
+    last_kind = None
+    stop = {}
+
+    def counts():
+        return {"kinds": json.dumps(kinds), "skipped": json.dumps(skipped), **tally}
+
     log.info("AI review of %d clip(s) with %s (%s)", len(ids), MODEL, cfg.speech_region)
     try:
         for i, clip_id in enumerate(ids):
@@ -627,10 +972,16 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
                 if i and pause:
                     clock.sleep(pause)
                 decision = review_clip(clip_id, cfg, key, connect, beat=_update, stats=stats)
-                if decision == dataset.AI_ERROR:
+                kind = stats.get("kind")
+                if stats.get("defer"):
+                    pass  # Azure asked to wait: this clip isn't "not checked", it waits for the next run
+                elif decision == dataset.AI_NO_AUDIO:
+                    skipped[kind] = skipped.get(kind, 0) + 1
+                elif decision == dataset.AI_ERROR:
                     tally["errors"] += 1
+                    kinds[kind] = kinds.get(kind, 0) + 1
                     in_a_row += 1
-                    last_error = (dataset.get(clip_id) or {}).get("ai_error")
+                    last_kind = kind
                 else:
                     in_a_row = 0
                     if decision == dataset.AI_APPLIED:
@@ -638,20 +989,23 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
                     elif decision == dataset.AI_NEEDS_REVIEW:
                         tally["needs_review"] += 1
             tally["done"] += 1
-            _update(last_error=last_error, **tally)
+            _update(**counts())
             if stats.pop("defer", False):
-                log.warning("AI review stopped: Azure Speech asked to wait longer than a clip may take")
+                wait = stats.pop("wait", None)
+                log.warning("AI review paused: Azure Speech asked to wait %s s", wait)
+                stop = {"paused": 1, "wait_seconds": wait if wait is not None and math.isfinite(wait) else None}
                 break
             if in_a_row >= MAX_ERRORS_IN_A_ROW:
-                log.warning("AI review stopped after %d errors in a row", in_a_row)
-                last_error = f"{last_error}; stopped, press Review with AI again later"
+                log.warning("AI review stopped after %d errors in a row (%s)", in_a_row, last_kind)
+                stop = {"stop_kind": last_kind}
                 break
     except Exception as exc:
-        log.exception("AI review crashed")
-        last_error = f"{type(exc).__name__}: {exc}"
+        # Its class and where, never its text (an exception's text may quote a request).
+        log.error("AI review crashed: %s", crash_diagnostic(exc))
+        stop = {"stop_kind": CRASHED}
     finally:
-        _update(running=0, finished_at=datetime.now(timezone.utc).isoformat(),
-                last_error=last_error, **tally)
+        _update(running=0, finished_at=datetime.now(timezone.utc).isoformat(), last_error=None,
+                **stop, **counts())
     log.info("AI review done: %(done)d reviewed, %(applied)d labelled, "
              "%(needs_review)d need a human, %(errors)d errors", tally)
     return tally

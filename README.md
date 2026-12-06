@@ -390,7 +390,58 @@ badge. An admin's label is never overwritten; a label an admin sets is
 `label_source = human`, and clearing an AI label moves the clip to Needs you.
 Failures (network, rate limits, a wrong key) leave the clip unlabelled with
 `ai_decision = error`, and it is retried on the next run; three failed clips
-in a row stop the run. AI-labelled clips show an **AI** badge with what Speech
+in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
+`key`, `refused`, `busy`, `unreachable`, `timeout`, `service`, `unexpected`),
+and the AI card says what happened and what to do in plain words built from
+the kind. For support, the app log and the clip's `ai_error` in the index on the
+hub keep a diagnostic of structured fields only: the kind, the HTTP status or
+Speech's status or cancellation code (`Forbidden`...; only codes the app
+recognises are kept, any other value the service sends there is kept as
+`unknown`), the exception's class name, the
+call's ConnectionId (the `X-ConnectionId` the hub sent) and the URL's scheme,
+host and path (no user, password, port or query), e.g. `kind=key status=401
+class=InvalidStatus connection=… url=wss://westus3.stt.speech.microsoft.com/…`.
+An exception's text is never logged or stored (it can quote a request, its
+headers or a credential); a crash logs its class and the file, line and
+function of each frame. The diagnostic is never on the page, in the progress
+JSON or in the download's `metadata.jsonl`. A deny-list redactor still runs over
+`ai_error` as a second line, but nothing relies on it. A 403 (Speech says
+`Forbidden`, which is also what F0 sends when the month's free hours run out)
+is `refused`. A 429 with a readable `Retry-After` is waited out when the wait
+still leaves time for another call within the clip's 70 s; if it doesn't (a
+long wait, or the clip's last try), the run stops as **Paused**, with the wait
+in words. A `Retry-After` the app can't read, or one sent twice, also stops the
+run as **Paused**, without a wait. Either way that clip and the rest wait for
+the next press, not counted as not checked. A 429 without a `Retry-After` is
+retried like any failure, and is `busy` (not checked, counted) if every try
+fails.
+A clip whose audio is gone or damaged is skipped (`ai_decision = no_audio`):
+`clip_gone` only when the file doesn't exist, else `clip_damaged`. A skipped
+clip doesn't count towards the three in a row. The clip's file is read once:
+those bytes are checked and are what is sent.
+- **Damaged content** (not a WAV, not 16 kHz mono 16-bit, or cut short): the
+  skip remembers the size and SHA-256 of the bytes that failed (`ai_audio_sig`;
+  not of the file a moment later) and the file's stat from before that read
+  (`ai_audio_stat`). The clip is not retried until its bytes differ (a good
+  copy restored, whatever its modification time says). Checking that costs a
+  stat per skipped clip (the 3 s progress poll counts the clips waiting); the
+  file is hashed only when its stat changed, or changed in the last 2 s.
+- **A read error** (a disk error, permissions, a directory at the clip's path):
+  nothing is cached (`ai_audio_sig = unreadable`, no stat). The next run tries
+  the clip again; the progress poll only stats it, never reads it.
+- **A missing file**: skipped until the file is back.
+
+A skip from before fingerprints is tried once more if its file is there.
+Rolling back to 0.3.0b15 or b11 leaves skipped clips alone: those releases review only clips
+with no decision or `error`, so `no_audio` clips stay unlabelled until an
+admin labels them or the app is upgraded again. The card's message
+stays across the 3 s progress poll and after the run, until the next run
+starts or an admin presses **Hide message** (remembered in the browser per run
+and message). The poll has one request out at a time (10 s, then it counts as
+failed); after three failed polls in a row the card says it can't get the
+progress, and a signed-out reply stops the polling. When the run ends the card
+shows how at once; the page reloads (for the AI's labels) only once no label
+is being saved and no conflict is open. AI-labelled clips show an **AI** badge with what Speech
 heard, and **Labelled by AI** filters them. Needs-you clips go to
 `unlabelled/` in the download until an admin labels them.
 
