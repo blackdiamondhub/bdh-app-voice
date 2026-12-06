@@ -1,7 +1,7 @@
 # bdh-app-voice
 
 A [Black Diamond Hub](https://github.com/blackdiamondhub) app that listens for
-a wake word ("Hey Jarvis") on the lodge's wall screens. After the wake word it
+a wake word ("Hey Jarvis") on the hub's wall screens. After the wake word it
 holds a spoken conversation with Azure OpenAI Realtime. The assistant can act
 through the hub's tools gateway, and the screen plays its replies.
 
@@ -86,7 +86,9 @@ On a wake, the app:
 2. lists the tools and maps each one to a Realtime function tool.
 3. connects to `wss://<endpoint>/openai/v1/realtime?model=<model>` with the
    `api-key` header and sends `session.update`. That update sets the
-   instructions (the lodge, the local time at a fixed UTC−7, short replies, and
+   instructions (where it is: the site's name from the hub's brand and its
+   place from Settings → Location, "a home" when neither is set; the local
+   time in the hub's time zone from Settings → Location, short replies, and
    no claims without a tool result), the tools, `semantic_vad` turn detection,
    `far_field` noise reduction, `whisper-1` transcription and the voice.
 4. streams the mic audio, upsampled from 16 to 24 kHz. Audio heard after the

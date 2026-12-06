@@ -6,7 +6,7 @@ WAV under the app's data directory (``/data/voice`` in the
 container). Only the newest :data:`KEEP_CLIPS` clips are kept; the log keeps
 the newest :data:`KEEP_DETECTIONS` detections.
 
-Clips are people talking in the lodge, so they live outside ``MEDIA_ROOT``
+Clips are people talking in the home, so they live outside ``MEDIA_ROOT``
 (which the runtime serves to anyone the hub sends) and are only served by the
 admin-only view.
 """

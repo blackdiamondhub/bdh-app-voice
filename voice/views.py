@@ -1,4 +1,6 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
+import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -9,12 +11,13 @@ from django.http import FileResponse, Http404, HttpResponseRedirect, JsonRespons
 from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.urls import reverse
-from django.utils import timezone as dj_timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from . import ai_review, clips, config, conversations, dataset
+from . import ai_review, clips, config, conversations, dataset, localtime
 from .detector import WAKE_WORDS
 from .listen import screens
+
+log = logging.getLogger(__name__)
 
 
 def _admin_only(request):
@@ -27,20 +30,8 @@ def _now():
 
 
 def _tz():
-    """The hub's time zone (Settings → Location), else the site's default.
-
-    The SDK answers ``datetime.timezone.utc`` when the hub has no (known) zone; a hub
-    set to UTC gives ``ZoneInfo("UTC")``, which is kept.
-    """
-    try:
-        from bdh_sdk.location import tzinfo
-
-        tz = tzinfo()
-    except Exception:
-        tz = None
-    if tz is None or tz is timezone.utc:
-        tz = dj_timezone.get_default_timezone()
-    return tz
+    """The hub's time zone (Settings → Location), else the site's default (see :mod:`voice.localtime`)."""
+    return localtime.hub_tz()
 
 
 def _fmt(when):
@@ -48,28 +39,13 @@ def _fmt(when):
     return f"{when:%b} {when.day}, {hour}:{when:%M:%S} {'AM' if when.hour < 12 else 'PM'}"
 
 
-def _offset(when):
-    """``UTC-8``, ``UTC+5:30`` or ``UTC``: an aware datetime's offset from UTC."""
-    minutes = round(when.utcoffset().total_seconds() / 60)
-    if not minutes:
-        return "UTC"
-    sign, minutes = ("-" if minutes < 0 else "+"), abs(minutes)
-    return f"UTC{sign}{minutes // 60}" + (f":{minutes % 60:02d}" if minutes % 60 else "")
-
-
-def _zone(when):
-    """The zone's short name at ``when`` ("PST", "MST"), or its offset when it has none ("-03")."""
-    name = when.tzname() or ""
-    return name if re.search(r"[A-Za-z]", name) else _offset(when)
+_offset = localtime.offset
+_zone = localtime.zone_name
 
 
 def tz_note(tz, at=None):
     """"Times are PST (UTC-8).": the zone the page's times are in, as of ``at`` (now)."""
-    when = (at or _now()).astimezone(tz)
-    zone, offset = _zone(when), _offset(when)
-    if offset == "UTC" or zone == offset:
-        return f"Times are {offset}."
-    return f"Times are {zone} ({offset})."
+    return f"Times are {localtime.describe((at or _now()).astimezone(tz))}."
 
 
 def _local(iso, tz, header=None, always=False, default=""):
@@ -151,6 +127,38 @@ FILTERS = (("", "All"), ("unlabelled", "Unlabelled"), (dataset.AI_NEEDS_REVIEW, 
            (dataset.NEAR_MISS, "Near miss"), (dataset.UNKNOWN, "Unknown"))
 AUTO_NAMES = {dataset.LIKELY_TRUE: "Likely true", dataset.LIKELY_FALSE: "Likely false",
               dataset.NEAR_MISS: "Near miss", dataset.UNKNOWN: "Unknown"}
+# How a conversation ended, in plain words: every code the app stores (assistant.py,
+# listen.py, conversations.py), the same on the clips, Conversations and conversation
+# pages (#31). test_end_reasons fails on a stored code that has no label here.
+END_REASONS = {
+    "idle": "went quiet",  # no one spoke within the follow-up window
+    "done": "assistant ended it",  # the model called end_conversation
+    "max_seconds": "time limit",  # "Longest conversation"
+    "switched_off": "turned off by voice",  # turn_off_assistant
+    "switched off": "assistant turned off",  # the hub switch (or voice-off on another screen)
+    "disabled": "listening off",  # the app's Listen setting
+    "ended": "screen stopped it",  # the screen took the mic back
+    "disconnected": "screen disconnected",
+    "session_ended": "hub ended it",  # admin signed out, or Preferences turned off
+    "error": "error",
+    "stopped": "interrupted",  # cancelled with no reason (app restart)
+    "lost": "interrupted",  # the record was never closed
+}
+END_OTHER = "other"
+_unlabelled = set()  # unknown codes already logged
+
+
+def end_label(code):
+    """The plain words for an end reason code; "" for none, "other" (logged once) if unknown."""
+    if not code:
+        return ""
+    label = END_REASONS.get(code)
+    if label:
+        return label
+    if code not in _unlabelled:
+        _unlabelled.add(code)
+        log.warning("no label for end reason %r; shown as %r", str(code)[:40], END_OTHER)
+    return END_OTHER
 
 
 def score_percent(score):
@@ -250,6 +258,7 @@ def _row(row, tz, header, today=None):
     today = today or _now().astimezone(tz).date()
     row["at_day"], row["at_time"], row["at_name"] = _when(row["at"], tz, header, today)
     row["auto_name"] = AUTO_NAMES.get(row["auto_label"], row["auto_label"] or "")
+    row["end_label"] = end_label(row.get("end_reason"))
     row["word_label"] = WAKE_WORDS.get(row["word"], ("", row["word"] or ""))[1]
     row["reason_text"] = reason_text(row)
     row["now_text"] = _now_text(row)
@@ -600,6 +609,7 @@ STAY_NAMES = {"guest": "Guest stay", "admin": "Admin stay", "none": "Between sta
 def _conversation_row(row, tz, header=None, always=False):
     row["started_local"] = _local(row.get("started_at"), tz, header, always, row.get("started_at") or "")
     row["stay_name"] = STAY_NAMES.get(row.get("stay"), row.get("stay") or "")
+    row["end_label"] = end_label(row.get("end_reason"))
     cfg = config.current()
     expires = conversations.expires_at(row, cfg.transcript_guest_days, cfg.transcript_days).isoformat()
     row["expires_local"] = _local(expires, tz, header, always, expires)
@@ -624,6 +634,49 @@ def conversations_page(request):
     })
 
 
+# The assistant's own tools (assistant.END_TOOL, assistant.OFF_TOOL), in words: (done, couldn't).
+OWN_TOOLS = {"end_conversation": ("Ended the conversation", "Couldn't end the conversation"),
+             "turn_off_assistant": ("Turned the voice assistant off", "Couldn't turn the voice assistant off")}
+
+
+def tool_words(tool):
+    """A tool call in a conversation's record as a sentence: "Used fireplace on (level 3)",
+    "Ended the conversation", "Couldn't use fireplace on (level 3)"."""
+    name, ok = tool.get("name") or "", bool(tool.get("ok"))
+    if name in OWN_TOOLS:
+        return OWN_TOOLS[name][0 if ok else 1]
+    args = tool.get("args")
+    what = " ".join(name.replace("_", " ").split()) or "a tool"
+    if args is None:
+        what += " (arguments it couldn't read)"
+    elif isinstance(args, dict) and args:
+        what += " (" + ", ".join(f"{' '.join(str(k).replace('_', ' ').split())} {v}" for k, v in args.items()) + ")"
+    return ("Used " if ok else "Couldn't use ") + what
+
+
+# Why a tool call failed, in plain words, from the error the assistant recorded (assistant._call,
+# _switch_off, _run_tool). The raw text goes only in the page's "Details for support".
+TOOL_TROUBLE = (("the hub refused", "the hub said no"),
+                ("unavailable", "the hub didn't answer"),
+                ("the tool is unavailable", "the hub didn't answer"),
+                ("no tools are available", "this screen has no tools"),
+                ("this conversation has ended", "the conversation had already ended"),
+                ("the arguments were not valid", "the assistant's request was garbled"))
+
+
+def tool_trouble(tool):
+    """A failed tool call: (plain words, the raw text for support). Unknown errors read "Didn't
+    work" and are logged by the tool's name only: an error can carry a request's data, which stays
+    in the admin-only Details for support, never in the log."""
+    error = str(tool.get("error") or "")
+    why = next((words for start, words in TOOL_TROUBLE if error.startswith(start)), None)
+    if why is None and error:
+        name = re.sub(r"[^A-Za-z0-9_.-]", "?", str(tool.get("name") or "?"))[:40]
+        log.info("conversation page: a %s error has no plain words (%d characters; see Details for support)", name, len(error))
+    raw = json.dumps({k: tool.get(k) for k in ("name", "args", "error") if k in tool}, default=str, ensure_ascii=False)
+    return ("Didn't work: " + why) if why else "Didn't work", raw
+
+
 @require_GET
 def conversation_page(request, conversation_id):
     _admin_only(request)
@@ -635,4 +688,8 @@ def conversation_page(request, conversation_id):
     rec = _conversation_row(rec, tz, always=True)
     for turn in rec["turns"]:
         turn["at_local"] = _local(turn.get("at"), tz, always=True, default=turn.get("at") or "")
+        for tool in turn.get("tools") or ():
+            tool["words"] = tool_words(tool)
+            if not tool.get("ok"):
+                tool["trouble"], tool["raw"] = tool_trouble(tool)
     return render(request, "voice/settings_conversation.html", {"active": "voice", "c": rec})

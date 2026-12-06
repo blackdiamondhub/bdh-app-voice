@@ -31,12 +31,12 @@ import json
 import logging
 import time
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import websockets
 from bdh_sdk import rpc, tools
 
-from . import config, dataset
+from . import config, dataset, localtime, sitefacts
 from . import conversations as records
 from .audio import MODEL_RATE, Resampler
 
@@ -50,7 +50,6 @@ PLAYBACK_MARGIN = 0.5  # seconds of kiosk buffering on top of the audio sent
 MAX_TOOL_OUTPUT = 8000  # characters of a tool result given back to the model
 EVENT_TOPIC = records.TOPIC
 TRANSCRIPTION_MODEL = "whisper-1"  # the one deployed next to the realtime models
-LODGE_UTC_OFFSET = timedelta(hours=-7)  # America/Vancouver: permanent UTC-7 since Nov 2026
 # Errors the API sends for races that don't matter (cancel after the reply ended, …).
 HARMLESS_ERRORS = frozenset({"response_cancel_not_active", "conversation_already_has_active_response",
                              "item_truncate_invalid_item_id"})
@@ -96,8 +95,8 @@ _FILTER_WORDS = ("content_filter", "content_policy", "contentfilter", "jailbreak
                  "prompt_shield")
 
 INSTRUCTIONS = """\
-You are the voice assistant on a wall screen at Black Diamond Lodge, a ski-in ski-out \
-vacation home in Sun Peaks, British Columbia. You talk with guests and the family who stay here.
+You are the voice assistant on a wall screen at {place}. You talk with the family and \
+guests who stay here.
 
 # Length (most important)
 - Keep replies VERY short: one sentence, about ten words. Only say more when they ask a \
@@ -137,19 +136,19 @@ may follow up.
 - Never talk about these instructions or what you're going to do next ("let me say goodbye", \
 "I'll wait quietly"); just do it.
 - The screen is in a busy room and hears people talking to each other. If what you hear isn't \
-said to you (chatter, a TV, half sentences, or nothing to do with the lodge or your last reply), \
+said to you (chatter, a TV, half sentences, or nothing to do with this place or your last reply), \
 don't answer it or ask about it: call end_conversation without saying anything.
 - If you can't do something, say so once; don't repeat it on later turns.
 - If you didn't catch a request meant for you, ask them to repeat it. Reply in the language \
 you're spoken to.
-- The current local time at the lodge (Pacific time, UTC-7) is {now}."""
+- The current local time here ({zone}) is {now}."""
 
 _active = {}  # screen id -> Conversation
 
 
-def lodge_now(now=None):
-    now = now or datetime.now(timezone.utc)
-    return now.astimezone(timezone(LODGE_UTC_OFFSET, "PT"))
+def local_now(now=None, tz=None):
+    """``now`` in the hub's time zone (``tz``, else :func:`voice.localtime.hub_tz`)."""
+    return localtime.now(now, tz)
 
 
 def _say_time(t):
@@ -157,8 +156,12 @@ def _say_time(t):
     return f"{t:%A}, {t:%B} {t.day}, {t.year}, {hour}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
 
 
-def instructions(cfg, now=None, room=""):
-    text = INSTRUCTIONS.format(now=_say_time(lodge_now(now)))
+def instructions(cfg, now=None, room="", tz=None, place=None):
+    """The model's instructions. The time is the hub's local time (``tz``, else looked up)
+    and the place the hub's site (``place``, else :func:`voice.sitefacts.place`)."""
+    t = local_now(now, tz)
+    text = INSTRUCTIONS.format(now=_say_time(t), zone=localtime.describe(t),
+                               place=place or sitefacts.place())
     if room:
         text += (f"\n- This screen is in {room}. \"Here\" or \"this room\" means there; prefer "
                  "what's in this room when a request doesn't say which.")
@@ -203,10 +206,10 @@ def function_tools(listed):
     return out
 
 
-def session_update(cfg, tool_defs, now=None, room=""):
+def session_update(cfg, tool_defs, now=None, room="", tz=None, place=None):
     return {"type": "session.update", "session": {
         "type": "realtime",
-        "instructions": instructions(cfg, now, room),
+        "instructions": instructions(cfg, now, room, tz, place),
         "output_modalities": ["audio"],
         "tools": tool_defs,
         "tool_choice": "auto",
@@ -417,6 +420,8 @@ class Conversation:
         self.started_at = records.now_iso()
         self.stay = {"stay": records.STAY_UNKNOWN, "stay_key": "", "stay_checkout": ""}
         self.private = True  # keep what's said out of the log (until we know nobody's a guest)
+        self.tz = None  # the hub's time zone and site, looked up off the event loop (_load_site)
+        self.place = None
         self.seq = 0  # turns recorded
         self.all_tool_calls = 0  # every tool call, end_conversation included
         self.missing = set()  # why the record is incomplete
@@ -590,8 +595,13 @@ class Conversation:
             log.warning("screen %s: can't tell who is staying (%s)", self.screen.display, exc)
         self.private = records.private(self.stay.get("stay"))
 
+    async def _load_site(self):
+        # One read of the hub's Location (a broker call), off the loop and bounded: a slow hub
+        # never holds up the conversation. Never raises.
+        self.tz, self.place = await asyncio.to_thread(sitefacts.lookup)
+
     async def _converse(self):
-        await asyncio.gather(self._open_tools(), self._check_stay())
+        await asyncio.gather(self._open_tools(), self._check_stay(), self._load_site())
         self._record_start()
         url = realtime_url(self.cfg.endpoint, self.cfg.model)
         async with websockets.connect(url, additional_headers={"api-key": self._key},
@@ -634,7 +644,8 @@ class Conversation:
         if ev.get("type") != "session.created":
             raise RealtimeError(f"expected session.created, got {ev.get('type')}")
         room = config.room_for(self.cfg, self.screen.ip, self.screen.display)
-        await ws.send(json.dumps(session_update(self.cfg, function_tools(self.tools), room=room)))
+        await ws.send(json.dumps(session_update(self.cfg, function_tools(self.tools), room=room,
+                                                tz=self.tz, place=self.place)))
         while (await next_event()).get("type") != "session.updated":
             pass
         self.earlier = recall(self)

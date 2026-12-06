@@ -17,17 +17,18 @@ T0 = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
 
 
 def record(rec, conversation_id, started=T0, stay="none", checkout="", turns=1, finish=True,
-           summary=None):
-    """Write a conversation through the recorder as the assistant would."""
-    rec.started(conversation_id, {"screen": "lobby", "ip": "192.168.10.50", "sid": "s-" + conversation_id,
-                                  "mode": "guest", "model": "m", "stay": stay, "stay_key": "k",
+           summary=None, screen="lobby", mode="guest", tools=None):
+    """Write a conversation through the recorder as the assistant would. ``mode`` None: no gateway.
+    ``tools``: each turn's tool calls (default: one end_conversation)."""
+    rec.started(conversation_id, {"screen": screen, "ip": "192.168.10.50", "sid": "s-" + conversation_id,
+                                  "mode": mode, "model": "m", "stay": stay, "stay_key": "k",
                                   "stay_checkout": checkout, "started_at": started.isoformat()})
     for seq in range(1, turns + 1):
         rec.turn(conversation_id, {"seq": seq, "at": (started + timedelta(seconds=seq)).isoformat(),
                                    "user": f"question {seq}", "assistant": f"answer {seq}",
-                                   "tools": [{"name": "end_conversation", "args": {}, "ok": True}]},
-                 {"screen": "lobby", "ip": "192.168.10.50", "sid": "s-" + conversation_id,
-                  "mode": "guest", "model": "m"})
+                                   "tools": tools if tools is not None else [{"name": "end_conversation", "args": {}, "ok": True}]},
+                 {"screen": screen, "ip": "192.168.10.50", "sid": "s-" + conversation_id,
+                  "mode": mode, "model": "m"})
     if finish:
         rec.finished(conversation_id, {"started_at": started.isoformat(),
                                        "ended_at": (started + timedelta(seconds=30)).isoformat(),
@@ -35,6 +36,11 @@ def record(rec, conversation_id, started=T0, stay="none", checkout="", turns=1, 
                                        "user_turns": turns, "replies": turns, "tool_calls": turns,
                                        "missing": [], **(summary or {})})
     assert rec.flush()
+
+
+# One tool call that worked (with the raw result the assistant keeps) and one the hub refused.
+TOOL_CALLS = [{"name": "fireplace_on", "args": {"level": 3}, "ok": True, "result": '{"ok": true, "state": "on"}'},
+              {"name": "lights_off", "args": {"room": "lobby"}, "ok": False, "error": "the hub refused the request"}]
 
 
 class _Broker(_DataDir):
@@ -238,7 +244,7 @@ class PageTests(_DataDir, TestCase):
         self.assertContains(page, reverse("voice_status"))  # back
         detail = self.client.get(reverse("voice_conversation", args=["c1"]))
         self.assertContains(detail, "question 2")
-        self.assertContains(detail, "end_conversation")
+        self.assertContains(detail, "Ended the conversation")  # the end_conversation call, in words
         self.assertContains(detail, reverse("voice_conversations"))  # back
         self.assertEqual(self.client.get(reverse("voice_conversation", args=["nope"])).status_code, 404)
 

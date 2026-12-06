@@ -3,11 +3,13 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from bdh_sdk import rpc
@@ -17,7 +19,7 @@ from bdh_sdk.tools import Tool, ToolError
 from django.test import SimpleTestCase
 from websockets.asyncio.server import serve
 
-from voice import assistant, config, conversations, dataset, listen
+from voice import assistant, config, conversations, dataset, listen, sitefacts
 from voice.audio import Resampler
 from voice.detector import CHUNK, SAMPLE_RATE, read_wav
 from voice.plugin import spec
@@ -209,6 +211,8 @@ class _Assistant(_DataDir):
         self.broker.secrets[("voice", "api_key")] = KEY
         self.broker.add_tool(fireplace_tool(), lambda args: self.tool_fn(args))
         self.addCleanup(assistant._active.clear)
+        sitefacts.reset()
+        self.addCleanup(sitefacts.reset)
         assistant._memory.clear()
         self.addCleanup(assistant._memory.clear)
 
@@ -228,6 +232,38 @@ class _Assistant(_DataDir):
 
 
 class ConversationTests(_Assistant, SimpleTestCase):
+    def test_a_slow_location_never_holds_up_the_conversation(self):
+        """The hub's Location is a broker call that can take over 30 s on retries: the
+        assistant reached max_seconds before its session started. Now it waits at most
+        LOOKUP_SECONDS, then talks with the installed zone and no place."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        reads = []
+
+        def slow_setting(*args, **kwargs):
+            reads.append(time.monotonic())
+            release.wait(30)
+            return None
+
+        async def go():
+            async with FakeRealtime() as rt:
+                self.use(rt, max_seconds=10)
+                async with Kiosk() as kiosk:
+                    kiosk.push(tone(1.0))
+                    end = await kiosk.wait_for("conversation_end")
+                    return rt, end
+
+        with self.settings(TIME_ZONE="America/Los_Angeles"), \
+                patch("bdh_sdk.location.app_setting", side_effect=slow_setting), \
+                patch.object(sitefacts, "LOOKUP_SECONDS", 0.5, create=True), \
+                self.assertLogs("voice.sitefacts", "WARNING") as logs:
+            rt, end = asyncio.run(go())
+        self.assertEqual(end["reason"], "idle")
+        session = rt.events("session.update")[0]["session"]
+        self.assertRegex(session["instructions"], r"\((PST \(UTC-8\)|PDT \(UTC-7\))\) is")
+        self.assertEqual(len(reads), 1, "one read of the Location")
+        self.assertTrue(any("took over 0.5 s" in line for line in logs.output), logs.output)
+
     def test_full_conversation(self):
         long_reply = np.full(48000 * 2, 1000, dtype="<i2").tobytes()[:96000]  # 2 s
 
@@ -264,7 +300,14 @@ class ConversationTests(_Assistant, SimpleTestCase):
                     await until(lambda: rt.closed, what="realtime socket closed")
                     return rt, kiosk
 
-        with self.assertLogs("voice.assistant", "INFO") as logs:
+        threads = []
+
+        def lookup():
+            threads.append(threading.current_thread())
+            return ZoneInfo("Asia/Kolkata"), "Testhaus in Springfield"
+
+        with self.assertLogs("voice.assistant", "INFO") as logs, \
+                patch.object(assistant.sitefacts, "lookup", side_effect=lookup):
             rt, kiosk = asyncio.run(go())
         # Both sides of the conversation are in the log, so a reply can be checked later.
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: user: Turn on the fireplace",
@@ -272,12 +315,16 @@ class ConversationTests(_Assistant, SimpleTestCase):
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: assistant: The fireplace is on.",
                       logs.output)
 
-        # The model was set up for the lodge with the gateway's tools, and authenticated.
+        # The model was set up for the hub's site with the gateway's tools, and authenticated.
         self.assertEqual(rt.headers[0]["api-key"], KEY)
         self.assertEqual(rt.paths[0], "/openai/v1/realtime?model=gpt-realtime-2.1-mini")
         session = rt.events("session.update")[0]["session"]
         self.assertEqual(session["type"], "realtime")
-        self.assertIn("Black Diamond Lodge", session["instructions"])
+        self.assertIn("on a wall screen at Testhaus in Springfield.", session["instructions"])
+        # The time and place are the hub's, from one lookup off the event loop (the broker).
+        self.assertIn("The current local time here (IST (UTC+5:30)) is", session["instructions"])
+        self.assertEqual(len(threads), 1)
+        self.assertNotIn(threading.main_thread(), threads)
         self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant", "fireplace_on"])
         self.assertEqual(session["tools"][2]["parameters"]["required"], ["level"])
         self.assertEqual(session["audio"]["output"]["voice"], "marin")
@@ -1179,10 +1226,12 @@ class HelperTests(SimpleTestCase):
         self.assertEqual(assistant.realtime_url("http://127.0.0.1:9/openai/v1/realtime", "a b"),
                          "ws://127.0.0.1:9/openai/v1/realtime?model=a+b")
 
-    def test_lodge_time_is_utc_minus_seven(self):
+    def test_instructions_carry_the_hubs_local_time(self):
+        """More in test_localtime: both sites, DST, fallbacks (#27)."""
         now = datetime(2026, 12, 24, 20, 5, tzinfo=timezone.utc)
-        text = assistant.instructions(config.Config(instructions="Checkout is at 10."), now)
-        self.assertIn("Thursday, December 24, 2026, 1:05 PM", text)
+        text = assistant.instructions(config.Config(instructions="Checkout is at 10."), now,
+                                      tz=ZoneInfo("America/Los_Angeles"))
+        self.assertIn("(PST (UTC-8)) is Thursday, December 24, 2026, 12:05 PM", text)
         self.assertTrue(text.endswith("Checkout is at 10."))
 
     def test_screen_room(self):

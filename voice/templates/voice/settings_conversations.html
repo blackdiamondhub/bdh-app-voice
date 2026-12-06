@@ -10,14 +10,50 @@
     .vc-tbl tr:last-child td { border-bottom: 0; }
     .vc-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
     .vc-tbl small { color: var(--mut); }
-    .vc-tbl a { color: inherit; }
+    /* The start time opens the conversation: a link in the accent colour, not a browser default. */
+    .vc-tbl a { color: var(--acc2); text-decoration: none; }
+    .vc-nw { white-space: nowrap; }
+    /* A screen's name never widens the table: cut short with "…" at the column's width, the whole name in its tooltip. */
+    .vc-tbl td.vc-scr { max-width: 0; width: 22%; }
+    .vc-nm { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .vc-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; line-height: 1.55; }
     .vc-partial { color: var(--red); font-weight: 600; }
     .vc-pages { display: flex; gap: 10px; justify-content: flex-end; margin: 12px 4px; }
     .vc-head { flex-wrap: wrap; align-items: center; }
     .vc-head > div { flex: 1 1 320px; min-width: 0; }
-    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; text-decoration: none; }
-</style>
+    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; min-width: 48px; min-height: 48px; text-decoration: none; }
+    .vc-tbl td.vc-ended small { white-space: nowrap; }
+    /* The start time opens the conversation: a 48 px touch target at every size (the wall's touch screen too). */
+    .vc-tbl td.vc-at a { display: inline-flex; align-items: center; min-height: 48px; white-space: nowrap; }
+    /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per conversation,
+       nothing behind sideways scrolling (Ended and Record stay in view). Each card has fixed lines, the same on every card:
+       start time / Screen / Stay / Turns + Tools / Ended / Record. A long value stays inside its own line. */
+    @media (max-width: 760px), (max-height: 500px) {
+        .vc-tbl, .vc-tbl tbody { display: block; }
+        .vc-tbl thead { display: none; }
+        .vc-tbl tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: baseline; gap: 4px 16px;
+                     padding: 4px 14px 12px; border-bottom: 1px solid var(--line); }
+        .vc-tbl tr:last-child { border-bottom: 0; }
+        .vc-tbl td, .vc-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: none; width: auto; }
+        .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
+        .vc-tbl td.vc-at { grid-column: 1 / -1; font-weight: 600; }
+        .vc-tbl td.vc-at a::after { content: "\00a0›"; }  /* the card's way in */
+        /* Its own line, so a short name ("lobby") is never squeezed by the mode beside it or by Stay; not the
+           table's max-width: 0, which hid the name. */
+        .vc-tbl td.vc-scr { grid-column: 1 / -1; max-width: none; width: auto; }
+        .vc-tbl td.vc-stay { grid-column: 1 / -1; }
+        .vc-tbl td.vc-turns { grid-column: 1; }
+        .vc-tbl td.vc-tools { grid-column: 2; }
+        .vc-tbl td.vc-ended, .vc-tbl td.vc-rec { grid-column: 1 / -1; }
+        .vc-tbl td.vc-ended br { display: none; }
+        .vc-tbl td.vc-ended small.vc-dur::before { content: ", "; }
+        /* Screen: "name · mode" on one line, a long name cut short with "…" */
+        .vc-tbl td.vc-scr { display: flex; align-items: baseline; white-space: nowrap; }
+        .vc-tbl td.vc-scr::before { flex: 0 0 auto; }
+        .vc-nm { flex: 0 1 auto; min-width: 2.5em; }
+        .vc-tbl td.vc-scr small { flex: 0 0 auto; }
+        .vc-tbl td.vc-scr small::before { content: " \00b7  "; white-space: pre; }  /* the escape ends at the first space */
+    }</style>
 
 <div class="hst-head vc-head">
     <a class="hst-btn ghost vc-ico" href="{% url 'voice_status' %}" aria-label="Back to Voice"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
@@ -25,7 +61,7 @@
         <h2>Conversations</h2>
         <p>
             What was said to the assistant and what it did, for admins only. Kept until {{ cfg.transcript_guest_days }} day{{ cfg.transcript_guest_days|pluralize }}
-            after a guest stay's checkout, otherwise {{ cfg.transcript_days }} day{{ cfg.transcript_days|pluralize }}. {{ tz_note }}
+            after a guest stay's checkout, otherwise {{ cfg.transcript_days }} day{{ cfg.transcript_days|pluralize }}. <span class="vc-nw">{{ tz_note }}</span>
         </p>
     </div>
 </div>
@@ -37,13 +73,13 @@
         <tbody>
         {% for c in items %}
         <tr>
-            <td><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
-            <td>{{ c.screen }}<br><small>{{ c.mode|default:"no gateway" }}</small></td>
-            <td>{{ c.stay_name }}</td>
-            <td class="num">{{ c.turn_count|default:0 }}</td>
-            <td class="num">{{ c.tool_calls|default:0 }}</td>
-            <td>{% if c.final %}{{ c.end_reason }}{% if c.seconds %}<br><small>{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
-            <td>{% if not c.final %}<small>open</small>{% elif c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% endif %}</td>
+            <td class="vc-at"><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
+            <td class="vc-scr" data-l="Screen"><span class="vc-nm" title="{{ c.screen }}">{{ c.screen }}</span><small>{{ c.mode|default:"no gateway" }}</small></td>
+            <td class="vc-stay" data-l="Stay">{{ c.stay_name }}</td>
+            <td class="num vc-turns" data-l="Turns">{{ c.turn_count|default:0 }}</td>
+            <td class="num vc-tools" data-l="Tools">{{ c.tool_calls|default:0 }}</td>
+            <td class="vc-ended" data-l="Ended">{% if c.final %}{{ c.end_label }}{% if c.seconds %}<br><small class="vc-dur">{{ c.seconds|floatformat:0 }} s</small>{% endif %}{% else %}<small>in progress</small>{% endif %}</td>
+            <td class="vc-rec" data-l="Record">{% if not c.final %}<small>open</small>{% elif c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% endif %}</td>
         </tr>
         {% endfor %}
         </tbody>

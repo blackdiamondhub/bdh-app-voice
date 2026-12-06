@@ -11,13 +11,26 @@
     .vc-turn:last-child { border-bottom: 0; }
     .vc-turn small { color: var(--mut); }
     .vc-who { color: var(--mut); font-weight: 600; margin-right: 6px; }
-    .vc-tool { font-family: ui-monospace, monospace; font-size: 12.5px; color: #cfe4fa; margin: 4px 0 0 16px; word-break: break-word; }
+    .vc-tool { margin: 4px 0 0; word-break: break-word; }
+    /* A failed tool call: one red-tinted note: plain words, then under them the raw text, closed, for
+       support (admins only). */
+    .vc-note { margin: 6px 0 4px; padding: 8px 12px 0; border: 1px solid rgba(239,68,68,.35); border-radius: 10px; background: rgba(239,68,68,.12); }
+    .vc-fail { display: flex; align-items: center; gap: 6px; color: var(--red); }
+    .vc-x { flex: 0 0 auto; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; }
+    /* A flex summary loses the browser's ▸, so it draws its own chevron (an SVG: the wall's font lacks the glyph),
+       turned down when open. */
+    .vc-det summary { display: flex; align-items: center; gap: 6px; min-height: 48px; cursor: pointer; color: var(--mut); font-size: 13.5px; list-style: none; }
+    .vc-det summary::-webkit-details-marker { display: none; }
+    .vc-det summary .vc-chev { flex: 0 0 auto; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; transition: transform .15s; }
+    .vc-det[open] summary .vc-chev { transform: rotate(90deg); }
+    .vc-det pre { margin: 0 0 10px; padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,.05); color: var(--mut);
+                  font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
     .vc-bad { color: var(--red); }
     .vc-partial { color: var(--red); font-weight: 600; }
     .vc-msg { color: var(--mut); padding: 14px 12px; font-size: 14px; }
     .vc-head { flex-wrap: wrap; align-items: center; }
     .vc-head > div { flex: 1 1 320px; min-width: 0; }
-    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; text-decoration: none; }
+    .vc-head .vc-ico { flex: 0 0 auto; display: grid; place-items: center; padding: 0 16px; min-width: 48px; min-height: 48px; text-decoration: none; }
 </style>
 
 <div class="hst-head vc-head">
@@ -30,10 +43,9 @@
 
 <div class="hst-card"><dl class="vc-meta">
     <dt>Conversation</dt><dd>{{ c.id }}</dd>
-    <dt>Gateway session</dt><dd>{{ c.sid|default:"none" }} ({{ c.mode|default:"no gateway" }})</dd>
     <dt>Model</dt><dd>{{ c.model }}</dd>
-    <dt>Ended</dt><dd>{% if c.final %}{{ c.end_reason }}{% if c.seconds %} after {{ c.seconds|floatformat:0 }} s{% endif %}{% else %}in progress{% endif %}</dd>
-    <dt>Turns</dt><dd>{{ c.turn_count|default:0 }} ({{ c.user_turns|default:0 }} spoken, {{ c.replies|default:0 }} replies, {{ c.tool_calls|default:0 }} tool calls)</dd>
+    <dt>Ended</dt><dd>{% if c.final %}{{ c.end_label }}{% if c.seconds %} after {{ c.seconds|floatformat:0 }} s{% endif %}{% else %}in progress{% endif %}</dd>
+    <dt>Turns</dt><dd>{{ c.turn_count|default:0 }} ({{ c.user_turns|default:0 }} spoken, {{ c.replies|default:0 }} repl{{ c.replies|default:0|pluralize:"y,ies" }}, {{ c.tool_calls|default:0 }} tool call{{ c.tool_calls|default:0|pluralize }})</dd>
     <dt>Record</dt><dd>{% if c.completeness == "complete" %}Complete{% else %}<span class="vc-partial">{{ c.completeness|capfirst }}</span>{% if c.missing %} ({{ c.missing|join:", " }}){% endif %}{% endif %}</dd>
     <dt>Deleted after</dt><dd>{{ c.expires_local }}</dd>
 </dl></div>
@@ -44,11 +56,13 @@
         <small>#{{ t.seq }} · {{ t.at_local }}</small>
         {% if t.user %}<div><span class="vc-who">Heard</span>{{ t.user }}</div>{% endif %}
         {% for tool in t.tools %}
-        <div class="vc-tool{% if not tool.ok %} vc-bad{% endif %}">→ {{ tool.name }} {{ tool.args|default_if_none:"(bad arguments)" }}{% if tool.ok %} ✓{% if tool.result %} {{ tool.result }}{% endif %}{% else %} ✗ {{ tool.error }}{% endif %}</div>
+        <div class="vc-tool"><span class="vc-who">Tool</span>{{ tool.words }}</div>
+        {% if not tool.ok %}<div class="vc-note"><div class="vc-fail"><svg class="vc-x" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>{{ tool.trouble }}</div>
+        <details class="vc-det"><summary><svg class="vc-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>Details for support</summary><pre>{{ tool.raw }}</pre></details></div>{% endif %}
         {% endfor %}
         {% if t.assistant %}<div><span class="vc-who">Assistant</span>{{ t.assistant }}</div>{% endif %}
         {% for issue in t.issues %}
-        <div class="vc-tool vc-bad">⚠ {% if issue.recovery %}recovery {% endif %}{{ issue.kind }}: {{ issue.reason }}{% if issue.message %} ({{ issue.message }}){% endif %}</div>
+        <div class="vc-tool vc-bad"><span class="vc-who">Problem</span>{% if issue.recovery %}recovery {% endif %}{{ issue.kind }}: {{ issue.reason }}{% if issue.message %} ({{ issue.message }}){% endif %}</div>
         {% endfor %}
     </div>
     {% empty %}
