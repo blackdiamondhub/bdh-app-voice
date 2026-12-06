@@ -393,38 +393,44 @@ Failures (network, rate limits, a wrong key) leave the clip unlabelled with
 in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
 `key`, `refused`, `busy`, `unreachable`, `timeout`, `service`, `unexpected`),
 and the AI card says what happened and what to do in plain words built from
-the kind; the detail goes to the app log and the clip's `ai_error` in the
-index on the hub (support only: never on the page, in the progress JSON or in
-the download's `metadata.jsonl`). Before it is logged or stored, every
-credential's whole value is taken out, found by what carries it rather than by
-what it looks like: the key itself, the `Authorization` header (any scheme:
-Bearer, Basic...), `Cookie` and `Set-Cookie`, `Ocp-Apim-Subscription-Key`, any
-`X-…-Key` or `X-…-Token`, api/subscription keys, tokens, passwords and secrets
-(as a header line, a quoted field or `name=value`), and `key`, `token`, `sig`
-and `code` in a URL's query. A URL's host and path and the ConnectionId stay,
-for support. A 403 (Speech says `Forbidden`, which is also what
-F0 sends when the month's free hours run out) is `refused`. A 429 with a
-`Retry-After` is waited out when the wait still leaves time for another call
-within the clip's 70 s; if it doesn't (a long wait, the clip's last try, or a
-`Retry-After` the app can't read or that is sent twice), the client defers: the
-run stops as **Paused** (with the wait in words when there is a readable one),
-and that clip and the rest wait for the next press, not counted as not checked.
-A 429 without a usable `Retry-After` is retried like any failure, and is `busy`
-(not checked, counted) if every try fails.
+the kind. For support, the app log and the clip's `ai_error` in the index on the
+hub keep a diagnostic of structured fields only: the kind, the HTTP status or
+Speech's cancellation code (`Forbidden`...), the exception's class name, the
+call's ConnectionId (the `X-ConnectionId` the hub sent) and the URL's scheme,
+host and path (no user, password, port or query), e.g. `kind=key status=401
+class=InvalidStatus connection=… url=wss://westus3.stt.speech.microsoft.com/…`.
+An exception's text is never logged or stored (it can quote a request, its
+headers or a credential); a crash logs its class and the file, line and
+function of each frame. The diagnostic is never on the page, in the progress
+JSON or in the download's `metadata.jsonl`. A deny-list redactor still runs over
+`ai_error` as a second line, but nothing relies on it. A 403 (Speech says
+`Forbidden`, which is also what F0 sends when the month's free hours run out)
+is `refused`. A 429 with a readable `Retry-After` is waited out when the wait
+still leaves time for another call within the clip's 70 s; if it doesn't (a
+long wait, or the clip's last try), the run stops as **Paused**, with the wait
+in words. A `Retry-After` the app can't read, or one sent twice, also stops the
+run as **Paused**, without a wait. Either way that clip and the rest wait for
+the next press, not counted as not checked. A 429 without a `Retry-After` is
+retried like any failure, and is `busy` (not checked, counted) if every try
+fails.
 A clip whose audio is gone or damaged is skipped (`ai_decision = no_audio`):
-`clip_gone` only when the file doesn't exist, else `clip_damaged` (there but
-unreadable, a directory, not a 16 kHz mono WAV, or cut short). A skipped clip is
-not retried on every run and doesn't count towards the three in a row. The
-clip's file is read once: those bytes are checked and are what is sent. A skip
-remembers the audio that failed (`ai_audio_sig`: missing, unreadable, or the
-size and SHA-256 of the bytes that were read, not of the file a moment later)
-and the file's stat from before that read (`ai_audio_stat`). The clip is
-reviewed again only once its audio differs (a missing file is back, a damaged
-one replaced), whatever its modification time says. Checking that costs a stat
-per skipped clip (the 3 s progress poll counts the clips waiting); the file is
-hashed only when its stat changed, or changed in the last 2 s. A skip from
-before fingerprints is tried once more if its file is there. Rolling back to
-0.3.0b15 or b11 leaves skipped clips alone: those releases review only clips
+`clip_gone` only when the file doesn't exist, else `clip_damaged`. A skipped
+clip doesn't count towards the three in a row. The clip's file is read once:
+those bytes are checked and are what is sent.
+- **Damaged content** (not a WAV, not 16 kHz mono 16-bit, or cut short): the
+  skip remembers the size and SHA-256 of the bytes that failed (`ai_audio_sig`;
+  not of the file a moment later) and the file's stat from before that read
+  (`ai_audio_stat`). The clip is not retried until its bytes differ (a good
+  copy restored, whatever its modification time says). Checking that costs a
+  stat per skipped clip (the 3 s progress poll counts the clips waiting); the
+  file is hashed only when its stat changed, or changed in the last 2 s.
+- **A read error** (a disk error, permissions, a directory at the clip's path):
+  nothing is cached (`ai_audio_sig = unreadable`, no stat). The next run tries
+  the clip again; the progress poll only stats it, never reads it.
+- **A missing file**: skipped until the file is back.
+
+A skip from before fingerprints is tried once more if its file is there.
+Rolling back to 0.3.0b15 or b11 leaves skipped clips alone: those releases review only clips
 with no decision or `error`, so `no_audio` clips stay unlabelled until an
 admin labels them or the app is upgraded again. The card's message
 stays across the 3 s progress poll and after the run, until the next run

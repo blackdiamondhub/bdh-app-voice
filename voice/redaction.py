@@ -1,10 +1,9 @@
-"""Credentials out of diagnostic text (an exception's words) before it is logged or stored.
+"""Credentials out of text before it is stored: a second line of defence only.
 
-The AI review keeps a failure's detail for support, in the app log and the clip index's
-``ai_error``; neither may hold an Azure Speech key, a password, a cookie or a token, however
-the error worded it. A credential is found by the header, field or URL parameter that carries
-it, and its whole value goes (not just the part after "Bearer" or "Basic"): this doesn't guess
-at what a token looks like.
+The AI review logs and stores structured diagnostics only (voice.ai_review.diagnostic: kind,
+status, class, connection id, URL scheme, host and path), never an exception's text; this
+deny-list still runs over the index's ``ai_error``, but nothing relies on it. A credential is
+found by the header, field or URL parameter that carries it, and its whole value goes.
 """
 import re
 

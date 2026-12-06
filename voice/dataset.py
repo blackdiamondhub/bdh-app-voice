@@ -81,21 +81,22 @@ _COLUMNS = (
     # change exactly when this is its id; the revision alone never says whose a write was.
     ("label_req", "TEXT"),
     # What went wrong when the AI review failed or skipped a clip (a voice.ai_review kind:
-    # "unreachable", "clip_gone"...). ``ai_error`` keeps the detail for support (credentials
-    # taken out; never shown or exported); only the kind is ever shown. NULL on an error from
-    # before kinds (shown as "unknown").
+    # "unreachable", "clip_gone"...). ``ai_error`` keeps a diagnostic for support: structured
+    # fields only (kind, status, exception class, connection id, URL without user or query;
+    # see voice.ai_review.diagnostic), never an exception's text; never shown or exported.
+    # NULL on an error from before kinds (shown as "unknown").
     ("ai_error_kind", "TEXT"),
-    # A skipped clip's audio as it was when it failed (see audio_sig): "missing", "unreadable",
-    # or the size and hash of the bytes that failed. The clip is reviewed again once its audio
-    # differs from this (restored, rewritten).
+    # A skipped clip's audio as it was when it failed (see audio_sig): "missing", "unreadable"
+    # (a read error: not cached, the next run tries again), or the size and hash of the bytes
+    # that failed to parse. The clip is reviewed again once its audio differs from this.
     ("ai_audio_sig", "TEXT"),
     # The skipped file's stat_key from before that read: while the file still matches it, the
     # audio hasn't changed and isn't hashed again (the page's progress poll looks every 3 s).
     ("ai_audio_stat", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
-# Not in the export's metadata.jsonl: support detail (the failure's text, even redacted) and
-# bookkeeping. The verdict, and ai_error_kind (what went wrong, in a word), stay.
+# Not in the export's metadata.jsonl: support diagnostics and bookkeeping. The verdict, and
+# ai_error_kind (what went wrong, in a word), stay.
 EXPORT_OMIT = ("ai_error", "ai_audio_sig", "ai_audio_stat")
 
 # ai_decision values
@@ -590,9 +591,9 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
 def set_ai_error(clip_id, error, model, kind=None):
     """The AI review of a clip failed: note why; the clip stays unlabelled and is retried.
 
-    ``error`` is the detail (support only; never shown, never exported; credentials are taken
-    out of it here too) and ``kind`` what went wrong (a voice.ai_review kind; the page's words
-    come from it). It carries no
+    ``error`` is the diagnostic (voice.ai_review.diagnostic: structured fields only; support
+    only, never shown, never exported; the redactor runs over it too, as a second line) and
+    ``kind`` what went wrong (a voice.ai_review kind; the page's words come from it). It carries no
     :data:`AI_VERSION` (an older release may review the clip after a rollback, and its
     verdict must not pass for a current one) and keeps any ``ai_reset`` quarantine.
     """
@@ -602,9 +603,10 @@ def set_ai_error(clip_id, error, model, kind=None):
 def set_ai_no_audio(clip_id, error, kind, model, sig=None, stat=None):
     """The clip's audio is missing or damaged (``kind``): skip it until the audio is back.
 
-    ``sig`` is the audio that failed (:func:`audio_sig` of the bytes read, or :data:`MISSING` /
-    :data:`UNREADABLE`) and ``stat`` the file's :func:`stat_key` from before that read; the
-    clip is reviewed again once the audio differs from ``sig``.
+    ``sig`` is the audio that failed (:func:`audio_sig` of bytes that didn't parse, :data:`MISSING`,
+    or :data:`UNREADABLE` for a read error, which isn't cached: the next run tries it again) and
+    ``stat`` the file's :func:`stat_key` from before that read; the clip is reviewed again once
+    the audio differs from ``sig``.
     """
     _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model, sig, stat)
 
@@ -675,13 +677,18 @@ def _remember_stat(clip_id, sig, key):
 
 
 def _audio_back(row):
-    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: its file is
-    there and differs from the audio that failed (a missing file is back, a damaged one was
-    replaced). A skip from before fingerprints is tried again once, if the file is there.
+    """A skipped clip (:data:`AI_NO_AUDIO`) that the next run should try again.
 
-    Cheap while nothing changes: a stat, compared with the one from the failed read; the file
-    is hashed only when that differs (or wasn't settled), and if the content is still the same
-    its new stat is noted for next time.
+    - A file that couldn't be read (:data:`UNREADABLE`: a disk error, permissions...) isn't
+      cached: tried again by the next run, if it is there.
+    - A skip from before fingerprints: tried again once, if the file is there.
+    - A missing file: once it is back.
+    - Damaged content: once the file differs from the bytes that failed. Cheap while nothing
+      changes: a stat, compared with the one from the failed read; the file is hashed only when
+      that differs (or wasn't settled), and if the content is still the same its new stat is
+      noted for next time.
+
+    The check is a stat for all but changed damaged files: never a read of an unreadable one.
     """
     path = wav_path(row["id"])
     if path is None:
@@ -692,7 +699,7 @@ def _audio_back(row):
         return False
     except OSError:
         st = None
-    if row["ai_audio_sig"] is None:
+    if row["ai_audio_sig"] in (None, UNREADABLE):
         return True
     key = stat_key(st) if st is not None else None
     if key is not None and key == row["ai_audio_stat"]:

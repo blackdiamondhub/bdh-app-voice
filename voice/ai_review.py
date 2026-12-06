@@ -35,6 +35,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
+from pathlib import PurePath
+from urllib.parse import urlsplit
 
 import numpy as np
 import websockets
@@ -42,7 +44,6 @@ import websockets.exceptions  # submodules aren't attributes until imported
 
 from . import config, dataset
 from .detector import SAMPLE_RATE, WAKE_WORDS, parse_wav
-from .redaction import redact
 
 log = logging.getLogger(__name__)
 
@@ -72,8 +73,9 @@ CLOSE, DETECTOR, QUIET, NO_WORDS = dataset.AI_REASONS
 
 # --- what went wrong, in plain words -------------------------------------------------------
 #
-# Every failure gets a kind. The page and the progress JSON are built from kinds only; an
-# exception's own text (a type name, a URL, a connection id) goes to the log, never to them.
+# Every failure gets a kind. The page and the progress JSON are built from kinds only; the log
+# and the index get a diagnostic of structured fields (see diagnostic), and an exception's own
+# text goes nowhere.
 
 KEY, REFUSED, BUSY, UNREACHABLE, TIMEOUT, SERVICE, UNEXPECTED, CRASHED, UNKNOWN = (
     "key", "refused", "busy", "unreachable", "timeout", "service", "unexpected", "crashed", "unknown")
@@ -120,19 +122,83 @@ STATUS_KINDS = {"Forbidden": REFUSED, "TooManyRequests": BUSY, "BadRequest": UNE
 class ReviewError(Exception):
     """The clip couldn't be transcribed.
 
-    ``kind``: what went wrong (a :data:`KINDS` key); the message is for the log only.
+    ``kind``: what went wrong (a :data:`KINDS` key). The message is never logged or stored;
+    :func:`diagnostic` is, built from the structured fields only:
+    ``status`` (an HTTP status, or the service's cancellation code), ``cls`` (the class of the
+    exception behind it), ``connection_id`` (the X-ConnectionId the hub sent) and ``url``
+    (:func:`safe_url` of the request).
     ``retry_after``: seconds Azure asked us to wait (HTTP 429 ``Retry-After``), or None.
     ``defer``: stop the run here; the clip and the rest wait for the next one.
     ``audio``: for a skip, the audio that failed as ``(fingerprint, stat)`` (see
     :func:`dataset.audio_sig` and :func:`dataset.stat_key`).
     """
 
-    def __init__(self, message, retry_after=None, defer=False, kind=UNEXPECTED, audio=None):
+    def __init__(self, message, retry_after=None, defer=False, kind=UNEXPECTED, audio=None,
+                 status=None, cls=None):
         super().__init__(message)
         self.retry_after = retry_after
         self.defer = defer
         self.kind = kind
         self.audio = audio
+        self.status = status
+        self.cls = cls
+        self.connection_id = None
+        self.url = None
+
+    def note_call(self, held):
+        """The call it came from: its connection id and URL (scheme, host and path only)."""
+        self.connection_id = self.connection_id or held.get("connection_id")
+        self.url = self.url or safe_url(held.get("url"))
+        return self
+
+
+_CODE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
+_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
+_CONNECTION_ID = re.compile(r"[0-9A-F]{32}")
+
+
+def safe_url(url):
+    """``scheme://host/path`` of a URL: no user, password, port, query or fragment. None if it
+    isn't a URL with a host."""
+    try:
+        parts = urlsplit(str(url)) if url else None
+        host = parts.hostname if parts else None
+    except ValueError:
+        return None
+    if not parts or not parts.scheme or not host:
+        return None
+    return f"{parts.scheme}://{host}{parts.path}"
+
+
+def diagnostic(kind, exc):
+    """What the log and the index keep about a failure, for support: an allow-list of structured
+    fields (``kind=… status=… class=… connection=… url=…``), never an exception's text, which
+    can quote a request, its headers or a credential."""
+    parts = [f"kind={kind}"]
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool) or (
+            isinstance(status, str) and _CODE.fullmatch(status)):
+        parts.append(f"status={status}")
+    cls = getattr(exc, "cls", None)
+    if cls is None and not isinstance(exc, ReviewError):
+        cls = type(exc).__name__
+    if isinstance(cls, str) and _CLASS.fullmatch(cls):
+        parts.append(f"class={cls}")
+    cid = getattr(exc, "connection_id", None)
+    if isinstance(cid, str) and _CONNECTION_ID.fullmatch(cid):
+        parts.append(f"connection={cid}")
+    url = safe_url(getattr(exc, "url", None))
+    if url:
+        parts.append(f"url={url}")
+    return " ".join(parts)
+
+
+def crash_diagnostic(exc):
+    """A crash, for the log: its class and where it happened (file, line and function of each
+    frame), never its text."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = "; ".join(f"{PurePath(f.filename).name}:{f.lineno} {f.name}" for f in frames)
+    return f"kind={CRASHED} class={type(exc).__name__} at {where}"
 
 
 def classify(exc):
@@ -441,7 +507,8 @@ def _phrase(body):
         return None
     if status not in RESULT_STATUSES:
         kind = STATUS_KINDS.get(status, SERVICE) if isinstance(status, str) and status else UNEXPECTED
-        raise ReviewError(f"Azure Speech: {status}"[:200], kind=kind)
+        code = status if isinstance(status, str) and _CODE.fullmatch(status) else None
+        raise ReviewError(f"Azure Speech: {code or 'an unknown status'}", kind=kind, status=code)
     nbest = result.get("NBest", [])
     if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
         raise _unreadable("NBest")
@@ -489,13 +556,15 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
     socket, for :func:`_call` to drop it if the call runs out of time.
     """
     connect = connect or websockets.connect
+    held = held if held is not None else {}
     request_id = uuid.uuid4().hex.upper()
     url = SPEECH_URL.format(region=region)
-    headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": uuid.uuid4().hex.upper()}
+    connection_id = uuid.uuid4().hex.upper()
+    held["url"], held["connection_id"] = url, connection_id  # for the diagnostic if it fails
+    headers = {"Ocp-Apim-Subscription-Key": key, "X-ConnectionId": connection_id}
     async with connect(url, additional_headers=headers, open_timeout=CALL_TIMEOUT,
                        close_timeout=TEARDOWN) as ws:
-        if held is not None:
-            held["ws"] = ws
+        held["ws"] = ws
         await ws.send(_text("speech.config", request_id, {"context": {
             "system": {"name": "bdh-app-voice", "version": "1"},
             "os": {"platform": "Linux", "name": "bdh", "version": "1"},
@@ -531,7 +600,8 @@ async def transcribe(wav, key, region, hints=(), connect=None, held=None):
 
 def _status_code(exc):
     response = getattr(exc, "response", None)
-    return getattr(response, "status_code", None)
+    code = getattr(response, "status_code", None)
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def _retry_after(exc):
@@ -570,17 +640,21 @@ def _seconds(value):
     return seconds if math.isfinite(seconds) and seconds >= 0 else math.inf
 
 
-def _waiting(retry_after):
+def _waiting(problem):
+    """Stop the run: Azure asked ``problem`` (a ReviewError) to wait longer than this clip may."""
+    retry_after = problem.retry_after
     wait = f" {retry_after:.0f} s" if math.isfinite(retry_after) else ""
-    return ReviewError(f"Azure Speech asked to wait{wait}; stopped, press Review with AI again later",
-                       retry_after=retry_after, defer=True, kind=BUSY)
+    out = ReviewError(f"Azure Speech asked to wait{wait}; stopped, press Review with AI again later",
+                      retry_after=retry_after, defer=True, kind=BUSY, status=problem.status, cls=problem.cls)
+    out.connection_id, out.url = problem.connection_id, problem.url
+    return out
 
 
-def _run_bounded(make, timeout):
+def _run_bounded(make, timeout, held=None):
     """Run the coroutine ``make(held)`` for at most ``timeout`` s, then at most :data:`TEARDOWN`
     s more to drop its socket: :func:`asyncio.wait_for` (and ``asyncio.run``) would wait for
     the socket's close handshake however long it takes."""
-    held = {}
+    held = held if held is not None else {}
     loop = asyncio.new_event_loop()
     executor = ThreadPoolExecutor(max_workers=1)  # name lookups; never waited for at the end
     loop.set_default_executor(executor)
@@ -608,18 +682,22 @@ def _call(wav, key, region, hints, connect, timeout=None):
     """One transcription, socket closed included, within ``timeout`` s (plus at most
     :data:`TEARDOWN` s to drop a socket that ran out of time); :class:`ReviewError` if it failed."""
     timeout = CALL_TIMEOUT if timeout is None else timeout
+    held = {}
     try:
-        return _run_bounded(lambda held: transcribe(wav, key, region, hints, connect, held), timeout)
-    except ReviewError:
-        raise
+        return _run_bounded(lambda h: transcribe(wav, key, region, hints, connect, h), timeout, held)
+    except ReviewError as exc:
+        raise exc.note_call(held)
     except Exception as exc:  # anything the protocol throws up is this clip's failure, not the run's
-        # The message is for the log (review_clip); the page only ever sees the kind.
+        # Only structured fields go on (diagnostic): the exception's text may quote the request.
         kind = classify(exc)
+        name = type(exc).__name__
         if isinstance(exc, asyncio.TimeoutError):
-            raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s", kind=kind) from exc
-        retry_after = _retry_after(exc) if _status_code(exc) == 429 else None
-        raise ReviewError(redact(f"{type(exc).__name__}: {exc}", key)[:300], retry_after=retry_after,
-                          kind=kind) from exc
+            raise ReviewError(f"Azure Speech didn't answer within {timeout:.3g} s", kind=kind,
+                              cls=name).note_call(held) from exc
+        code = _status_code(exc)
+        retry_after = _retry_after(exc) if code == 429 else None
+        raise ReviewError(f"Azure Speech call failed ({name})", retry_after=retry_after, kind=kind,
+                          status=code, cls=name).note_call(held) from exc
 
 
 def phrase_of(row, cfg=None):
@@ -634,33 +712,34 @@ def _read_clip(path):
     """The clip's bytes, read once, and its file's :func:`dataset.stat_key` from before the read.
 
     The stat comes first: if the file changes after it (a repair), the stored stat no longer
-    matches and the next look hashes the file again. An OSError carries the stat it got
-    (``audio_stat``; a directory at the clip's path can be stat'ed, not read).
+    matches and the next look hashes the file again.
     """
     st = path.stat()  # FileNotFoundError: gone
-    try:
-        with open(path, "rb") as f:
-            return f.read(), dataset.stat_key(st)
-    except OSError as exc:
-        exc.audio_stat = dataset.stat_key(st)
-        raise
+    with open(path, "rb") as f:
+        return f.read(), dataset.stat_key(st)
 
 
 def load_audio(path):
     """``(samples, wav)`` of the clip at ``path``: read once, checked, and those same bytes are
-    what is sent. :class:`ReviewError` (a skip kind, with the failed audio's fingerprint) if
-    the file is gone, can't be read or isn't a whole 16 kHz mono WAV."""
+    what is sent. :class:`ReviewError` (a skip kind) if the file is gone, can't be read or isn't
+    a whole 16 kHz mono WAV.
+
+    Only damage in the content (a bad header, cut short, the wrong format) carries the
+    fingerprint of the bytes that failed: the clip is skipped until they change. A file that
+    couldn't be read (a disk error, permissions, a directory) carries :data:`dataset.UNREADABLE`
+    and no stat: nothing is cached, and the next run tries it again.
+    """
     try:
         wav, stat = _read_clip(path)
     except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error, a directory...
         gone = isinstance(exc, FileNotFoundError)
-        sig = dataset.MISSING if gone else dataset.UNREADABLE
-        raise ReviewError(f"the clip's audio couldn't be read: {exc}"[:300], kind=CLIP_GONE if gone else CLIP_DAMAGED,
-                          audio=(sig, None if gone else getattr(exc, "audio_stat", None))) from exc
+        raise ReviewError("the clip's audio couldn't be read", kind=CLIP_GONE if gone else CLIP_DAMAGED,
+                          cls=type(exc).__name__,
+                          audio=(dataset.MISSING if gone else dataset.UNREADABLE, None)) from exc
     try:
         samples = parse_wav(wav)
     except ValueError as exc:  # not a WAV, not 16 kHz mono, cut short
-        raise ReviewError(f"the clip's audio is damaged: {exc}"[:300], kind=CLIP_DAMAGED,
+        raise ReviewError("the clip's audio is damaged", kind=CLIP_DAMAGED, cls=type(exc).__name__,
                           audio=(dataset.audio_sig(wav), stat)) from exc
     return samples, wav
 
@@ -684,7 +763,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
             wait = max(wait, problem.retry_after or 0.0)
             left = CLIP_BUDGET - (clock.now() - start) - wait - TEARDOWN
             if problem.retry_after is not None and left < CALL_TIMEOUT:
-                raise _waiting(problem.retry_after)
+                raise _waiting(problem)
             if left <= 0:
                 break
             clock.sleep(wait)
@@ -709,7 +788,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
         return label, decision, reason, verdict
     if problem is not None and problem.retry_after:
         # The last try was told to wait: the next clip must not go straight to Azure either.
-        raise _waiting(problem.retry_after)
+        raise _waiting(problem)
     raise problem or ReviewError("no time left for this clip", kind=TIMEOUT)
 
 
@@ -731,10 +810,10 @@ def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
         label, decision, reason, verdict = review(path, cfg, key, connect, row=row, stats=stats, beat=beat)
     except ReviewError as exc:  # the audio (load_audio) or every call to Azure (_call) failed
         kind = clip_kind(exc)
-        # The raw detail (an exception's text: a URL, a connection id) goes to the log and the
-        # index's ai_error only, with any credential taken out first; the page shows the kind.
-        detail = redact(exc, key)
-        log.warning("AI review of clip %s failed (%s): %s", clip_id, kind, detail)
+        # The log and the index's ai_error keep structured fields only (diagnostic), never an
+        # exception's text; the page shows the kind.
+        detail = diagnostic(kind, exc)
+        log.warning("AI review of clip %s failed: %s", clip_id, detail)
         stats["kind"] = kind
         if getattr(exc, "defer", False):
             stats["defer"] = True
@@ -794,7 +873,7 @@ def status():
     """The latest run and how many clips are waiting for one (for the page and its poll).
 
     Plain words and codes only: ``message`` (:func:`describe`) and ``summary`` are what the
-    page shows; no exception text is in here (it is in the log).
+    page shows; no exception text or diagnostic is in here.
     """
     with dataset._db_lock:
         db = dataset._connect()
@@ -899,9 +978,9 @@ def run(ids, cfg, key, connect=None, pause=PAUSE, stats=None):
                 log.warning("AI review stopped after %d errors in a row (%s)", in_a_row, last_kind)
                 stop = {"stop_kind": last_kind}
                 break
-    except Exception:
-        # The traceback, credentials taken out (an exception's text may quote a request).
-        log.error("AI review crashed:\n%s", redact(traceback.format_exc(), key))
+    except Exception as exc:
+        # Its class and where, never its text (an exception's text may quote a request).
+        log.error("AI review crashed: %s", crash_diagnostic(exc))
         stop = {"stop_kind": CRASHED}
     finally:
         _update(running=0, finished_at=datetime.now(timezone.utc).isoformat(), last_error=None,
