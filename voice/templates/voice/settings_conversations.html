@@ -38,12 +38,12 @@
         .vc-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
         .vc-tbl td.vc-at { grid-column: 1 / -1; font-weight: 600; }
         .vc-tbl td.vc-at a::after { content: "\00a0›"; }  /* the card's way in */
-        .vc-tbl td.vc-scr { grid-column: 1; }
+        .vc-tbl td.vc-scr { grid-column: 1; max-width: none; width: auto; }  /* not the table's max-width: 0, which hid the name */
         .vc-tbl td.vc-stay { grid-column: 2; }
         .vc-tbl td.vc-turns { grid-column: 1; }
         .vc-tbl td.vc-tools { grid-column: 2; }
         .vc-tbl td.vc-ended, .vc-tbl td.vc-rec { grid-column: 1 / -1; }
-        .vc-tbl td.vc-ended br, .vc-tbl td.vc-scr br { display: none; }
+        .vc-tbl td.vc-ended br { display: none; }
         .vc-tbl td.vc-ended small.vc-dur::before { content: ", "; }
         /* Screen: "name · mode" on one line, a long name cut short with "…" */
         .vc-tbl td.vc-scr { display: flex; align-items: baseline; white-space: nowrap; }
@@ -72,7 +72,7 @@
         {% for c in items %}
         <tr>
             <td class="vc-at"><a href="{% url 'voice_conversation' c.id %}">{{ c.started_local }}</a></td>
-            <td class="vc-scr" data-l="Screen"><span class="vc-nm" title="{{ c.screen }}">{{ c.screen }}</span><br><small>{{ c.mode|default:"no gateway" }}</small></td>
+            <td class="vc-scr" data-l="Screen"><span class="vc-nm" title="{{ c.screen }}">{{ c.screen }}</span><small>{{ c.mode|default:"no gateway" }}</small></td>
             <td class="vc-stay" data-l="Stay">{{ c.stay_name }}</td>
             <td class="num vc-turns" data-l="Turns">{{ c.turn_count|default:0 }}</td>
             <td class="num vc-tools" data-l="Tools">{{ c.tool_calls|default:0 }}</td>

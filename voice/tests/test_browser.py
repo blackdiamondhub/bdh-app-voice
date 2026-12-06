@@ -2392,11 +2392,15 @@ links.forEach(function (a) {
     if (cs.color !== acc || cs.textDecorationLine !== 'none') bad.push(cs.color + ' ' + cs.textDecorationLine + ' (accent ' + acc + ')');
     if (getComputedStyle(a, '::after').content.indexOf('\u203a') >= 0) arrows++;
 });
-var lines = [], longCut = false;
+var lines = [], longCut = false, hidden = [], gaps = [];
 document.querySelectorAll('.vc-tbl td.vc-scr').forEach(function (td) {
     var nm = td.querySelector('.vc-nm'), mode = td.querySelector('small');
     var a = nm.getBoundingClientRect(), b = mode.getBoundingClientRect();
-    if (Math.abs(a.top - b.top) > 2 && getComputedStyle(td.querySelector('br')).display === 'none') lines.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent);
+    // The name is shown, at least its first letters ("lobby" is ~40 px).
+    if (a.width < 20) hidden.push(nm.textContent.slice(0, 20) + ' ' + Math.round(a.width) + ' px');
+    if (getComputedStyle(td).display === 'flex') {
+        if (Math.abs(a.top - b.top) > 2) lines.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent);
+    } else if (b.top - a.bottom > 4) gaps.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent + ' ' + Math.round(b.top - a.bottom) + ' px apart');
     if (nm.textContent.length === 64) longCut = nm.title === nm.textContent && nm.scrollWidth > nm.clientWidth + 0.5;
 });
 var going = null, comma = false, finishedComma = 0;
@@ -2406,7 +2410,7 @@ document.querySelectorAll('.vc-tbl tbody tr').forEach(function (tr) {
     if (/in progress/.test(td.textContent)) { going = td.textContent.trim(); comma = before.some(function (c) { return c.indexOf(',') >= 0; }); }
     else if (before.some(function (c) { return c.indexOf(',') >= 0; })) finishedComma++;
 });
-return {links: links.length, bad_links: bad.slice(0, 3), arrows: arrows, screen_lines: lines.slice(0, 3),
+return {links: links.length, bad_links: bad.slice(0, 3), arrows: arrows, screen_lines: lines.slice(0, 3), hidden: hidden.slice(0, 3), gaps: gaps.slice(0, 3),
         long_cut: longCut, going: going, comma: comma, finished_comma: finishedComma};
 """
 
@@ -2638,7 +2642,9 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
     def test_conversation_cards_read_right(self):
         """The start time is a link in the accent colour, not underlined, and ends with "›" on a
         phone card; "lobby · guest" stays on one line and a 64-letter name stops with "…" before
-        it; a conversation still going reads "in progress", with no comma before it."""
+        it; a conversation still going reads "in progress", with no comma before it. b17 after UX
+        showed "Screen: · guest" on phones (the name squeezed to 0 px) and an empty line between
+        "lobby" and "guest" on the wall."""
         self.seed_conversations()
         problems = []
         for width, height in ((390, 844), (844, 390), (1920, 1080)):
@@ -2656,6 +2662,10 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                 problems.append(f"{where}: {got['arrows']} start links end with › (want {14 if phone else 0})")
             if got["screen_lines"]:
                 problems.append(f"{where}: screen and mode not on one line: {got['screen_lines']}")
+            if got["hidden"]:
+                problems.append(f"{where}: the screen's name isn't shown: {got['hidden']}")
+            if got["gaps"]:
+                problems.append(f"{where}: an empty line between the screen's name and its mode: {got['gaps']}")
             if not got["long_cut"]:
                 problems.append(f"{where}: the 64-letter name isn't cut short with its whole name as the tooltip")
             if got["going"] != "in progress" or got["comma"]:
