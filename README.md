@@ -395,7 +395,9 @@ in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
 and the AI card says what happened and what to do in plain words built from
 the kind. For support, the app log and the clip's `ai_error` in the index on the
 hub keep a diagnostic of structured fields only: the kind, the HTTP status or
-Speech's cancellation code (`Forbidden`...), the exception's class name, the
+Speech's status or cancellation code (`Forbidden`...; only codes the app
+recognises are kept, any other value the service sends there is kept as
+`unknown`), the exception's class name, the
 call's ConnectionId (the `X-ConnectionId` the hub sent) and the URL's scheme,
 host and path (no user, password, port or query), e.g. `kind=key status=401
 class=InvalidStatus connection=… url=wss://westus3.stt.speech.microsoft.com/…`.

@@ -117,6 +117,29 @@ INTERRUPTED = ("The last review stopped part-way, probably because the Voice app
 # CancellationErrorCode: Forbidden is a free (F0) resource out of quota, TooManyRequests its limit
 # on requests at once, BadRequest a request the service didn't understand).
 STATUS_KINDS = {"Forbidden": REFUSED, "TooManyRequests": BUSY, "BadRequest": UNEXPECTED}
+# The only codes a diagnostic keeps: speech.phrase RecognitionStatus values and the Speech SDK's
+# CancellationErrorCode / CancellationReason names. Anything else the service sends in that field
+# is kept as ``unknown``: a field the hub doesn't control could carry anything, even a key.
+UNKNOWN_CODE = "unknown"
+KNOWN_CODES = frozenset({
+    # RecognitionStatus
+    "Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "Error", "EndOfDictation",
+    "TooManyRequests", "BadRequest", "Forbidden", "ServiceUnavailable", "Canceled",
+    # CancellationErrorCode / CancellationReason
+    "NoError", "AuthenticationFailure", "ConnectionFailure", "ServiceTimeout", "ServiceError",
+    "RuntimeError", "ServiceRedirectTemporary", "ServiceRedirectPermanent",
+    "EmbeddedModelError", "EndOfStream", "CancelledByUser",
+})
+
+
+def known_code(code):
+    """``code`` if it is a recognised Speech status or cancellation code, or an HTTP status
+    (an int, 100-599); else :data:`UNKNOWN_CODE`. None stays None."""
+    if code is None:
+        return None
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code if 100 <= code <= 599 else UNKNOWN_CODE
+    return code if isinstance(code, str) and code in KNOWN_CODES else UNKNOWN_CODE
 
 
 class ReviewError(Exception):
@@ -152,7 +175,6 @@ class ReviewError(Exception):
         return self
 
 
-_CODE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
 _CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
 _CONNECTION_ID = re.compile(r"[0-9A-F]{32}")
 
@@ -175,9 +197,8 @@ def diagnostic(kind, exc):
     fields (``kind=… status=… class=… connection=… url=…``), never an exception's text, which
     can quote a request, its headers or a credential."""
     parts = [f"kind={kind}"]
-    status = getattr(exc, "status", None)
-    if isinstance(status, int) and not isinstance(status, bool) or (
-            isinstance(status, str) and _CODE.fullmatch(status)):
+    status = known_code(getattr(exc, "status", None))
+    if status is not None:
         parts.append(f"status={status}")
     cls = getattr(exc, "cls", None)
     if cls is None and not isinstance(exc, ReviewError):
@@ -507,8 +528,8 @@ def _phrase(body):
         return None
     if status not in RESULT_STATUSES:
         kind = STATUS_KINDS.get(status, SERVICE) if isinstance(status, str) and status else UNEXPECTED
-        code = status if isinstance(status, str) and _CODE.fullmatch(status) else None
-        raise ReviewError(f"Azure Speech: {code or 'an unknown status'}", kind=kind, status=code)
+        code = known_code(UNKNOWN_CODE if status is None else status)
+        raise ReviewError(f"Azure Speech: {code} status", kind=kind, status=code)
     nbest = result.get("NBest", [])
     if not isinstance(nbest, list) or not all(isinstance(n, dict) for n in nbest):
         raise _unreadable("NBest")

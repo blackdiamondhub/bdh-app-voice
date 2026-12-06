@@ -2286,7 +2286,8 @@ BEARER = "b3arerStandaloneSentinel"
 AFTER_REDACTED = "afterRedactedSentinel"
 ODD_QUERY = "oddQuerySentinel"
 REASON = "reasonPhraseSentinel"
-ALL_SENTINELS = SENTINELS + (USERINFO, BEARER, AFTER_REDACTED, ODD_QUERY, REASON)
+HEX_KEY = "c5e7f1c2a9b8d4e6f0a1b2c3d4e5f6a7"  # a synthetic 32-hex key (a letter first), as a Speech status
+ALL_SENTINELS = SENTINELS + (USERINFO, BEARER, AFTER_REDACTED, ODD_QUERY, REASON, HEX_KEY)
 SPEECH_HOST_PATH = "wss://westus3.stt.speech.microsoft.com/speech/v1"
 
 
@@ -2332,10 +2333,30 @@ class SecretTests(_Clips, TestCase):
         exc = ai_review.ReviewError(f"text {SECRET}", kind=ai_review.REFUSED, status=f"Forbidden {SECRET}",
                                     cls=f"Bad {SECRET}")
         exc.connection_id, exc.url = f"not-an-id {SECRET}", f"wss://u:{USERINFO}@h/p?k={SECRET}"
-        self.assertEqual(ai_review.diagnostic(ai_review.REFUSED, exc), "kind=refused url=wss://h/p")
+        self.assertEqual(ai_review.diagnostic(ai_review.REFUSED, exc), "kind=refused status=unknown url=wss://h/p")
+
+    def test_only_recognised_codes_are_kept(self):
+        """A status or code field holds a known Speech code or an HTTP status; anything else the
+        service sends there (it could be anything, even a key) is kept as ``unknown``."""
+        for code in ("Forbidden", "TooManyRequests", "BadRequest", "Error", "ServiceUnavailable",
+                     "AuthenticationFailure", 401, 429, 503):
+            self.assertEqual(ai_review.known_code(code), code)
+        for code in (HEX_KEY, SECRET, "forbidden", "Forbidden ", "Weird", "", 0, 99, 600, -1, 4290,
+                     True, 4.0, ["Forbidden"]):
+            with self.subTest(code=code):
+                self.assertEqual(ai_review.known_code(code), "unknown")
+        self.assertIsNone(ai_review.known_code(None))
+        for status in (HEX_KEY, "Weird", 7, ""):
+            with self.subTest(status=status), self.assertRaises(ai_review.ReviewError) as cm:
+                ai_review._phrase(json.dumps({"RecognitionStatus": status}))
+            self.assertEqual(cm.exception.status, "unknown")
+            if isinstance(status, str) and status:
+                self.assertNotIn(status, str(cm.exception))
+            self.assertEqual(ai_review.diagnostic(cm.exception.kind, cm.exception),
+                             f"kind={cm.exception.kind} status=unknown")
 
     def test_no_credential_anywhere(self):
-        ids = ids_for(5, "e")
+        ids = ids_for(6, "e")
         for clip_id in ids:
             self.clip(clip_id)
         dataset.wav_path(ids[3]).write_bytes(b"RIFF nope")  # damaged content: a skip
@@ -2347,7 +2368,8 @@ class SecretTests(_Clips, TestCase):
             return real(path)
 
         url = "wss://admin:" + USERINFO + "@{region}.stt.speech.microsoft.com/speech/v1?token=" + QUERY_TOKEN
-        speech = FakeSpeech(*[leaky_all()] * 3, *[leaky_http(401)] * 3, *[{"RecognitionStatus": "Forbidden"}] * 3)
+        speech = FakeSpeech(*[leaky_all()] * 3, *[leaky_http(401)] * 3, *[{"RecognitionStatus": "Forbidden"}] * 3,
+                            *[{"RecognitionStatus": HEX_KEY}] * 3)  # a key where a status goes
         # Not relying on the redactor: it passes everything through here.
         with patch.object(dataset, "redact", lambda text, *secrets: "" if text is None else str(text)), \
                 patch.object(ai_review, "SPEECH_URL", url), patch.object(ai_review, "_read_clip", read_clip), \
@@ -2366,6 +2388,7 @@ class SecretTests(_Clips, TestCase):
             ids[2]: f"kind=refused status=Forbidden connection={cid[8]} url={SPEECH_HOST_PATH}",
             ids[3]: "kind=clip_damaged class=ValueError",
             ids[4]: "kind=clip_damaged class=PermissionError",
+            ids[5]: f"kind=service status=unknown connection={cid[11]} url={SPEECH_HOST_PATH}",
         }
         for clip_id, diag in want.items():
             self.assertEqual(dataset.get(clip_id)["ai_error"], diag)
@@ -2397,12 +2420,13 @@ class SecretTests(_Clips, TestCase):
         self.assertClean(data.decode("latin-1"), "the ZIP")
         meta = [json.loads(line) for line in
                 zipfile.ZipFile(io.BytesIO(data)).read("metadata.jsonl").decode().splitlines()]
-        self.assertEqual(len(meta), 5)
+        self.assertEqual(len(meta), 6)
         for m in meta:
             self.assertFalse({"ai_error", "ai_audio_sig", "ai_audio_stat", "last_error"} & set(m), m["id"])
             self.assertIn("ai_error_kind", m)
         self.assertEqual({m["ai_error_kind"] for m in meta},
-                         {ai_review.UNEXPECTED, ai_review.KEY, ai_review.REFUSED, ai_review.CLIP_DAMAGED})
+                         {ai_review.UNEXPECTED, ai_review.KEY, ai_review.REFUSED, ai_review.SERVICE,
+                          ai_review.CLIP_DAMAGED})
 
     def test_the_no_key_line_is_with_the_other_messages(self):
         """Under "Last run", above the description; red, with no Hide."""
