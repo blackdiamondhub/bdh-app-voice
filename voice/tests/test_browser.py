@@ -2363,7 +2363,9 @@ document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
         [].forEach.call(rg.getClientRects(), function (b) {
             if (shown(b) && (b.left < l - 0.5 || b.right > r + 0.5)) { n++; bad(out, 'text "' + t.data.trim().slice(0, 24) + '"'); }
         });
-        if (t.parentElement.closest('.vo-nm, .vo-msg, .vc-msg')) continue;
+        // A version names a build and shows whole, so a segment longer than its field wraps
+        // (test_the_version_is_whole_and_labels_never_wrap checks where a usual one breaks).
+        if (t.parentElement.closest('.vo-nm, .vo-msg, .vc-msg, .vo-ver')) continue;
         var re = /\S+/g, m;
         while ((m = re.exec(t.data))) {
             var w = document.createRange(); w.setStart(t, m.index); w.setEnd(t, m.index + m[0].length);
@@ -2473,6 +2475,9 @@ PHONES = ((390, 844), (360, 740), (320, 640), (844, 390), (740, 360), (667, 375)
 SINCE = "2026-12-04T02:15:00+00:00"  # yesterday, 6:15 PM Pacific: a long date
 # A valid app version at the 32-letter limit the kiosk may send (SemVer with build metadata).
 LONG_VERSION = "1.12.0-beta.3+dev.20261206.abcdef"
+# Valid versions at the limit with one long unbroken segment (reviewer on b17: with break-word the
+# first made an 873 px table in a 743 px card at 761 px, the second a 786 px one).
+UNBROKEN_VERSIONS = ("1.2.3+WWWWWWWWWWWWWWWWWWWWWWWWWW", "1234567890123456789012345678.1.0")
 
 
 def status_screens():
@@ -2603,11 +2608,13 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         detections table 385 px in a 340 px card, so Mic level and Play were cut off. On phones,
         portrait and landscape, each row is a card: nothing past its card, no sideways scroll,
         whole words, Play at least 48 px tall; long display names stop with "…"."""
+        more = self.with_unbroken_versions()
         problems = []
         for width, height in PHONES:
             self.viewport(width, height)
             self.open_status()
-            problems.extend(self.fits(f"phone {width}x{height}", phone=True))
+            problems.extend(self.fits(f"phone {width}x{height}", phone=True, rows=7 + more))
+            problems.extend(self.versions_shown(f"phone {width}x{height}"))
             names = self.js("return [].map.call(document.querySelectorAll('.vo-nm'), function (s) {"
                             " return [s.title === s.textContent, s.scrollWidth > s.clientWidth + 0.5]; });")
             # The whole name is always the tooltip; at portrait widths the 64-letter name can't fit, so is cut.
@@ -2617,14 +2624,40 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         if problems:
             self.fail("\n".join(problems))
 
+    def with_unbroken_versions(self):
+        """Two more screens, each with a valid 32-letter version that has one long unbroken segment."""
+        extra = [dict(status_screens()[0], id=f"v{i}", ip=f"192.168.1.{20 + i}", display=f"192.168.1.{20 + i}",
+                      version=v) for i, v in enumerate(UNBROKEN_VERSIONS)]
+        p = patch.object(views, "screens", side_effect=lambda: status_screens() + extra)
+        p.start()
+        self.addCleanup(p.stop)
+        return 2
+
+    def versions_shown(self, where):
+        """Every screen's version as shown: the whole string, inside its field, nothing hidden."""
+        got = self.js(r"""
+            return [].map.call(document.querySelectorAll('.vo-ver'), function (v) {
+                var r = v.getBoundingClientRect(), c = v.closest('td').getBoundingClientRect();
+                return [v.textContent, v.scrollWidth <= v.clientWidth + 0.5 && r.left >= c.left - 0.5 && r.right <= c.right + 0.5];
+            });
+        """)
+        texts = [t for t, _ in got]
+        missing = [v for v in UNBROKEN_VERSIONS + (LONG_VERSION,) if v not in texts]
+        cut = [t for t, ok in got if not ok]
+        return [f"{where}: versions not shown whole: missing {missing}, cut {cut}"] if missing or cut else []
+
     def test_the_tables_fit_their_cards_at_every_width(self):
         """The width sweep (601-1920 px, zoom 125% and 150%; 1920x1080 is the wall touch screen): the tables
-        (or cards, up to 760 px) fit and every control, Play included, is at least 48 px tall."""
+        (or cards, up to 760 px) fit, no wider than their card, and every control, Play included, is at
+        least 48 px tall; every version shown whole, the long unbroken ones included."""
+        more = self.with_unbroken_versions()
         problems = []
         for width, zoom in self.SIZES:
             self.desktop(width, zoom)
             self.open_status()
-            problems.extend(self.fits(self.where("Status", width, zoom), phone=round(width / zoom) <= 760))
+            where = self.where("Status", width, zoom)
+            problems.extend(self.fits(where, phone=round(width / zoom) <= 760, rows=7 + more))
+            problems.extend(self.versions_shown(where))
         if problems:
             self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
 

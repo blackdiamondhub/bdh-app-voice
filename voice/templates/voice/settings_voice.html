@@ -29,7 +29,7 @@
     .vo-tbl td.vo-mic { white-space: nowrap; }
     /* An app version (up to 32 letters) names the build, so it is never cut: a long one takes another line,
        breaking only after "+" or "-" (a <wbr> there); a part with neither breaks only rather than run out. */
-    .vo-ver { overflow-wrap: break-word; }
+    .vo-ver { overflow-wrap: anywhere; }  /* whole, never widening the table: <wbr> after + and - first, then anywhere a long segment needs */
     .vo-noclip { color: var(--mut); white-space: nowrap; }
     #vo-status { color: var(--mut); font-size: 14px; }
     /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per screen and per
