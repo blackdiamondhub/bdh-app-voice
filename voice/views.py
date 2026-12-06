@@ -1,6 +1,7 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
@@ -665,11 +666,13 @@ TOOL_TROUBLE = (("the hub refused", "the hub said no"),
 
 def tool_trouble(tool):
     """A failed tool call: (plain words, the raw text for support). Unknown errors read "Didn't
-    work" and are logged once per page view."""
+    work" and are logged by the tool's name only: an error can carry a request's data, which stays
+    in the admin-only Details for support, never in the log."""
     error = str(tool.get("error") or "")
     why = next((words for start, words in TOOL_TROUBLE if error.startswith(start)), None)
     if why is None and error:
-        log.info("conversation page: no plain words for tool error %r", error[:80])
+        name = re.sub(r"[^A-Za-z0-9_.-]", "?", str(tool.get("name") or "?"))[:40]
+        log.info("conversation page: a %s error has no plain words (%d characters; see Details for support)", name, len(error))
     raw = json.dumps({k: tool.get(k) for k in ("name", "args", "error") if k in tool}, default=str, ensure_ascii=False)
     return ("Didn't work: " + why) if why else "Didn't work", raw
 

@@ -4,6 +4,7 @@ A conversation's page said "1 replies", "Gateway session", a ✓ the wall screen
 the raw call ``→ end_conversation {}``.
 """
 import ast
+import logging
 import re
 from html import unescape
 from pathlib import Path
@@ -203,6 +204,21 @@ class ToolResultTests(_Page):
             self.assertIn(error, raw)
 
     def test_an_unknown_error_reads_didnt_work_and_is_logged(self):
-        with self.assertLogs("voice.views", "INFO"):
+        with self.assertLogs("voice.views", "INFO") as logs:
             words, _ = views.tool_trouble({"name": "x", "ok": False, "error": "kaboom 42"})
         self.assertEqual(words, "Didn't work")
+        self.assertIn("a x error has no plain words", "\n".join(logs.output))
+
+    def test_opening_a_failed_call_never_logs_its_raw_text(self):
+        """An error can carry a request's data (the hub passes a tool's own error text through): it
+        shows only in the admin's Details for support, never in a log line from viewing the page."""
+        secret = "SENTINEL-guest-4711 room 12 door code 9931"
+        record(self.recorder, "t2", tools=[{"name": "unlock_door", "args": {"room": "12"}, "ok": False, "error": secret},
+                                           {"name": "lights_off", "args": {}, "ok": False, "error": "the hub refused: " + secret}])
+        with self.assertLogs(level="DEBUG") as logs:  # every logger
+            logging.getLogger("voice.views").debug("probe")  # assertLogs needs at least one line
+            body = self.page("t2")
+        self.assertIn("SENTINEL-guest-4711", unescape(body))  # it is there, for support
+        logged = "\n".join(logs.output)
+        self.assertNotIn("SENTINEL", logged)
+        self.assertNotIn("9931", logged)
