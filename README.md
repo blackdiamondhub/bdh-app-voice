@@ -395,20 +395,35 @@ in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
 and the AI card says what happened and what to do in plain words built from
 the kind; the detail goes to the app log and the clip's `ai_error` in the
 index on the hub (support only: never on the page, in the progress JSON or in
-the download's `metadata.jsonl`), with credentials taken out first (the key,
-`Ocp-Apim-Subscription-Key` and `Authorization` values, `key=`/`token=` in a
-URL, anything key-like). A 403 (Speech says `Forbidden`, which is also what
-F0 sends when the month's free hours run out) is `refused`. A 429 is `busy`
-when the clip's retries run out without a usable wait; if Azure asks the hub
-to wait (`Retry-After`), the run instead stops as **Paused** with the wait in
-words, and the clip isn't counted as not checked: it waits for the next press.
-A clip whose audio is gone or damaged (not a 16 kHz mono WAV, cut short, or
-there but unreadable) is skipped (`ai_decision = no_audio`, `clip_gone` only
-when the file doesn't exist, else `clip_damaged`): it is not retried on every
-run and doesn't count towards the three in a row. The skip remembers the
-audio as it was (`ai_audio_sig`: missing, or its size and SHA-256), and the
-clip is reviewed again only once the audio differs (a missing file is back, a
-damaged one replaced), whatever its modification time says. Rolling back to
+the download's `metadata.jsonl`). Before it is logged or stored, every
+credential's whole value is taken out, found by what carries it rather than by
+what it looks like: the key itself, the `Authorization` header (any scheme:
+Bearer, Basic...), `Cookie` and `Set-Cookie`, `Ocp-Apim-Subscription-Key`, any
+`X-…-Key` or `X-…-Token`, api/subscription keys, tokens, passwords and secrets
+(as a header line, a quoted field or `name=value`), and `key`, `token`, `sig`
+and `code` in a URL's query. A URL's host and path and the ConnectionId stay,
+for support. A 403 (Speech says `Forbidden`, which is also what
+F0 sends when the month's free hours run out) is `refused`. A 429 with a
+`Retry-After` is waited out when the wait still leaves time for another call
+within the clip's 70 s; if it doesn't (a long wait, the clip's last try, or a
+`Retry-After` the app can't read or that is sent twice), the client defers: the
+run stops as **Paused** (with the wait in words when there is a readable one),
+and that clip and the rest wait for the next press, not counted as not checked.
+A 429 without a usable `Retry-After` is retried like any failure, and is `busy`
+(not checked, counted) if every try fails.
+A clip whose audio is gone or damaged is skipped (`ai_decision = no_audio`):
+`clip_gone` only when the file doesn't exist, else `clip_damaged` (there but
+unreadable, a directory, not a 16 kHz mono WAV, or cut short). A skipped clip is
+not retried on every run and doesn't count towards the three in a row. The
+clip's file is read once: those bytes are checked and are what is sent. A skip
+remembers the audio that failed (`ai_audio_sig`: missing, unreadable, or the
+size and SHA-256 of the bytes that were read, not of the file a moment later)
+and the file's stat from before that read (`ai_audio_stat`). The clip is
+reviewed again only once its audio differs (a missing file is back, a damaged
+one replaced), whatever its modification time says. Checking that costs a stat
+per skipped clip (the 3 s progress poll counts the clips waiting); the file is
+hashed only when its stat changed, or changed in the last 2 s. A skip from
+before fingerprints is tried once more if its file is there. Rolling back to
 0.3.0b15 or b11 leaves skipped clips alone: those releases review only clips
 with no decision or `error`, so `no_audio` clips stay unlabelled until an
 admin labels them or the app is upgraded again. The card's message

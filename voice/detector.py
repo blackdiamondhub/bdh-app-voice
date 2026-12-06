@@ -148,21 +148,33 @@ class Detector:
 
 
 def read_wav(path):
-    """16 kHz mono 16-bit WAV samples as int16.
+    """16 kHz mono 16-bit WAV samples as int16 (:func:`parse_wav` of the file's bytes)."""
+    from pathlib import Path
 
-    Raises ValueError for any other format, or a file cut short (fewer samples than its header
-    says: a copy or a write that didn't finish).
+    return parse_wav(Path(path).read_bytes())
+
+
+def parse_wav(data):
+    """The samples of a 16 kHz mono 16-bit WAV, given as bytes, as int16.
+
+    Raises ValueError for any other format, for bytes that aren't a WAV, or for a file cut short
+    (fewer samples than its header says: a copy or a write that didn't finish).
     """
+    import io
+    import struct
     import wave
 
-    with wave.open(str(path), "rb") as f:
-        if f.getframerate() != SAMPLE_RATE or f.getnchannels() != 1 or f.getsampwidth() != 2:
-            raise ValueError(f"{path}: need 16 kHz mono 16-bit")
-        frames = f.getnframes()
-        data = f.readframes(frames)
-    if len(data) != frames * 2:
-        raise ValueError(f"{path}: truncated ({len(data) // 2} of {frames} samples)")
-    return np.frombuffer(data, dtype="<i2").astype(np.int16)
+    try:
+        with wave.open(io.BytesIO(data), "rb") as f:
+            if f.getframerate() != SAMPLE_RATE or f.getnchannels() != 1 or f.getsampwidth() != 2:
+                raise ValueError("need 16 kHz mono 16-bit")
+            frames = f.getnframes()
+            pcm = f.readframes(frames)
+    except (wave.Error, EOFError, struct.error) as exc:
+        raise ValueError(f"not a WAV file: {exc}") from exc
+    if len(pcm) != frames * 2:
+        raise ValueError(f"truncated ({len(pcm) // 2} of {frames} samples)")
+    return np.frombuffer(pcm, dtype="<i2").astype(np.int16)
 
 
 def score_clip(samples, word=DEFAULT_WORD, padding=1.0):

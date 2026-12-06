@@ -31,7 +31,6 @@ import threading
 import time
 import traceback
 import uuid
-import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -42,7 +41,7 @@ import websockets
 import websockets.exceptions  # submodules aren't attributes until imported
 
 from . import config, dataset
-from .detector import SAMPLE_RATE, WAKE_WORDS, read_wav
+from .detector import SAMPLE_RATE, WAKE_WORDS, parse_wav
 from .redaction import redact
 
 log = logging.getLogger(__name__)
@@ -124,13 +123,16 @@ class ReviewError(Exception):
     ``kind``: what went wrong (a :data:`KINDS` key); the message is for the log only.
     ``retry_after``: seconds Azure asked us to wait (HTTP 429 ``Retry-After``), or None.
     ``defer``: stop the run here; the clip and the rest wait for the next one.
+    ``audio``: for a skip, the audio that failed as ``(fingerprint, stat)`` (see
+    :func:`dataset.audio_sig` and :func:`dataset.stat_key`).
     """
 
-    def __init__(self, message, retry_after=None, defer=False, kind=UNEXPECTED):
+    def __init__(self, message, retry_after=None, defer=False, kind=UNEXPECTED, audio=None):
         super().__init__(message)
         self.retry_after = retry_after
         self.defer = defer
         self.kind = kind
+        self.audio = audio
 
 
 def classify(exc):
@@ -628,6 +630,41 @@ def phrase_of(row, cfg=None):
     return WAKE_PHRASE
 
 
+def _read_clip(path):
+    """The clip's bytes, read once, and its file's :func:`dataset.stat_key` from before the read.
+
+    The stat comes first: if the file changes after it (a repair), the stored stat no longer
+    matches and the next look hashes the file again. An OSError carries the stat it got
+    (``audio_stat``; a directory at the clip's path can be stat'ed, not read).
+    """
+    st = path.stat()  # FileNotFoundError: gone
+    try:
+        with open(path, "rb") as f:
+            return f.read(), dataset.stat_key(st)
+    except OSError as exc:
+        exc.audio_stat = dataset.stat_key(st)
+        raise
+
+
+def load_audio(path):
+    """``(samples, wav)`` of the clip at ``path``: read once, checked, and those same bytes are
+    what is sent. :class:`ReviewError` (a skip kind, with the failed audio's fingerprint) if
+    the file is gone, can't be read or isn't a whole 16 kHz mono WAV."""
+    try:
+        wav, stat = _read_clip(path)
+    except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error, a directory...
+        gone = isinstance(exc, FileNotFoundError)
+        sig = dataset.MISSING if gone else dataset.UNREADABLE
+        raise ReviewError(f"the clip's audio couldn't be read: {exc}"[:300], kind=CLIP_GONE if gone else CLIP_DAMAGED,
+                          audio=(sig, None if gone else getattr(exc, "audio_stat", None))) from exc
+    try:
+        samples = parse_wav(wav)
+    except ValueError as exc:  # not a WAV, not 16 kHz mono, cut short
+        raise ReviewError(f"the clip's audio is damaged: {exc}"[:300], kind=CLIP_DAMAGED,
+                          audio=(dataset.audio_sig(wav), stat)) from exc
+    return samples, wav
+
+
 def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
     """Transcribe the clip at ``path`` once and decide: ``(label, decision, reason, verdict)``.
 
@@ -637,16 +674,7 @@ def review(path, cfg, key, connect=None, *, row=None, stats=None, beat=None):
     stats = stats if stats is not None else {}
     beat = beat or (lambda: None)
     row = row or {}
-    try:
-        samples = read_wav(path)
-        wav = path.read_bytes()
-    except (wave.Error, EOFError) as exc:
-        raise ValueError(f"not a WAV file: {exc}") from exc  # ValueError too: not 16 kHz mono
-    except OSError as exc:  # the dataset writer pruned it meanwhile, a disk error...
-        # Gone: reviewed again if it comes back. Unreadable: only once the file is rewritten
-        # (else a run would try it, and skip it, every time).
-        kind = CLIP_GONE if isinstance(exc, FileNotFoundError) else CLIP_DAMAGED
-        raise ReviewError(f"the clip's audio couldn't be read: {exc}"[:300], kind=kind) from exc
+    samples, wav = load_audio(path)
     loud = loudness_dbfs(samples) >= LOUD_DBFS
     phrase = phrase_of(row, cfg)
     problem = None
@@ -694,12 +722,14 @@ def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
     path = dataset.wav_path(clip_id)
     stats = stats if stats is not None else {}
     stats.pop("kind", None)
+    # Outside the try: the index failing is the run's problem (it stops as crashed), not this
+    # clip's audio.
+    row = dataset.get(clip_id)
     try:
-        if path is None or not path.is_file():
-            raise ReviewError("the clip's audio is missing", kind=CLIP_GONE)
-        label, decision, reason, verdict = review(path, cfg, key, connect, row=dataset.get(clip_id),
-                                                  stats=stats, beat=beat)
-    except (ReviewError, ValueError, OSError) as exc:  # ValueError: not a 16 kHz mono WAV
+        if path is None:  # not a clip id: nothing on disk to look at
+            raise ReviewError("the clip has no audio path", kind=CLIP_GONE, audio=(dataset.MISSING, None))
+        label, decision, reason, verdict = review(path, cfg, key, connect, row=row, stats=stats, beat=beat)
+    except ReviewError as exc:  # the audio (load_audio) or every call to Azure (_call) failed
         kind = clip_kind(exc)
         # The raw detail (an exception's text: a URL, a connection id) goes to the log and the
         # index's ai_error only, with any credential taken out first; the page shows the kind.
@@ -710,7 +740,8 @@ def review_clip(clip_id, cfg, key, connect=None, beat=None, stats=None):
             stats["defer"] = True
             stats["wait"] = exc.retry_after
         if kind in SKIP_KINDS:
-            dataset.set_ai_no_audio(clip_id, detail, kind, MODEL, dataset.audio_sig(path))
+            sig, stat = exc.audio or (dataset.UNREADABLE, None)
+            dataset.set_ai_no_audio(clip_id, detail, kind, MODEL, sig, stat)
             return dataset.AI_NO_AUDIO
         dataset.set_ai_error(clip_id, detail, MODEL, kind)
         return dataset.AI_ERROR

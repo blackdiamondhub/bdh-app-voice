@@ -85,14 +85,18 @@ _COLUMNS = (
     # taken out; never shown or exported); only the kind is ever shown. NULL on an error from
     # before kinds (shown as "unknown").
     ("ai_error_kind", "TEXT"),
-    # A skipped clip's audio as it was when skipped (see audio_sig): "missing", or its size and
-    # hash. The clip is reviewed again once its audio differs from this (restored, rewritten).
+    # A skipped clip's audio as it was when it failed (see audio_sig): "missing", "unreadable",
+    # or the size and hash of the bytes that failed. The clip is reviewed again once its audio
+    # differs from this (restored, rewritten).
     ("ai_audio_sig", "TEXT"),
+    # The skipped file's stat_key from before that read: while the file still matches it, the
+    # audio hasn't changed and isn't hashed again (the page's progress poll looks every 3 s).
+    ("ai_audio_stat", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 # Not in the export's metadata.jsonl: support detail (the failure's text, even redacted) and
 # bookkeeping. The verdict, and ai_error_kind (what went wrong, in a word), stay.
-EXPORT_OMIT = ("ai_error", "ai_audio_sig")
+EXPORT_OMIT = ("ai_error", "ai_audio_sig", "ai_audio_stat")
 
 # ai_decision values
 AI_APPLIED = "applied"  # the verdict was confident: it set the label
@@ -219,7 +223,7 @@ _BUMP = "label_rev = COALESCE(label_rev, 0) + 1, label_req = NULL"
 # Every AI verdict field: cleared together when a verdict is dropped.
 _AI_CLEAR = ("ai_wake = NULL, ai_confidence = NULL, ai_heard = NULL, ai_intelligible = NULL, "
              "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, ai_error_kind = NULL, "
-             "ai_audio_sig = NULL, "
+             "ai_audio_sig = NULL, ai_audio_stat = NULL, "
              "ai_reason = NULL, ai_version = NULL, ai_reset = 1")
 
 
@@ -565,7 +569,7 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
                 cur = db.execute(
                     "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
                     "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, ai_error_kind = NULL, "
-                    "ai_audio_sig = NULL, "
+                    "ai_audio_sig = NULL, ai_audio_stat = NULL, "
                     "ai_reason = ?, ai_version = ?, "
                     "ai_reset = CASE WHEN label IS NULL THEN NULL ELSE ai_reset END, "
                     "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
@@ -595,66 +599,119 @@ def set_ai_error(clip_id, error, model, kind=None):
     _set_ai_failure(clip_id, AI_ERROR, error, kind, model, None)
 
 
-def set_ai_no_audio(clip_id, error, kind, model, sig=None):
+def set_ai_no_audio(clip_id, error, kind, model, sig=None, stat=None):
     """The clip's audio is missing or damaged (``kind``): skip it until the audio is back.
 
-    ``sig`` is the audio as it was (:func:`audio_sig`); the clip is reviewed again once the
-    audio differs from it.
+    ``sig`` is the audio that failed (:func:`audio_sig` of the bytes read, or :data:`MISSING` /
+    :data:`UNREADABLE`) and ``stat`` the file's :func:`stat_key` from before that read; the
+    clip is reviewed again once the audio differs from ``sig``.
     """
-    _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model, sig)
+    _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model, sig, stat)
 
 
-def _set_ai_failure(clip_id, decision, error, kind, model, sig):
+def _set_ai_failure(clip_id, decision, error, kind, model, sig, stat=None):
     at = datetime.now(timezone.utc).isoformat()
     with _db_lock:
         db = _connect()
         try:
             with db:
                 db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_error_kind = ?, ai_model = ?, "
-                           "ai_at = ?, ai_audio_sig = ?, ai_reason = NULL, ai_version = NULL, " + _BUMP +
-                           " WHERE id = ? AND label IS NULL",
-                           (decision, redact(error)[:300], kind, model, at, sig, clip_id))
+                           "ai_at = ?, ai_audio_sig = ?, ai_audio_stat = ?, ai_reason = NULL, ai_version = NULL, "
+                           + _BUMP + " WHERE id = ? AND label IS NULL",
+                           (decision, redact(error)[:300], kind, model, at, sig, stat, clip_id))
         finally:
             db.close()
 
 
 MISSING = "missing"
 UNREADABLE = "unreadable"
+# A file changed less than this long ago may change again within the same tick of the kernel's
+# clock and keep its times: its stat isn't trusted, and the file is hashed instead.
+STAT_SETTLE_NS = 2_000_000_000
 
 
-def audio_sig(path):
-    """A clip's audio as it is now: :data:`MISSING`, :data:`UNREADABLE`, or its size and sha256.
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
 
-    The content decides, not the times: a damaged file touched later stays skipped, and a good
-    copy restored with its old modification time is reviewed again. (Only skipped clips whose
-    file is there are hashed, a few small WAVs.)
+
+def audio_sig(data):
+    """The fingerprint of a clip's audio (bytes): its size and sha256.
+
+    The content decides, not the file's times: a damaged file touched later stays skipped, and
+    a good copy restored with its old modification time is reviewed again.
     """
+    return f"{len(data)}:{_digest(data)}"
+
+
+def stat_key(st):
+    """A file's stat (inode, size, modified and changed times) to tell cheaply that it hasn't
+    changed since; None while it is too fresh to trust (:data:`STAT_SETTLE_NS`)."""
+    if time.time_ns() - st.st_ctime_ns < STAT_SETTLE_NS:
+        return None
+    return f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def _audio_now(path):
+    """:func:`audio_sig` of the file as it is now, or :data:`MISSING` / :data:`UNREADABLE`."""
     try:
-        if path is None:
-            return MISSING
-        return f"{path.stat().st_size}:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+        return audio_sig(path.read_bytes())
     except FileNotFoundError:
         return MISSING
     except OSError:  # there, but unreadable (or a directory)
         return UNREADABLE
 
 
+def _remember_stat(clip_id, sig, key):
+    """The skipped clip's file hashed the same as when it failed: note its stat, so the next look
+    is a stat only. (Not a label change: no revision bump.)"""
+    with _db_lock:
+        db = _connect()
+        try:
+            with db:
+                db.execute("UPDATE clips SET ai_audio_stat = ? WHERE id = ? AND ai_decision = ? "
+                           "AND ai_audio_sig = ?", (key, clip_id, AI_NO_AUDIO, sig))
+        finally:
+            db.close()
+
+
 def _audio_back(row):
-    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: its audio is
-    there and differs from when it was skipped (a missing file is back, a damaged one was
-    replaced). A skip from before fingerprints is tried again once, if the file is there."""
+    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: its file is
+    there and differs from the audio that failed (a missing file is back, a damaged one was
+    replaced). A skip from before fingerprints is tried again once, if the file is there.
+
+    Cheap while nothing changes: a stat, compared with the one from the failed read; the file
+    is hashed only when that differs (or wasn't settled), and if the content is still the same
+    its new stat is noted for next time.
+    """
     path = wav_path(row["id"])
-    now = audio_sig(path)
+    if path is None:
+        return False
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        st = None
+    if row["ai_audio_sig"] is None:
+        return True
+    key = stat_key(st) if st is not None else None
+    if key is not None and key == row["ai_audio_stat"]:
+        return False
+    now = _audio_now(path)
     if now == MISSING:
         return False
-    return now != row["ai_audio_sig"]
+    if now != row["ai_audio_sig"]:
+        return True
+    if key is not None:  # the stat from before the hash: a change since then won't match it
+        _remember_stat(row["id"], row["ai_audio_sig"], key)
+    return False
 
 
 def to_review():
     """Ids of the clips the AI should review: unlabelled and not reviewed yet (or that
     failed, or were skipped for their audio and it is back)."""
     return [r["id"] for r in _query(
-        "SELECT id, ai_decision, ai_error_kind, ai_audio_sig FROM clips WHERE label IS NULL "
+        "SELECT id, ai_decision, ai_audio_sig, ai_audio_stat FROM clips WHERE label IS NULL "
         "AND (ai_decision IS NULL OR ai_decision IN (?, ?)) ORDER BY at, id", (AI_ERROR, AI_NO_AUDIO))
         if r["ai_decision"] != AI_NO_AUDIO or _audio_back(r)]
 
