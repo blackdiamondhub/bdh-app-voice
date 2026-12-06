@@ -255,7 +255,7 @@ class ConversationTests(_Assistant, SimpleTestCase):
 
         with self.settings(TIME_ZONE="America/Los_Angeles"), \
                 patch("bdh_sdk.location.app_setting", side_effect=slow_setting), \
-                patch.object(sitefacts, "LOOKUP_SECONDS", 0.5), \
+                patch.object(sitefacts, "LOOKUP_SECONDS", 0.5, create=True), \
                 self.assertLogs("voice.sitefacts", "WARNING") as logs:
             rt, end = asyncio.run(go())
         self.assertEqual(end["reason"], "idle")

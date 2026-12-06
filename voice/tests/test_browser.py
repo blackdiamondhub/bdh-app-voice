@@ -217,7 +217,7 @@ return {n: n, out: out, controls: controls};
 # suggested) and the AI card (plain words only, never a service's raw text) every word is on one
 # line, and no line starts with punctuation; in free text (what was said, what the AI heard) only a
 # word longer than 20 letters may break.
-WORDS = """
+_WORDS = """
 function shown(r) { return r.width > 0.5 && r.height > 0.5; }
 var bad = [], n = 0, words = 0;
 function words_in(el, freeText) {
@@ -245,8 +245,13 @@ function words_in(el, freeText) {
 document.querySelectorAll('.vd-tbl td.vd-when, .vd-tbl td.vd-score, .vd-tbl td.vd-woke, .vd-tbl td.vd-sug').forEach(function (c) { words_in(c, false); });
 document.querySelectorAll('.vd-ai .txt').forEach(function (c) { words_in(c, false); });  // plain words only
 document.querySelectorAll('.vd-tbl td.vd-tx, .vd-tbl .vd-state').forEach(function (c) { words_in(c, true); });
-return {n: n, bad: bad, words: words};
+// Pairs (a number and its unit, a time zone, the wake word, a date) in the short columns and the note under the title.
+var pairs = [], np = 0;
+document.querySelectorAll('.vd-tbl td.vd-when, .vd-tbl td.vd-score, .vd-tbl td.vd-woke, .hst-main .hst-head p').forEach(function (c) { np += pairs_in(c, pairs); });
+return {n: n, bad: bad, words: words, np: np, pairs: pairs};
 """
+
+# WORDS (with PAIRS) is put together after PAIRS, below.
 
 # Keeps the Undo bar open (it closes after 6 s) while a test changes the window's size.
 HOLD_SNACK = """
@@ -1511,7 +1516,10 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
     def whole_words(self, where):
         """Which ordinary words are split over two lines, or which lines start with punctuation."""
         got = self.js(WORDS)
-        return [f"{where}: {got['n']} words split or misplaced, e.g. {got['bad']}"] if got["n"] else []
+        out = [f"{where}: {got['n']} words split or misplaced, e.g. {got['bad']}"] if got["n"] else []
+        if got["np"]:
+            out.append(f"{where}: {got['np']} pairs split over lines, e.g. {got['pairs']}")
+        return out
 
     def display_names(self, where, need=0):
         """Whether the display names show (at least ``need`` of them, ``need`` cut short with an
@@ -2247,14 +2255,85 @@ def needs_you():
 
 # --- the Status page (#36) ---------------------------------------------------------------
 
+# Pairs that read as one word and must never break across lines: a number and its unit ("6 turns",
+# "30 s", "-3 dBFS", "6:15 PM"), a time zone ("PST (UTC-8)", "UTC-8"), the wake word ("Hey Juniper")
+# and a date ("Dec 3"). Text cut short with "…" is skipped. ``pairs_in(el, list)`` returns how many broke.
+PAIRS = r"""
+function pairs_in(el, list) {
+    var walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), t, broke = 0;
+    var re = /-?\d+\s(?:turns?|s|dBFS|AM|PM)(?![\w-])|[A-Z]{2,5}\s\(UTC[-+]\d+(?::\d+)?\)|UTC[-+]\d+(?::\d+)?|Hey\s\S+|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s\d+/g;
+    while ((t = walk.nextNode())) {
+        if (!t.parentElement || !t.parentElement.getClientRects().length) continue;
+        if (getComputedStyle(t.parentElement).textOverflow === 'ellipsis') continue;
+        var m; re.lastIndex = 0;
+        while ((m = re.exec(t.data))) {
+            var rg = document.createRange(); rg.setStart(t, m.index); rg.setEnd(t, m.index + m[0].length);
+            var tops = [];
+            [].forEach.call(rg.getClientRects(), function (r) {
+                if (r.width > 0.5 && r.height > 0.5 && !tops.some(function (y) { return Math.abs(y - r.top) < 2; })) tops.push(r.top);
+            });
+            if (tops.length > 1) { broke++; if (list.length < 4) list.push('"' + m[0] + '" on ' + tops.length + ' lines'); }
+        }
+    }
+    return broke;
+}
+"""
+
+# Every control on the page (link, button, field, player) is a touch target at least ``minS`` px
+# both ways: the 1920 view is the wall's touch screen. ``exempt`` (a selector) is reported apart.
+TOUCH = r"""
+function touch(minS, exempt) {
+    var small = [], ex = [], n = 0;
+    document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input:not([type=hidden]), .hst-main select, .hst-main audio').forEach(function (b) {
+        var r = b.getBoundingClientRect();
+        if (!(r.width > 0.5 && r.height > 0.5) || getComputedStyle(b).visibility === 'hidden') return;
+        if (r.width >= minS - 0.5 && r.height >= minS - 0.5) return;
+        var what = b.tagName.toLowerCase() + (b.className ? '.' + String(b.className.baseVal !== undefined ? b.className.baseVal : b.className).trim().split(/\s+/).join('.') : '') +
+            ' "' + (b.textContent || b.getAttribute('aria-label') || '').trim().slice(0, 16) + '" ' + Math.round(r.width) + 'x' + Math.round(r.height);
+        if (exempt && b.matches(exempt)) { if (ex.indexOf(what) < 0) ex.push(what); return; }
+        n++; if (small.length < 6) small.push(what);
+    });
+    return {n: n, small: small, exempt: ex};
+}
+"""
+
+# Each phone card has fixed lines: every field (a cell, by its v?-class) is on the same line of
+# every card in its table, so a long value never pulls the next field up. Returns the fields found
+# on more than one line: {field: [line numbers]}.
+LINES = r"""
+function lines() {
+    var moved = {}, fields = 0;
+    document.querySelectorAll('.hst-main .hst-card table').forEach(function (table, ti) {
+        var at = {};
+        table.querySelectorAll('tbody tr').forEach(function (tr) {
+            // A card's lines: cells whose boxes overlap top to bottom share a line (a wrapped value or a
+            // centred one sits on the line it shares); the next line starts below them all.
+            var cells = [].map.call(tr.children, function (td) { return [td, td.getBoundingClientRect()]; });
+            cells.sort(function (a, b) { return a[1].top - b[1].top; });
+            var line = 0, bottom = -Infinity;
+            cells.forEach(function (c) {
+                if (c[1].top >= bottom - 0.5) line++;
+                bottom = Math.max(bottom, c[1].bottom);
+                var key = 'table ' + ti + ' ' + ([].filter.call(c[0].classList, function (k) { return /^v[a-z]-/.test(k) && k !== 'vo-hot'; })[0] || c[0].cellIndex);
+                (at[key] = at[key] || []).indexOf(line) < 0 && at[key].push(line);
+                fields++;
+            });
+        });
+        Object.keys(at).forEach(function (k) { if (at[k].length > 1) moved[k] = at[k]; });
+    });
+    return {moved: moved, fields: fields};
+}
+"""
+
 # Everything in each card of a page (Status, Conversations) stays inside the card: every element and every line
 # of text, each table no wider than its card, the card never scrolling sideways; every control on
-# the page (link, button, field) at least ``arguments[0]`` px tall; and in every cell each word on one line (a display's name
-# stops with "…" instead).
-PAGE_FITS = """
+# the page at least ``arguments[0]`` px both ways (``arguments[1]``: the pager, reported apart); in every
+# cell each word on one line (a display's name stops with "…" instead), and in the cards and the note
+# under the title no pair (``PAIRS``) broken across lines; on phones each card's fields on fixed lines.
+PAGE_FITS = PAIRS + TOUCH + LINES + r"""
 function shown(r) { return r.width > 0.5 && r.height > 0.5; }
-function name(e) { return e.tagName.toLowerCase() + (e.className ? '.' + String(e.className).trim().split(/\\s+/).join('.') : ''); }
-var out = [], n = 0, tables = 0, rows = 0, split = [], ns = 0, small = [];
+function name(e) { return e.tagName.toLowerCase() + (e.className ? '.' + String(e.className).trim().split(/\s+/).join('.') : ''); }
+var out = [], n = 0, tables = 0, rows = 0, split = [], ns = 0, pairs = [], np = 0;
 function bad(list, s) { if (list.length < 4) list.push(s); }
 document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
     var c = card.getBoundingClientRect(), l = c.left + card.clientLeft, r = l + card.clientWidth;
@@ -2281,7 +2360,7 @@ document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
             if (shown(b) && (b.left < l - 0.5 || b.right > r + 0.5)) { n++; bad(out, 'text "' + t.data.trim().slice(0, 24) + '"'); }
         });
         if (t.parentElement.closest('.vo-nm, .vo-msg, .vc-msg')) continue;
-        var re = /\\S+/g, m;
+        var re = /\S+/g, m;
         while ((m = re.exec(t.data))) {
             var w = document.createRange(); w.setStart(t, m.index); w.setEnd(t, m.index + m[0].length);
             var tops = [];
@@ -2291,19 +2370,66 @@ document.querySelectorAll('.hst-main .hst-card').forEach(function (card) {
             if (tops.length > 1) { ns++; bad(split, '"' + m[0] + '" on ' + tops.length + ' lines'); }
         }
     }
+    np += pairs_in(card, pairs);
 });
-var minH = arguments[0];
-document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input, .hst-main select').forEach(function (b) {
-    var r = b.getBoundingClientRect();
-    if (shown(r) && r.height < minH - 0.5) bad(small, name(b) + ' ' + Math.round(r.height) + ' px');
-});
+document.querySelectorAll('.hst-main .hst-head p').forEach(function (p) { np += pairs_in(p, pairs); });
 var sc = document.scrollingElement, vw = document.documentElement.clientWidth;
-return {n: n, out: out, tables: tables, rows: rows, ns: ns, split: split, small: small,
+return {n: n, out: out, tables: tables, rows: rows, ns: ns, split: split, np: np, pairs: pairs,
+        touch: touch(arguments[0], arguments[1]), lines: lines(),
         page: sc.scrollWidth - sc.clientWidth, plays: document.querySelectorAll('.vo-play').length,
-        cards: [].every.call(document.querySelectorAll('.hst-main .hst-card tbody tr'), function (tr) { return getComputedStyle(tr).display === 'flex'; }),
+        cards: [].every.call(document.querySelectorAll('.hst-main .hst-card tbody tr'), function (tr) { return getComputedStyle(tr).display === 'grid'; }),
         runtime: !!document.querySelector('.hst.hst-embedded') && !document.querySelector('.hst-nav'), vw: vw};
 """
-# Phones (rule: at most 600 px wide or 500 px tall), portrait and landscape, as CSS px.
+WORDS = PAIRS + _WORDS
+# The Conversations cards: the start links' colour and underline (against the hub's --acc2) and "›";
+# each screen cell's name and mode on one line; the 64-letter name cut; the comma before "in progress".
+CONVERSATION_CARDS = r"""
+var probe = document.createElement('span'); probe.style.color = 'var(--acc2)'; document.querySelector('.hst-main').appendChild(probe);
+var acc = getComputedStyle(probe).color; probe.remove();
+var links = document.querySelectorAll('.vc-tbl td.vc-at a'), bad = [], arrows = 0;
+links.forEach(function (a) {
+    var cs = getComputedStyle(a);
+    if (cs.color !== acc || cs.textDecorationLine !== 'none') bad.push(cs.color + ' ' + cs.textDecorationLine + ' (accent ' + acc + ')');
+    if (getComputedStyle(a, '::after').content.indexOf('\u203a') >= 0) arrows++;
+});
+var lines = [], longCut = false;
+document.querySelectorAll('.vc-tbl td.vc-scr').forEach(function (td) {
+    var nm = td.querySelector('.vc-nm'), mode = td.querySelector('small');
+    var a = nm.getBoundingClientRect(), b = mode.getBoundingClientRect();
+    if (Math.abs(a.top - b.top) > 2 && getComputedStyle(td.querySelector('br')).display === 'none') lines.push(nm.textContent.slice(0, 20) + ' / ' + mode.textContent);
+    if (nm.textContent.length === 64) longCut = nm.title === nm.textContent && nm.scrollWidth > nm.clientWidth + 0.5;
+});
+var going = null, comma = false, finishedComma = 0;
+document.querySelectorAll('.vc-tbl tbody tr').forEach(function (tr) {
+    var td = tr.querySelector('td.vc-ended');
+    var before = [].map.call(td.querySelectorAll('small'), function (s) { return getComputedStyle(s, '::before').content; });
+    if (/in progress/.test(td.textContent)) { going = td.textContent.trim(); comma = before.some(function (c) { return c.indexOf(',') >= 0; }); }
+    else if (before.some(function (c) { return c.indexOf(',') >= 0; })) finishedComma++;
+});
+return {links: links.length, bad_links: bad.slice(0, 3), arrows: arrows, screen_lines: lines.slice(0, 3),
+        long_cut: longCut, going: going, comma: comma, finished_comma: finishedComma};
+"""
+
+# The Status page's screens: the IP shown with every named screen (in order: Screens, then
+# Detections), whether it is under the name, and names cut short with room left in their column.
+SCREEN_IDS = r"""
+var ips = [], short = [], under = null;
+document.querySelectorAll('.vo-tbl td.vo-scr, .vo-tbl td.vo-where').forEach(function (td) {
+    var nm = td.querySelector('.vo-nm'), ip = td.querySelector('.vo-ip');
+    if (!ip) return;
+    var n = nm.getBoundingClientRect(), i = ip.getBoundingClientRect();
+    if (i.width > 0.5) ips.push(ip.textContent);
+    under = i.top > n.top + 2;
+    if (nm.scrollWidth > nm.clientWidth + 0.5) {
+        var cs = getComputedStyle(td), right = td.getBoundingClientRect().right - parseFloat(cs.paddingRight);
+        var room = under ? right - n.right : right - i.right;
+        if (room > 2) short.push(nm.textContent.slice(0, 20) + '… ' + Math.round(room) + ' px short');
+    }
+});
+return {ips: ips, short: short.slice(0, 4), under: under};
+"""# The hub's shared .hst-btn is 44 px tall (the pager's Newer/Older, the clips page's Download and Review
+# with AI): reported, not failed. The ones this app sizes (Play, the back buttons, the label buttons) are not exempt.
+PAGER = ".hst-btn:not(.vo-play):not(.vc-ico):not(.vd-b)"# Phones (rule: at most 600 px wide or 500 px tall), portrait and landscape, as CSS px.
 PHONES = ((390, 844), (360, 740), (320, 640), (844, 390), (740, 360), (667, 375))
 SINCE = "2026-12-04T02:15:00+00:00"  # yesterday, 6:15 PM Pacific: a long date
 
@@ -2322,16 +2448,17 @@ def status_screens():
 
 
 def status_detections():
-    """Detections, newest first: with and without a saved clip, long screen names."""
+    """Detections, newest first, as listen.py records them: with and without a saved clip, long
+    screen names, two of them alike (the 64-letter one starts with the 27-letter one)."""
     out = []
-    for i, (screen, word, clip) in enumerate(((NAME_64_UNBROKEN, "hey_juniper", True),
-                                               ("192.168.1.99", "hey_jarvis", True),
-                                               (NAME_64, "hey_juniper", False),
-                                               (NAME_27, "hey_jarvis", True))):
+    for i, (screen, ip, word, clip) in enumerate(((NAME_64_UNBROKEN, "192.168.10.196", "hey_juniper", True),
+                                                   ("192.168.1.99", "192.168.1.99", "hey_jarvis", True),
+                                                   (NAME_64, "192.168.10.195", "hey_juniper", False),
+                                                   (NAME_27, "192.168.10.197", "hey_jarvis", True))):
         name = f"{i + 1}.wav" if clip else None
         if name:
             clips.save_clip(name, silence(0.1))
-        out.append({"id": str(i + 1), "at": f"2026-12-0{4 + i % 2}T0{i}:20:28+00:00", "screen": screen,
+        out.append({"id": str(i + 1), "at": f"2026-12-0{4 + i % 2}T0{i}:20:28+00:00", "screen": screen, "ip": ip,
                     "word": word, "score": 0.5 + i / 10, "clip": name})
     return out
 
@@ -2376,6 +2503,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         for d in reversed(status_detections()):
             clips.record(d)
         self.wait = WebDriverWait(self.driver, 15)
+        self.pager = set()  # the pager's 44 px .hst-btn sizes seen (the shared style; reported apart)
         self.in_the_hub()
         self.sign_in()
 
@@ -2402,7 +2530,8 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                    "the Status page's two tables")
 
     def fits(self, where, phone, tables=2, rows=7, plays=3):
-        got = self.js(PAGE_FITS, 48)  # every control, every size: the 1920 view is the wall's touch screen
+        got = self.js(PAGE_FITS, 48, PAGER)  # every control, every size: the 1920 view is the wall's touch screen
+        self.pager.update(got["touch"]["exempt"])
         problems = []
         if not got["runtime"]:
             problems.append(f"{where}: not the runtime's layout")
@@ -2414,10 +2543,16 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
                             f"{got['page']} px), e.g. {got['out']}")
         if got["ns"]:
             problems.append(f"{where}: {got['ns']} words split over lines, e.g. {got['split']}")
-        if got["small"]:
-            problems.append(f"{where}: controls under 48 px tall: {got['small']}")
+        if got["np"]:
+            problems.append(f"{where}: {got['np']} pairs split over lines, e.g. {got['pairs']}")
+        if got["touch"]["n"]:
+            problems.append(f"{where}: {got['touch']['n']} controls under 48x48, e.g. {got['touch']['small']}")
         if phone and not got["cards"]:
             problems.append(f"{where}: still a table, not one card per row")
+        if phone and got["lines"]["moved"]:
+            problems.append(f"{where}: fields on different lines on different cards: {got['lines']['moved']}")
+        if phone and rows and not got["lines"]["fields"]:
+            problems.append(f"{where}: no card fields measured")
         return problems
 
     def test_the_tables_fit_their_cards_on_phones(self):
@@ -2451,7 +2586,8 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
 
     def seed_conversations(self):
-        """Twelve finished conversations, one per end reason, and one still going."""
+        """Twelve finished conversations, one per end reason, one still going and one from a screen
+        with a 64-letter name with no spaces."""
         from bdh_sdk.testing import FakeBroker
 
         from voice.plugin import spec
@@ -2464,6 +2600,7 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
         for i, code in enumerate(sorted(KNOWN), 1):
             record(self.recorder, f"c{i:02d}", summary={"end_reason": code, "seconds": 12.0 + i})
         record(self.recorder, "c13", finish=False)
+        record(self.recorder, "c14", screen=NAME_64_UNBROKEN)  # the longest name, no spaces to break at
 
     def open_conversations(self):
         self.driver.get(self.live_server_url + reverse("voice_conversations"))
@@ -2480,12 +2617,12 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             self.viewport(width, height)
             self.open_conversations()
             problems.extend(self.fits(f"Conversations, phone {width}x{height}", phone=True,
-                                      tables=1, rows=13, plays=0))
+                                      tables=1, rows=14, plays=0))
         for width, zoom in self.SIZES:
             self.desktop(width, zoom)
             self.open_conversations()
             problems.extend(self.fits(self.where("Conversations", width, zoom),
-                                      phone=round(width / zoom) <= 760, tables=1, rows=13, plays=0))
+                                      phone=round(width / zoom) <= 760, tables=1, rows=14, plays=0))
         # One conversation: its cards fit and its back button is a 48 px target, on a phone and on the wall.
         for width, height in ((390, 844), (844, 390), (1920, 1080)):
             if width == 1920:
@@ -2497,6 +2634,111 @@ class StatusPageBrowserTests(_DataDir, StaticLiveServerTestCase):
             problems.extend(self.fits(f"a conversation at {width}x{height}", phone=False, tables=0, rows=0, plays=0))
         if problems:
             self.fail("\n".join(problems[:12]) + f"\n({len(problems)} problems)")
+
+    def test_conversation_cards_read_right(self):
+        """The start time is a link in the accent colour, not underlined, and ends with "›" on a
+        phone card; "lobby · guest" stays on one line and a 64-letter name stops with "…" before
+        it; a conversation still going reads "in progress", with no comma before it."""
+        self.seed_conversations()
+        problems = []
+        for width, height in ((390, 844), (844, 390), (1920, 1080)):
+            phone = width < 1920
+            if phone:
+                self.viewport(width, height)
+            else:
+                self.desktop(width, height=height)
+            self.open_conversations()
+            where = f"Conversations at {width}x{height}"
+            got = self.js(CONVERSATION_CARDS)
+            if got["links"] != 14 or got["bad_links"]:
+                problems.append(f"{where}: start links {got['links']}, not accent colour and plain: {got['bad_links']}")
+            if got["arrows"] != (14 if phone else 0):
+                problems.append(f"{where}: {got['arrows']} start links end with › (want {14 if phone else 0})")
+            if got["screen_lines"]:
+                problems.append(f"{where}: screen and mode not on one line: {got['screen_lines']}")
+            if not got["long_cut"]:
+                problems.append(f"{where}: the 64-letter name isn't cut short with its whole name as the tooltip")
+            if got["going"] != "in progress" or got["comma"]:
+                problems.append(f"{where}: the conversation still going reads {got['going']!r} (comma before: {got['comma']})")
+            if phone and got["finished_comma"] != 13:
+                problems.append(f"{where}: {got['finished_comma']} finished cards put ', ' before the duration (want 13)")
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_detections_name_each_screen(self):
+        """Mercer Island: two detections read "UpstairsGuestBedroomDisplay…" and
+        "UpstairsGuestBedroomDisplay", different screens. Every detection and screen shows its IP
+        (after the name on the wall, under it on a phone), and a long name is cut at its column's
+        width, not at a fixed 220 px."""
+        problems = []
+        for width, height in ((390, 844), (1280, 800), (1920, 1080)):
+            if width == 390:
+                self.viewport(width, height)
+            else:
+                self.desktop(width, height=height)
+            self.open_status()
+            got = self.js(SCREEN_IDS)
+            where = f"Status at {width}x{height}"
+            if got["ips"] != ["192.168.10.195", "192.168.10.196", "192.168.10.196", "192.168.10.195",
+                              "192.168.10.197"]:
+                problems.append(f"{where}: IPs shown {got['ips']}")
+            if got["short"]:
+                problems.append(f"{where}: names cut short of their column: {got['short']}")
+            if got["under"] != (width == 390):
+                problems.append(f"{where}: IP under the name: {got['under']}")
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_every_control_is_a_48px_target(self):
+        """The wall screen is a touch screen: every link, button and player on Status, Clips and
+        Conversations (with the pager: over 50 conversations) is at least 48x48 at every size. The
+        hub's shared .hst-btn (pager Newer/Older, clips Download dataset and Review with AI) is 44 px tall:
+        those are reported apart, not failed."""
+        from bdh_sdk.testing import FakeBroker
+
+        from voice.plugin import spec
+        from voice.tests.test_conversations import record
+
+        broker = FakeBroker.for_plugin(spec, install=True)
+        broker.start()
+        self.addCleanup(broker.stop)
+        real_length_clips()
+        for i in range(views.CONVERSATIONS_PAGE + 5):
+            record(self.recorder, f"p{i:03d}")
+        pages = [("Status", reverse("voice_status")), ("Clips", reverse("voice_dataset")),
+                 ("Conversations", reverse("voice_conversations")),
+                 ("Conversations page 2", reverse("voice_conversations") + "?page=2"),
+                 ("a conversation", reverse("voice_conversation", args=["p000"]))]
+        problems, pager = [], set()
+        for width, height in ((390, 844), (844, 390), (1280, 800), (1920, 1080)):
+            if width in (390, 844):
+                self.viewport(width, height)
+            else:
+                self.desktop(width, height=height)
+            for name, url in pages:
+                self.driver.get(self.live_server_url + url)
+                self.loaded()
+                got = self.js(TOUCH + "return touch(arguments[0], arguments[1]);", 48, PAGER)
+                pager.update(got["exempt"])
+                if got["n"]:
+                    problems.append(f"{name} at {width}x{height}: {got['n']} controls under 48x48, e.g. {got['small']}")
+        # The check catches the class: a link 40 px tall and a button 40 px wide (that the old, height-only
+        # check let through) are both reported.
+        self.driver.get(self.live_server_url + reverse("voice_status"))
+        self.loaded()
+        probe = self.js(
+            "var m = document.querySelector('.hst-main');"
+            " m.insertAdjacentHTML('beforeend', '<a href=\"#\" id=\"t-low\" style=\"display:inline-block;width:120px;height:40px\">low</a>'"
+            " + '<button id=\"t-thin\" style=\"width:40px;height:120px;min-width:0;min-height:0;padding:0\">thin</button>');"
+            " " + TOUCH + "return touch(48, arguments[0]);", PAGER)
+        caught = " ".join(probe["small"])
+        if "low" not in caught or "thin" not in caught:
+            problems.append(f"the check missed a 120x40 link or a 40x120 button: {probe['small']}")
+        if not any("Newer" in p for p in pager) or not any("Older" in p for p in pager):
+            problems.append(f"the pager wasn't measured: {sorted(pager)}")
+        print(f"\npager (the hub's .hst-btn, not failed): {sorted(pager)}")
+        if problems:
+            self.fail("\n".join(problems))
 
     def test_screenshots(self):
         """For bdh-ux (#31, #36): Status, clips and Conversations (list and one conversation) at

@@ -18,27 +18,42 @@
     /* A touch target at every size: the 1920 view is the wall's touch screen. */
     .vo-play { min-height: 48px; min-width: 96px; padding: 0 16px; font-size: 14px; white-space: nowrap; }
     .vo-tbl small { color: var(--mut); }
-    /* A display's name never widens the table: cut short with "…", the whole name in its tooltip. */
-    .vo-nm { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-    .vo-tbl td.vo-mic, .vo-tbl td.vo-kiosk { white-space: nowrap; }
+    .vo-nw { white-space: nowrap; }
+    /* A screen: its name, cut short with "…" at the column's width (the whole name in its tooltip),
+       then its IP in dim text, so two screens with the same long name still tell apart. The cell's
+       max-width: 0 holds the column to its share of the table whatever the name. */
+    .vo-tbl td.vo-scr, .vo-tbl td.vo-where { max-width: 0; width: 34%; }
+    .vo-id { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+    .vo-nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vo-ip { flex: 0 0 auto; white-space: nowrap; font-weight: 400; }
+    .vo-tbl td.vo-mic, .vo-tbl td.vo-app { white-space: nowrap; }
     #vo-status { color: var(--mut); font-size: 14px; }
     /* Phones and narrow windows (as the hub's settings, from 760 px) and landscape phones (500 px tall): one card per screen and per
-       detection, nothing behind sideways scrolling (Play stays in reach). */
+       detection, nothing behind sideways scrolling (Play stays in reach). Each card has fixed lines, the same on every card:
+       a long value wraps inside its own line and never pulls the next field up.
+         screen:    name / IP / App + Connected since / Mic level / Peak score
+         detection: time + Play / name / IP / word + score */
     @media (max-width: 760px), (max-height: 500px) {
         .vo-tbl, .vo-tbl tbody { display: block; }
         .vo-tbl thead { display: none; }
-        .vo-tbl tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+        .vo-tbl tr { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); align-items: start; gap: 6px 16px;
+                     padding: 12px 14px; border-bottom: 1px solid var(--line); }
         .vo-tbl tr:last-child { border-bottom: 0; }
-        .vo-tbl td, .vo-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: 100%; }
+        .vo-tbl td, .vo-tbl td.num { display: block; padding: 0; border: 0; text-align: left; min-width: 0; max-width: none; width: auto; }
         .vo-tbl td[data-l]::before { content: attr(data-l) ":\00a0"; color: var(--mut); }
-        .vo-tbl td.vo-scr { flex: 1 1 100%; font-weight: 600; }
-        .vo-tbl td.vo-scr small { font-weight: 400; }
-        .vo-nm { max-width: 100%; }
-        .vo-tbl td.vo-at { order: 1; flex: 1 1 calc(100% - 128px); font-weight: 600; }
-        .vo-tbl td.vo-clip { order: 2; flex: 0 0 auto; margin-left: auto; }
-        .vo-tbl td.vo-where { order: 3; }
-        .vo-tbl td.vo-word { order: 4; }
-        .vo-tbl td.vo-score { order: 5; }
+        .vo-tbl td.vo-scr, .vo-tbl td.vo-where { max-width: none; width: auto; }
+        .vo-id { display: block; }
+        .vo-nm, .vo-ip { display: block; }
+        .vo-scrs td.vo-scr { grid-column: 1 / -1; font-weight: 600; }
+        .vo-scrs td.vo-app { grid-column: 1; }
+        .vo-scrs td.vo-since { grid-column: 2; }
+        .vo-scrs td.vo-mic, .vo-scrs td.vo-peak { grid-column: 1 / -1; }
+        .vo-dets tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+        .vo-dets td.vo-at { grid-column: 1; grid-row: 1; font-weight: 600; }
+        .vo-dets td.vo-clip { grid-column: 2; grid-row: 1; }
+        .vo-dets td.vo-where { grid-column: 1 / -1; grid-row: 2; }
+        .vo-dets td.vo-word { grid-column: 1; grid-row: 3; }
+        .vo-dets td.vo-score { grid-column: 2; grid-row: 3; }
     }
 </style>
 
@@ -71,8 +86,16 @@
         });
     }
 
-    // A display's name, cut short with "…" if long, the whole name in its tooltip.
-    function name(s) { return '<span class="vo-nm" title="' + esc(s) + '">' + esc(s) + '</span>'; }
+    // A screen: its name, cut short with "…" if long (the whole name in its tooltip), then its IP.
+    function who(display, ip) {
+        return '<div class="vo-id"><span class="vo-nm" title="' + esc(display) + '">' + esc(display) + '</span>' +
+            (ip && ip !== display ? '<small class="vo-ip">' + esc(ip) + '</small>' : '') + '</div>';
+    }
+
+    // Text that may wrap only at its ", ": "Dec 3, 6:15:00 PM" breaks between the date and the time, never inside them.
+    function pieces(s) {
+        return String(s || '').split(', ').map(function (p) { return '<span class="vo-nw">' + esc(p) + '</span>'; }).join(', ');
+    }
 
     function summary(d) {
         var el = document.getElementById('vo-summary');
@@ -85,8 +108,9 @@
             el.innerHTML = '<span class="vo-off">Listening is off.</span> Turn on “Listen for the wake word” in the app’s settings.';
             return;
         }
-        el.textContent = 'Listening for “' + d.word_label + '” at ' + Math.round(d.threshold * 100) +
-            '%. Clips are ' + (d.save_clips ? 'saved' : 'not saved') + '. ' + d.tz_note;
+        // The wake word and the time zone are one word each: "Hey Juniper" and "PST (UTC-8)" never break.
+        el.innerHTML = 'Listening for “<span class="vo-nw">' + esc(d.word_label) + '</span>” at ' + Math.round(d.threshold * 100) +
+            '%. Clips are ' + (d.save_clips ? 'saved' : 'not saved') + '. <span class="vo-nw">' + esc(d.tz_note) + '</span>';
     }
 
     function screens(d) {
@@ -95,14 +119,14 @@
         var rows = d.screens.map(function (s) {
             var pct = Math.max(0, Math.min(100, (s.level + 80) / 80 * 100));
             var hot = s.peak >= d.threshold ? ' class="num vo-peak vo-hot"' : ' class="num vo-peak"';
-            return '<tr><td class="vo-scr">' + name(s.display) + (s.display !== s.ip ? ' <small>' + esc(s.ip) + '</small>' : '') +
-                '</td><td class="vo-kiosk" data-l="Kiosk">' + esc(s.version || '—') +
-                '</td><td class="vo-since" data-l="Connected since">' + esc(s.since_local) +
+            return '<tr><td class="vo-scr">' + who(s.display, s.ip) +
+                '</td><td class="vo-app" data-l="App">' + esc(s.version || '—') +
+                '</td><td class="vo-since" data-l="Connected since">' + pieces(s.since_local) +
                 '</td><td class="num vo-mic" data-l="Mic level"><span class="vo-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span>' +
-                s.level.toFixed(0) + '&nbsp;dBFS</td><td' + hot + ' data-l="Peak score (10 s)">' + s.peak.toFixed(2) + '</td></tr>';
+                s.level.toFixed(0) + '&nbsp;dBFS</td><td' + hot + ' data-l="Peak score (10&nbsp;s)">' + s.peak.toFixed(2) + '</td></tr>';
         });
-        el.innerHTML = '<table class="vo-tbl"><thead><tr><th>Screen</th><th>Kiosk</th><th>Connected since</th>' +
-            '<th class="num">Mic level</th><th class="num">Peak score (10 s)</th></tr></thead><tbody>' +
+        el.innerHTML = '<table class="vo-tbl vo-scrs"><thead><tr><th>Screen</th><th>App</th><th>Connected since</th>' +
+            '<th class="num">Mic level</th><th class="num">Peak score (10&nbsp;s)</th></tr></thead><tbody>' +
             rows.join('') + '</tbody></table>';
     }
 
@@ -114,11 +138,11 @@
                 ? '<button type="button" class="hst-btn ghost vo-play" data-clip="' + esc(x.clip) + '">' +
                   (playing === x.clip ? '■ Stop' : '▶ Play') + '</button>'
                 : '<small style="color:var(--mut)">—</small>';
-            return '<tr><td class="vo-at">' + esc(x.at_local) + '</td><td class="vo-where">' + name(x.screen) +
+            return '<tr><td class="vo-at">' + pieces(x.at_local) + '</td><td class="vo-where">' + who(x.screen, x.ip) +
                 '</td><td class="vo-word">' + esc(x.label) + '</td><td class="num vo-score" data-l="Score">' +
                 Number(x.score).toFixed(2) + '</td><td class="num vo-clip">' + play + '</td></tr>';
         });
-        el.innerHTML = '<table class="vo-tbl"><thead><tr><th>Time</th><th>Screen</th><th>Word</th>' +
+        el.innerHTML = '<table class="vo-tbl vo-dets"><thead><tr><th>Time</th><th>Screen</th><th>Word</th>' +
             '<th class="num">Score</th><th class="num">Clip</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
     }
 

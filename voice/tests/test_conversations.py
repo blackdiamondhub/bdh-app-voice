@@ -17,16 +17,16 @@ T0 = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
 
 
 def record(rec, conversation_id, started=T0, stay="none", checkout="", turns=1, finish=True,
-           summary=None):
+           summary=None, screen="lobby"):
     """Write a conversation through the recorder as the assistant would."""
-    rec.started(conversation_id, {"screen": "lobby", "ip": "192.168.10.50", "sid": "s-" + conversation_id,
+    rec.started(conversation_id, {"screen": screen, "ip": "192.168.10.50", "sid": "s-" + conversation_id,
                                   "mode": "guest", "model": "m", "stay": stay, "stay_key": "k",
                                   "stay_checkout": checkout, "started_at": started.isoformat()})
     for seq in range(1, turns + 1):
         rec.turn(conversation_id, {"seq": seq, "at": (started + timedelta(seconds=seq)).isoformat(),
                                    "user": f"question {seq}", "assistant": f"answer {seq}",
                                    "tools": [{"name": "end_conversation", "args": {}, "ok": True}]},
-                 {"screen": "lobby", "ip": "192.168.10.50", "sid": "s-" + conversation_id,
+                 {"screen": screen, "ip": "192.168.10.50", "sid": "s-" + conversation_id,
                   "mode": "guest", "model": "m"})
     if finish:
         rec.finished(conversation_id, {"started_at": started.isoformat(),
@@ -238,7 +238,7 @@ class PageTests(_DataDir, TestCase):
         self.assertContains(page, reverse("voice_status"))  # back
         detail = self.client.get(reverse("voice_conversation", args=["c1"]))
         self.assertContains(detail, "question 2")
-        self.assertContains(detail, "end_conversation")
+        self.assertContains(detail, "Ended the conversation")  # the end_conversation call, in words
         self.assertContains(detail, reverse("voice_conversations"))  # back
         self.assertEqual(self.client.get(reverse("voice_conversation", args=["nope"])).status_code, 404)
 
