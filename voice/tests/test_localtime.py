@@ -159,6 +159,17 @@ class FallbackTests(_Zone):
         self.assertIn("(UTC) is Thursday, December 24, 2026, 8:05 PM", told(text))
         self.assertTrue(any("using UTC" in line for line in logs.output), logs.output)
 
+    def test_a_failing_default_is_logged_once_per_cause(self):
+        """Each failure carries its own message; logging it per message logged every wake."""
+        hub_zone(self, None)
+        errors = [ValueError(f"bad TIME_ZONE {n}") for n in range(3)]
+        with patch("django.utils.timezone.get_default_timezone", side_effect=errors), \
+                self.assertLogs("voice.localtime", "INFO") as logs:
+            for _ in errors:
+                localtime.hub_tz()
+        failed = [line for line in logs.output if "no usable default" in line]
+        self.assertEqual(failed, ["WARNING:voice.localtime:no usable default time zone (ValueError)"])
+
 
 class PagesAgreeTests(_Zone):
     def test_pages_and_assistant_use_the_same_zone(self):

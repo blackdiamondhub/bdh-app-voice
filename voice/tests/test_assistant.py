@@ -19,7 +19,7 @@ from bdh_sdk.tools import Tool, ToolError
 from django.test import SimpleTestCase
 from websockets.asyncio.server import serve
 
-from voice import assistant, config, conversations, dataset, listen
+from voice import assistant, config, conversations, dataset, listen, sitefacts
 from voice.audio import Resampler
 from voice.detector import CHUNK, SAMPLE_RATE, read_wav
 from voice.plugin import spec
@@ -211,6 +211,8 @@ class _Assistant(_DataDir):
         self.broker.secrets[("voice", "api_key")] = KEY
         self.broker.add_tool(fireplace_tool(), lambda args: self.tool_fn(args))
         self.addCleanup(assistant._active.clear)
+        sitefacts.reset()
+        self.addCleanup(sitefacts.reset)
         assistant._memory.clear()
         self.addCleanup(assistant._memory.clear)
 
@@ -230,6 +232,38 @@ class _Assistant(_DataDir):
 
 
 class ConversationTests(_Assistant, SimpleTestCase):
+    def test_a_slow_location_never_holds_up_the_conversation(self):
+        """The hub's Location is a broker call that can take over 30 s on retries: the
+        assistant reached max_seconds before its session started. Now it waits at most
+        LOOKUP_SECONDS, then talks with the installed zone and no place."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        reads = []
+
+        def slow_setting(*args, **kwargs):
+            reads.append(time.monotonic())
+            release.wait(30)
+            return None
+
+        async def go():
+            async with FakeRealtime() as rt:
+                self.use(rt, max_seconds=10)
+                async with Kiosk() as kiosk:
+                    kiosk.push(tone(1.0))
+                    end = await kiosk.wait_for("conversation_end")
+                    return rt, end
+
+        with self.settings(TIME_ZONE="America/Los_Angeles"), \
+                patch("bdh_sdk.location.app_setting", side_effect=slow_setting), \
+                patch.object(sitefacts, "LOOKUP_SECONDS", 0.5), \
+                self.assertLogs("voice.sitefacts", "WARNING") as logs:
+            rt, end = asyncio.run(go())
+        self.assertEqual(end["reason"], "idle")
+        session = rt.events("session.update")[0]["session"]
+        self.assertRegex(session["instructions"], r"\((PST \(UTC-8\)|PDT \(UTC-7\))\) is")
+        self.assertEqual(len(reads), 1, "one read of the Location")
+        self.assertTrue(any("took over 0.5 s" in line for line in logs.output), logs.output)
+
     def test_full_conversation(self):
         long_reply = np.full(48000 * 2, 1000, dtype="<i2").tobytes()[:96000]  # 2 s
 
@@ -268,17 +302,12 @@ class ConversationTests(_Assistant, SimpleTestCase):
 
         threads = []
 
-        def hub_tz():
+        def lookup():
             threads.append(threading.current_thread())
-            return ZoneInfo("Asia/Kolkata")
-
-        def place():
-            threads.append(threading.current_thread())
-            return "Testhaus in Springfield"
+            return ZoneInfo("Asia/Kolkata"), "Testhaus in Springfield"
 
         with self.assertLogs("voice.assistant", "INFO") as logs, \
-                patch.object(assistant.localtime, "hub_tz", side_effect=hub_tz), \
-                patch.object(assistant.sitefacts, "place", side_effect=place):
+                patch.object(assistant.sitefacts, "lookup", side_effect=lookup):
             rt, kiosk = asyncio.run(go())
         # Both sides of the conversation are in the log, so a reply can be checked later.
         self.assertIn("INFO:voice.assistant:screen 192.168.10.50: user: Turn on the fireplace",
@@ -292,9 +321,9 @@ class ConversationTests(_Assistant, SimpleTestCase):
         session = rt.events("session.update")[0]["session"]
         self.assertEqual(session["type"], "realtime")
         self.assertIn("on a wall screen at Testhaus in Springfield.", session["instructions"])
-        # The time and place are the hub's, each looked up once off the event loop (the broker).
+        # The time and place are the hub's, from one lookup off the event loop (the broker).
         self.assertIn("The current local time here (IST (UTC+5:30)) is", session["instructions"])
-        self.assertEqual(len(threads), 2)
+        self.assertEqual(len(threads), 1)
         self.assertNotIn(threading.main_thread(), threads)
         self.assertEqual([t["name"] for t in session["tools"]], ["end_conversation", "turn_off_assistant", "fireplace_on"])
         self.assertEqual(session["tools"][2]["parameters"]["required"], ["level"])

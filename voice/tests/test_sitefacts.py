@@ -5,6 +5,8 @@ every site, Mercer Island included. ``SourceScanTests`` fails on any site name o
 in the app's code, templates or static files.
 """
 import re
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,6 +142,72 @@ class FallbackTests(_Site):
         self.assertTrue(got.startswith("The Cabin x"))
         self.assertLessEqual(len(got), sitefacts.MAX_PART)
         self.assertNotIn("\n", got)
+
+
+class LookupTests(_Site):
+    """One bounded read of the Location gives a conversation its zone and its place."""
+
+    def slow_hub(self, brand, where):
+        """The broker answers only after ``release`` is set; ``reads`` counts the calls."""
+        self.release, self.reads = threading.Event(), []
+        self.addCleanup(self.release.set)
+
+        def slow(app, key, default=None):
+            self.reads.append(key)
+            self.release.wait(10)
+            return where
+
+        for p in (patch("bdh_sdk.location.app_setting", side_effect=slow),
+                  patch("bdh_sdk.location._legacy", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        s = self.settings(HUB_BRAND=brand, TIME_ZONE="America/Los_Angeles")
+        s.enable()
+        self.addCleanup(s.disable)
+
+    def test_one_read_gives_zone_and_place(self):
+        self.hub(*SUN_PEAKS)
+        reads = []
+        real = sitefacts.localtime.read_location
+        with patch.object(sitefacts.localtime, "read_location",
+                          side_effect=lambda: reads.append(1) or real()):
+            tz, where = sitefacts.lookup()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(str(tz), SUN_PEAKS[1]["timezone"])
+        self.assertEqual(where, "Black Diamond Lodge in Sun Peaks, British Columbia, Canada")
+
+    def test_a_slow_read_is_bounded_and_falls_back(self):
+        self.slow_hub(SUN_PEAKS[0], SUN_PEAKS[1])
+        started = time.monotonic()
+        with self.assertLogs("voice.sitefacts", "WARNING") as logs:
+            tz, where = sitefacts.lookup(0.3)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(str(tz), "America/Los_Angeles")  # the zone the hub gave at install
+        self.assertEqual(where, "Black Diamond Lodge")
+        self.assertIn("took over 0.3 s", logs.output[0])
+
+    def test_wakes_during_a_slow_read_share_it(self):
+        self.slow_hub(SUN_PEAKS[0], SUN_PEAKS[1])
+        with self.assertLogs("voice.sitefacts", "WARNING") as logs:
+            sitefacts.lookup(0.2)
+            sitefacts.lookup(0.2)
+        self.assertEqual(self.reads, ["location"], "one read in flight, not one per wake")
+        self.assertEqual(len([line for line in logs.output if "took over" in line]), 1, logs.output)
+        # The read lands after the wakes gave up; it is kept for the next one.
+        self.release.set()
+        sitefacts._pending.result(5)
+        self.assertEqual(str(sitefacts.localtime.zone_of(sitefacts._last)), SUN_PEAKS[1]["timezone"])
+
+    def test_a_failed_read_uses_the_last_good_one(self):
+        self.hub(*MERCER_ISLAND)
+        self.assertEqual(str(sitefacts.lookup()[0]), MERCER_ISLAND[1]["timezone"])
+        sitefacts._said.clear()
+        sitefacts.localtime.reset()
+        with patch("bdh_sdk.location.app_setting", side_effect=RuntimeError("broker down")), \
+                self.assertLogs("voice.localtime", "WARNING"):
+            tz, where = sitefacts.lookup()
+        self.assertEqual(str(tz), MERCER_ISLAND[1]["timezone"])
+        self.assertEqual(where, "Slivinski Hub in Mercer Island, Washington, United States")
 
 
 class SourceScanTests(SimpleTestCase):

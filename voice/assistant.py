@@ -596,8 +596,9 @@ class Conversation:
         self.private = records.private(self.stay.get("stay"))
 
     async def _load_site(self):
-        # Both ask the broker (blocking) and never raise.
-        self.tz, self.place = await asyncio.to_thread(lambda: (localtime.hub_tz(), sitefacts.place()))
+        # One read of the hub's Location (a broker call), off the loop and bounded: a slow hub
+        # never holds up the conversation. Never raises.
+        self.tz, self.place = await asyncio.to_thread(sitefacts.lookup)
 
     async def _converse(self):
         await asyncio.gather(self._open_tools(), self._check_stay(), self._load_site())

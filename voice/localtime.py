@@ -26,38 +26,51 @@ def _site_default():
         from django.utils import timezone as dj_timezone
 
         return dj_timezone.get_default_timezone()
-    except Exception as exc:
-        _once(logging.WARNING, "no usable default time zone (%s)", exc)
+    except Exception as exc:  # logged by its kind, not the exception itself: once, no traceback kept
+        _once(logging.WARNING, "no usable default time zone (%s)", type(exc).__name__)
         return None
 
 
-def hub_tz():
-    """The hub's time zone as a ``tzinfo``; never raises.
+UNREAD = object()  # the hub's Location couldn't be read (as opposed to None: not set)
 
-    The SDK answers ``datetime.timezone.utc`` when the hub has no (known) zone; a hub
-    explicitly set to UTC gives ``ZoneInfo("UTC")``, which is kept.
-    """
-    name = ""
+
+def read_location():
+    """One read of the hub's Settings → Location (a broker call, so blocking): a
+    ``bdh_sdk.location.Location``, None when it isn't set, or :data:`UNREAD`; never raises."""
     try:
-        from bdh_sdk.location import location, tzinfo
+        from bdh_sdk.location import location
 
-        where = location()
-        name = where.timezone if where else ""
-        tz = tzinfo()
+        return location()
     except Exception as exc:
         _once(logging.WARNING, "can't read the hub's time zone (%s); using the default", type(exc).__name__)
-        tz = None
-    if tz is not None and tz is not timezone.utc:
-        return tz
+        return UNREAD
+
+
+def zone_of(where):
+    """The time zone of one :func:`read_location` answer, else the installed zone, else UTC.
+
+    A hub explicitly set to UTC gives ``ZoneInfo("UTC")``, which is kept. Never raises.
+    """
+    name = "" if where is UNREAD or where is None else (where.timezone or "")
     if name:
-        _once(logging.WARNING, "the hub's time zone %r isn't known here; using the default", name)
-    elif tz is timezone.utc:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(name)
+        except Exception:
+            _once(logging.WARNING, "the hub's time zone %r isn't known here; using the default", name)
+    elif where is not UNREAD:
         _once(logging.INFO, "the hub has no time zone set; using the default")
     tz = _site_default()
     if tz is None:
         _once(logging.WARNING, "no time zone at all; using UTC")
         return timezone.utc
     return tz
+
+
+def hub_tz():
+    """The hub's time zone as a ``tzinfo`` (one read of its Location); never raises."""
+    return zone_of(read_location())
 
 
 def offset(when):
