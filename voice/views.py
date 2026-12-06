@@ -347,6 +347,10 @@ def dataset_page(request):
         near = items[i + 1] if i + 1 < len(items) else (items[i - 1] if i else None)
         row["next_id"] = near["id"] if near else ""
     counts = dataset.counts()
+    key_set = bool(config.speech_key())
+    ai_result = AI_RESULTS.get(request.GET.get("ai", ""))
+    if ai_result and ai_result[0] == ai_review.NO_KEY and not key_set:
+        ai_result = None  # the card says it already, in the same words
     return render(request, "voice/settings_dataset.html", {
         "active": "voice", "items": items, "label": label, "filters": FILTERS,
         "chips": [(key, name, counts.get(key or "all", 0)) for key, name in FILTERS],
@@ -363,8 +367,8 @@ def dataset_page(request):
         "cfg": cfg, "tz_note": tz_note(tz),
         "word_label": WAKE_WORDS.get(cfg.word, ("", ai_review.WAKE_PHRASE))[1],
         "pct": {"collect": round(cfg.collect_threshold * 100), "wake": round(cfg.threshold * 100)},
-        "ai": ai_review.status(), "ai_result": AI_RESULTS.get(request.GET.get("ai", "")),
-        "speech_key_set": bool(config.speech_key()),
+        "ai": ai_review.status(), "ai_result": ai_result,
+        "speech_key_set": key_set, "no_key_text": ai_review.NO_KEY,
         "undo_seconds": dataset.UNDO_SECONDS,
     })
 
@@ -560,10 +564,10 @@ def dataset_zip(request):
     return response
 
 
-AI_RESULTS = {
-    "running": "A review is already running.",
-    "nothing": "Every clip is labelled or already reviewed.",
-    "no_key": "Set the Azure Speech key in the Voice settings first.",
+AI_RESULTS = {  # (words, red?)
+    "running": ("A review is already running.", False),
+    "nothing": ("Every clip is labelled or already reviewed.", False),
+    "no_key": (ai_review.NO_KEY, True),
 }
 
 
@@ -579,7 +583,10 @@ def dataset_ai_review(request):
 
 @require_GET
 def dataset_ai_review_json(request):
-    _admin_only(request)
+    """The review's progress for the page's poll: plain words and codes only (no exception
+    text). A 403 (``signed_out``) tells the page to stop polling."""
+    if not is_admin(request):
+        return _deny(request)
     return JsonResponse(ai_review.status())
 
 

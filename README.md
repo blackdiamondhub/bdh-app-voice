@@ -390,7 +390,19 @@ badge. An admin's label is never overwritten; a label an admin sets is
 `label_source = human`, and clearing an AI label moves the clip to Needs you.
 Failures (network, rate limits, a wrong key) leave the clip unlabelled with
 `ai_decision = error`, and it is retried on the next run; three failed clips
-in a row stop the run. AI-labelled clips show an **AI** badge with what Speech
+in a row stop the run. Each failure is recorded as a kind (`ai_error_kind`:
+`key`, `refused`, `busy`, `unreachable`, `timeout`, `service`, `unexpected`),
+and the AI card says what happened and what to do in plain words built from
+the kind; the raw detail goes to the app log (and `ai_error`), never to the
+page or the progress JSON. A 403 (Speech says `Forbidden`, which is also what
+F0 sends when the month's free hours run out) is `refused`. A clip whose audio
+is gone or isn't a readable WAV is skipped (`ai_decision = no_audio`,
+`clip_gone` or `clip_damaged`): it is not retried on every run and doesn't
+count towards the three in a row, but is reviewed again once its audio is back
+(the file exists again, or was written after the review). The card's message
+stays across the 3 s progress poll and after the run, until the next run
+starts or an admin presses **Hide message** (remembered in the browser per run
+and message). AI-labelled clips show an **AI** badge with what Speech
 heard, and **Labelled by AI** filters them. Needs-you clips go to
 `unlabelled/` in the download until an admin labels them.
 

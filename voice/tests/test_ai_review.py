@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -701,7 +702,7 @@ class RegionTests(SimpleTestCase):
                 self.assertEqual(config._region(), want, value)
 
 
-class ReviewTests(_Fast, _DataDir, SimpleTestCase):
+class _Clips(_Fast, _DataDir):
     def setUp(self):
         super().setUp()
         self.cfg = config.Config(speech_region="westus3")
@@ -718,6 +719,9 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
     def row(self, clip_id=CLIP):
         r = dataset.get(clip_id)
         return r["label"], r["label_source"], r["ai_decision"], r["ai_reason"]
+
+
+class ReviewTests(_Clips, SimpleTestCase):
 
     def test_the_clips_b12_failed_are_reviewed(self):
         """c5dec8ce, bf2bded2, 9087b304, fbd71586: "no speech" with other guesses was an error in b12.
@@ -864,15 +868,18 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(tally, {"done": 3, "applied": 2, "needs_review": 0, "errors": 1})
         self.assertEqual([self.row(i)[0::2] for i in ids], [(None, "error"), ("true", "applied"),
                                                              ("false", "applied")])
-        self.assertIn("unreadable", dataset.get(ids[0])["ai_error"])
-        self.assertNotIn("stopped", ai_review.status()["last_error"])  # one error, shown, but the run went on
+        self.assertIn("unreadable", dataset.get(ids[0])["ai_error"])  # the detail, for support
+        self.assertEqual(dataset.get(ids[0])["ai_error_kind"], ai_review.UNEXPECTED)
+        status = ai_review.status()  # one error, shown, but the run went on
+        self.assertEqual((status["stop_kind"], status["kinds"]), (None, {ai_review.UNEXPECTED: 1}))
+        self.assertEqual(status["message"]["error"]["heading"], "1 clip not checked: Azure Speech's answer couldn't be read.")
 
     def test_malformed_results_still_stop_a_run_after_errors_in_a_row(self):
         ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(5)]
         speech = FakeSpeech(*[Raw((phrase_msg("not json"), TURN_END))] * 20)
         tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
         self.assertEqual((tally["errors"], tally["done"]), (ai_review.MAX_ERRORS_IN_A_ROW, ai_review.MAX_ERRORS_IN_A_ROW))
-        self.assertIn("stopped", ai_review.status()["last_error"])
+        self.assertEqual(ai_review.status()["stop_kind"], ai_review.UNEXPECTED)
 
     def test_only_failed_calls_are_repeated(self):
         self.clip(CLIP)
@@ -909,28 +916,33 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         speech = FakeSpeech(http_error(429, 600), "Hey Juniper", "Hey Juniper")
         tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
         self.assertEqual((len(speech.calls), self.clock.sleeps), (1, []))  # no 10-minute sleep
-        self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+        self.assertEqual((tally["done"], tally["errors"]), (1, 0))  # paused on it, not "not checked"
         status = ai_review.status()
         self.assertFalse(status["running"])
-        self.assertIn("asked to wait 600 s", status["last_error"])
+        self.assertEqual((status["paused"], status["wait_seconds"], status["not_checked"]), (True, 600, 0))
+        self.assertEqual(status["message"], {"notes": [
+            "Paused: Azure Speech asked the hub to wait about 10 minutes. Press Review with AI again after that."],
+            "error": None, "skipped": [], "key": None})
         self.assertEqual(status["pending"], 3)  # all three wait for the next run, none labelled
         self.assertEqual([self.row(i)[0] for i in ids], [None, None, None])
 
     def test_a_rate_limit_on_the_last_try_stops_the_run(self):
         """Told to wait on its last allowed try, a clip stops the run: the next clip is not sent."""
         ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
-        for header, shown in (("600", "asked to wait 600 s"), ("Fri, 01 Jan 2100 00:00:00 GMT", "asked to wait"),
-                              ("garbage", "asked to wait;"), (["30", "30"], "asked to wait;")):
+        later = "Paused: Azure Speech asked the hub to wait. Press Review with AI again later."
+        for header, shown in (("600", "Paused: Azure Speech asked the hub to wait about 10 minutes. Press Review "
+                                      "with AI again after that."),
+                              ("Fri, 01 Jan 2100 00:00:00 GMT", later), ("garbage", later), (["30", "30"], later)):
             with self.subTest(header):
                 speech = FakeSpeech(OSError("reset"), OSError("reset"), http_error(429, header), "Hey Juniper")
                 tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
                 self.assertEqual(len(speech.calls), 3)  # the second clip never went to Azure
                 self.assertEqual(self.clock.sleeps[-2:], list(ai_review.RETRY_WAITS))
-                self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+                self.assertEqual((tally["done"], tally["errors"]), (1, 0))
                 status = ai_review.status()
                 self.assertFalse(status["running"])
-                self.assertIn(shown, status["last_error"])
-                self.assertIn("press Review with AI again later", status["last_error"])
+                self.assertEqual(status["message"]["notes"], [shown])
+                self.assertIsNone(status["message"]["error"])
                 self.assertEqual([self.row(i)[0] for i in ids], [None, None])
 
     def test_a_repeated_retry_after_stops_the_run_without_a_crash(self):
@@ -939,14 +951,15 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         speech = FakeSpeech(http_error(429, ["30", "600"]), "Hey Juniper")
         tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
         self.assertEqual((len(speech.calls), self.clock.sleeps), (1, []))
-        self.assertEqual((tally["done"], tally["errors"]), (1, 1))
+        self.assertEqual((tally["done"], tally["errors"]), (1, 0))
         r = dataset.get(ids[0])
-        self.assertEqual((r["label"], r["ai_decision"]), (None, "error"))
+        self.assertEqual((r["label"], r["ai_decision"], r["ai_error_kind"]), (None, "error", ai_review.BUSY))
         self.assertIn("asked to wait", r["ai_error"])
         self.assertEqual(set(ids) & set(dataset.to_review()), set(ids))  # both waiting for the next press
         status = ai_review.status()
         self.assertFalse(status["running"])
-        self.assertNotIn("Error", status["last_error"].split(":")[0])  # a reason, not a crash's type name
+        self.assertEqual(status["message"]["notes"],
+                         ["Paused: Azure Speech asked the hub to wait. Press Review with AI again later."])
 
     def test_a_short_retry_after_on_the_last_try_still_stops_the_run(self):
         ids = [self.clip(f"2026112{i}T000000-0000000{i}") for i in range(2)]
@@ -974,8 +987,9 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual((decision, len(speech.calls), self.clock.sleeps), (dataset.AI_ERROR, 2, [2.0]))
         self.assertIsNone(self.row()[0])
 
-    def test_a_clip_pruned_while_it_is_read_is_one_clips_error(self):
-        """The dataset writer can delete a clip between the checks and the read: the run goes on."""
+    def test_a_clip_pruned_while_it_is_read_is_skipped(self):
+        """The dataset writer can delete a clip between the checks and the read: it is skipped
+        (not an error) and the run goes on."""
         ids = [self.clip(f"2026112{i}T000000-0000000{i}", score=0.3) for i in range(2)]
         real = ai_review.read_wav
 
@@ -987,12 +1001,20 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         speech = FakeSpeech("Hey Juniper")
         with patch.object(ai_review, "read_wav", read_wav):
             tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
-        self.assertEqual(tally, {"done": 2, "applied": 1, "needs_review": 0, "errors": 1})
-        self.assertIn("couldn't be read", dataset.get(ids[0])["ai_error"])
+        self.assertEqual(tally, {"done": 2, "applied": 1, "needs_review": 0, "errors": 0})
+        r = dataset.get(ids[0])
+        self.assertEqual((r["ai_decision"], r["ai_error_kind"]), (dataset.AI_NO_AUDIO, ai_review.CLIP_GONE))
+        self.assertIn("couldn't be read", r["ai_error"])
         self.assertEqual(self.row(ids[1])[0], "true")
-        self.assertFalse(ai_review.status()["running"])
-        with patch.object(type(dataset.wav_path(ids[0])), "read_bytes", side_effect=PermissionError("denied")):
-            self.assertEqual(self.review("Hey Juniper", clip_id=ids[0])[0], dataset.AI_ERROR)
+        status = ai_review.status()
+        self.assertFalse(status["running"])
+        self.assertEqual(status["skipped"], {ai_review.CLIP_GONE: 1})
+        self.assertEqual(status["message"]["skipped"], ["1 clip skipped: its audio is no longer on the hub."])
+        other = self.clip("20261130T000000-0000000a")
+        with patch.object(type(dataset.wav_path(other)), "read_bytes", side_effect=PermissionError("denied")):
+            self.assertEqual(self.review("Hey Juniper", clip_id=other)[0], dataset.AI_NO_AUDIO)
+        self.assertEqual(dataset.get(other)["ai_error_kind"], ai_review.CLIP_DAMAGED)  # back once rewritten
+        self.assertNotIn(other, dataset.to_review())
 
     def test_every_call_failed(self):
         self.clip(CLIP)
@@ -1001,8 +1023,8 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(len(speech.calls), 1 + len(ai_review.RETRY_WAITS))
         r = dataset.get(CLIP)
         self.assertEqual((r["label"], r["ai_decision"], r["ai_version"]), (None, "error", None))
-        self.assertIn("HTTP 401", r["ai_error"])
-        self.assertIn("key", r["ai_error"])
+        self.assertEqual(r["ai_error_kind"], ai_review.KEY)
+        self.assertIn("HTTP 401", r["ai_error"])  # the detail, for support (never shown)
         self.assertNotIn("k3y", r["ai_error"])
         self.assertIn(CLIP, dataset.to_review())  # tried again on the next run
 
@@ -1010,10 +1032,12 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.clip(CLIP)
         dataset.wav_path(CLIP).unlink()
         decision, speech = self.review("Hey Juniper")
-        self.assertEqual((decision, len(speech.calls)), (dataset.AI_ERROR, 0))
+        self.assertEqual((decision, len(speech.calls)), (dataset.AI_NO_AUDIO, 0))
+        self.assertEqual(dataset.get(CLIP)["ai_error_kind"], ai_review.CLIP_GONE)
         self.clip(CLIP)
         dataset.wav_path(CLIP).write_bytes(b"RIFF nope")
-        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_ERROR)
+        self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+        self.assertEqual(dataset.get(CLIP)["ai_error_kind"], ai_review.CLIP_DAMAGED)
 
     def test_human_labels_are_never_touched(self):
         human = self.clip("20261120T000000-00000001", label="false")
@@ -1036,7 +1060,8 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
         self.assertEqual(len(speech.calls), ai_review.MAX_ERRORS_IN_A_ROW * (1 + len(ai_review.RETRY_WAITS)))
         status = ai_review.status()
         self.assertFalse(status["running"])
-        self.assertIn("stopped", status["last_error"])
+        self.assertEqual(status["stop_kind"], ai_review.UNREACHABLE)
+        self.assertEqual(status["message"]["error"]["heading"], "Stopped: couldn't reach Azure Speech (3 clips not checked).")
         self.assertEqual(status["pending"], 5)
 
     def test_start(self):
@@ -1050,6 +1075,270 @@ class ReviewTests(_Fast, _DataDir, SimpleTestCase):
             self.assertEqual(ai_review.start(self.cfg, "k", speech), "started")
         self.assertEqual(self.row(), ("true", "ai", "applied", None))
         self.assertEqual((ai_review.status()["applied"], ai_review.status()["pending"]), (1, 0))
+
+
+# A raw failure as Azure's SDKs and websockets word it: what the page must never show.
+DETAIL = ("ServiceRequestError: Cannot connect to host westus3.stt.speech.microsoft.com:443 "
+          "wss://westus3.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1 "
+          "ConnectionId: 4f1c2d9e8b7a4c3d9e8f7a6b5c4d3e2f")
+RAW_TEXT = [  # what raw text looks like (the design's scan)
+    r"https?://", r"wss?://", r"(?i)connection\s*id", r"\b[A-Z]\w*(Error|Exception)\b", r"\bHTTP \d{3}\b",
+    r"\b[0-9a-f]{32}\b", r"Traceback", r"(?i)errno", r"speech\.microsoft\.com", r"\bstt\b",
+]
+# A failure of each kind as one clip meets it (a call's failure is tried three times).
+FAILURES = {
+    ai_review.KEY: [http_error(401)] * 3,
+    ai_review.REFUSED: [http_error(403)] * 3,
+    ai_review.BUSY: [http_error(429)] * 3,
+    ai_review.UNREACHABLE: [OSError(DETAIL)] * 3,
+    ai_review.SERVICE: [http_error(503)] * 3,
+    ai_review.UNEXPECTED: [RuntimeError(DETAIL)] * 3,
+}
+
+
+def ids_for(n, tag="c"):
+    return [f"202611{20 + i // 10}T0000{i % 10}0-{tag}{i:07d}" for i in range(n)]
+
+
+class ErrorKindTests(_Clips, SimpleTestCase):
+    """Every failure gets a kind, and the words shown come from the kind only."""
+
+    def assertKind(self, scripts, kind, decision=dataset.AI_ERROR):
+        clip_id = self.clip(CLIP)
+        got, _ = self.review(*scripts)
+        r = dataset.get(clip_id)
+        self.assertEqual((got, r["ai_decision"], r["ai_error_kind"]), (decision, decision, kind))
+
+    def test_each_failure_has_its_kind(self):
+        import socket
+        import ssl
+        cases = [  # (a call's failure, the kind)
+            (http_error(401), ai_review.KEY),
+            (http_error(403), ai_review.REFUSED),  # F0 out of its monthly allowance (or a key the region refuses)
+            (http_error(404), ai_review.UNEXPECTED),
+            (http_error(429), ai_review.BUSY),
+            (http_error(500), ai_review.SERVICE), (http_error(503), ai_review.SERVICE),
+            (socket.gaierror(-2, "Name or service not known"), ai_review.UNREACHABLE),
+            (ConnectionRefusedError(111, "Connection refused"), ai_review.UNREACHABLE),
+            (ssl.SSLError(1, "CERTIFICATE_VERIFY_FAILED"), ai_review.UNREACHABLE),
+            (OSError(DETAIL), ai_review.UNREACHABLE),
+            (CLOSED, ai_review.UNREACHABLE),  # the socket dropped mid-call
+            (Raw((phrase_msg("not json"), TURN_END)), ai_review.UNEXPECTED),
+            (BARE_TURN, ai_review.UNEXPECTED),
+            (RuntimeError(DETAIL), ai_review.UNEXPECTED),
+            ({"RecognitionStatus": "Forbidden"}, ai_review.REFUSED),  # the SDK: F0 quota used up
+            ({"RecognitionStatus": "TooManyRequests"}, ai_review.BUSY),
+            ({"RecognitionStatus": "BadRequest"}, ai_review.UNEXPECTED),
+            ({"RecognitionStatus": "Error"}, ai_review.SERVICE),
+            ({"RecognitionStatus": 7}, ai_review.UNEXPECTED),
+        ]
+        for script, kind in cases:
+            with self.subTest(script=repr(script), kind=kind):
+                self.assertKind([script] * 3, kind)
+
+    def test_a_call_that_never_answers_is_a_timeout(self):
+        with patch.object(ai_review, "CALL_TIMEOUT", 0.2):
+            self.assertKind([HANG] * 3, ai_review.TIMEOUT)
+        with patch.object(ai_review, "CLIP_BUDGET", 0.0):  # no time left for even one call
+            self.assertKind(["Hey Juniper"], ai_review.TIMEOUT)
+
+    def test_a_clip_with_no_audio_is_skipped(self):
+        self.clip(CLIP)
+        dataset.wav_path(CLIP).unlink()
+        got, speech = self.review("Hey Juniper")
+        self.assertEqual((got, dataset.get(CLIP)["ai_error_kind"], speech.calls),
+                         (dataset.AI_NO_AUDIO, ai_review.CLIP_GONE, []))
+        self.clip(CLIP)
+        dataset.wav_path(CLIP).write_bytes(b"RIFF nope")
+        got, speech = self.review("Hey Juniper")
+        self.assertEqual((got, dataset.get(CLIP)["ai_error_kind"], speech.calls),
+                         (dataset.AI_NO_AUDIO, ai_review.CLIP_DAMAGED, []))
+        self.clip(CLIP)
+        with patch.object(ai_review, "read_wav", side_effect=FileNotFoundError(2, "gone", DETAIL)):
+            self.assertEqual(self.review("Hey Juniper")[0], dataset.AI_NO_AUDIO)
+        self.assertEqual(dataset.get(CLIP)["ai_error_kind"], ai_review.CLIP_GONE)
+
+    def test_a_crash_is_its_own_kind(self):
+        ids = [self.clip(i) for i in ids_for(2)]
+        with patch.object(dataset, "get", side_effect=RuntimeError(DETAIL)), self.assertLogs("voice.ai_review") as logs:
+            ai_review.run(ids, self.cfg, "k", FakeSpeech(), pause=0)
+        self.assertIn(DETAIL, "\n".join(logs.output))  # the detail is in the log
+        status = ai_review.status()
+        self.assertEqual((status["running"], status["stop_kind"]), (False, ai_review.CRASHED))
+        self.assertEqual(status["message"]["error"], {
+            "heading": "Stopped: something went wrong in the Voice app.", "lines": [],
+            "advice": "Press Review with AI to carry on."})
+
+    def test_the_message_for_one_kind_and_for_several(self):
+        run = {"started_at": "2026-12-05T01:00:00+00:00", "kinds": {ai_review.UNREACHABLE: 3},
+               "stop_kind": ai_review.UNREACHABLE}
+        self.assertEqual(ai_review.describe(run)["error"], {
+            "heading": "Stopped: couldn't reach Azure Speech (3 clips not checked).", "lines": [],
+            "advice": "Check the hub's internet connection and “Azure Speech region” in Settings → Voice, "
+                      "then press Review with AI again."})
+        run = {"kinds": {ai_review.KEY: 1}}
+        self.assertEqual(ai_review.describe(run)["error"]["heading"],
+                         "1 clip not checked: Azure Speech didn't accept the key.")
+        run = {"started_at": "s", "kinds": {ai_review.TIMEOUT: 4, ai_review.SERVICE: 2, ai_review.BUSY: 2,
+                                            ai_review.UNEXPECTED: 1, ai_review.KEY: 1},
+               "skipped": {ai_review.CLIP_GONE: 2, ai_review.CLIP_DAMAGED: 1}}
+        m = ai_review.describe(run)
+        self.assertEqual(m["error"], {
+            "heading": "10 clips not checked:",
+            "lines": ["4\u00a0· Azure Speech didn't answer in time", "2\u00a0· Azure Speech was too busy",
+                      "2\u00a0· Azure Speech had a problem on its side", "and 2 more"],
+            "advice": "Press Review with AI again. If it keeps happening, check the hub's internet connection."})
+        self.assertEqual(m["skipped"], ["2 clips skipped: their audio is no longer on the hub.",
+                                        "1 clip skipped: its audio file is damaged. Label it yourself under "
+                                        "“Unlabelled”."])
+        self.assertEqual(ai_review.describe({"skipped": {ai_review.CLIP_DAMAGED: 3}})["skipped"],
+                         ["3 clips skipped: their audio files are damaged. Label them yourself under “Unlabelled”."])
+        self.assertEqual(m["key"].split("\n")[:2], ["s", "10 clips not checked:"])
+        # The key changes with the words (a higher count shows a hidden message again), and per run.
+        more = dict(run, kinds=dict(run["kinds"], timeout=5))
+        self.assertNotEqual(ai_review.describe(more)["key"], m["key"])
+        self.assertNotEqual(ai_review.describe(dict(run, started_at="t"))["key"], m["key"])
+        self.assertEqual(ai_review.describe({})["key"], None)
+
+    def test_a_wait_in_words(self):
+        for seconds, words in ((1, "about 1 minute"), (59, "about 1 minute"), (61, "about 2 minutes"),
+                               (600, "about 10 minutes"), (5400, "about 90 minutes"), (5401, "about 2 hours"),
+                               (None, None), (math.inf, None), (-1, None), (90000, None)):
+            self.assertEqual(ai_review.wait_words(seconds), words, seconds)
+
+    def test_a_run_from_before_kinds(self):
+        """0.3.0b15's run row: an error count and raw text; the page gets a generic reason."""
+        _ = dataset.to_review()  # the table exists
+        raw("INSERT OR REPLACE INTO ai_review_run (id, running, heartbeat, started_at, finished_at, total, done, "
+            "applied, needs_review, errors, last_error) VALUES (1, 0, 0, '2026-12-04T01:00:00+00:00', "
+            "'2026-12-04T01:05:00+00:00', 9, 9, 4, 2, 3, ?)", (DETAIL + "; stopped after 3 errors in a row",))
+        status = ai_review.status()
+        self.assertEqual((status["kinds"], status["not_checked"], status["stop_kind"]), ({"unknown": 3}, 3, None))
+        self.assertEqual(status["message"]["error"]["heading"], "3 clips not checked: the reason wasn't recorded.")
+        self.assertEqual(status["summary"], "4 labelled by AI, 2 need you, 3 not checked")
+        self.assertNotIn("last_error", status)
+        self.assertNotIn("microsoft", json.dumps(status))
+
+    def test_a_run_whose_process_died_is_interrupted(self):
+        self.clip(CLIP)
+        self.assertTrue(ai_review._claim(1))
+        self.assertTrue(ai_review.status()["running"])
+        raw("UPDATE ai_review_run SET heartbeat = ?", (time.time() - ai_review.STALE - 1,))
+        status = ai_review.status()
+        self.assertEqual((status["running"], status["interrupted"]), (False, True))
+        self.assertEqual(status["message"], {"notes": [ai_review.INTERRUPTED], "error": None, "skipped": [],
+                                             "key": None})
+        ai_review.run([CLIP], self.cfg, "k", FakeSpeech("Hey Juniper"), pause=0)
+        self.assertFalse(ai_review.status()["interrupted"])  # it finished
+
+
+class SkippedClipTests(_Clips, SimpleTestCase):
+    """Ruling (a): a clip with missing or damaged audio is skipped, not retried every run, and is
+    neutral for the errors-in-a-row stop; it is reviewed again once its audio is back."""
+
+    def test_skipped_clips_are_not_retried(self):
+        gone, damaged, failed = ids_for(3)
+        for clip_id in (gone, damaged, failed):
+            self.clip(clip_id)
+        dataset.wav_path(gone).unlink()
+        dataset.wav_path(damaged).write_bytes(b"RIFF nope")
+        speech = FakeSpeech(*[OSError("down")] * 3)
+        tally = ai_review.run([gone, damaged, failed], self.cfg, "k", speech, pause=0)
+        self.assertEqual((tally["errors"], len(speech.calls)), (1, 3))  # only the failed clip went to Azure
+        status = ai_review.status()
+        self.assertEqual((status["skipped"], status["not_checked"]),
+                         ({ai_review.CLIP_GONE: 1, ai_review.CLIP_DAMAGED: 1}, 1))
+        self.assertEqual(dataset.to_review(), [failed])  # next run: only the failed one
+        self.assertEqual(status["pending"], 1)
+        speech = FakeSpeech("Hey Juniper")
+        ai_review.run(dataset.to_review(), self.cfg, "k", speech, pause=0)
+        self.assertEqual(len(speech.calls), 1)
+        self.assertEqual(dataset.to_review(), [])
+
+    def test_a_clip_whose_audio_is_back_is_reviewed_again(self):
+        gone, damaged = ids_for(2)
+        for clip_id in (gone, damaged):
+            self.clip(clip_id)
+        wav = dataset.wav_path(gone).read_bytes()
+        dataset.wav_path(gone).unlink()
+        dataset.wav_path(damaged).write_bytes(b"RIFF nope")
+        ai_review.run([gone, damaged], self.cfg, "k", FakeSpeech(), pause=0)
+        self.assertEqual(dataset.to_review(), [])
+        os.utime(dataset.wav_path(damaged), (1, 1))  # touched, but older than the skip: still damaged
+        self.assertEqual(dataset.to_review(), [])
+        dataset.wav_path(gone).write_bytes(wav)  # restored
+        self.assertEqual(dataset.to_review(), [gone])
+        dataset.wav_path(damaged).write_bytes(wav)  # rewritten after it was skipped
+        later = datetime.fromisoformat(dataset.get(damaged)["ai_at"]).timestamp() + 5
+        os.utime(dataset.wav_path(damaged), (later, later))
+        self.assertEqual(dataset.to_review(), [gone, damaged])
+        speech = FakeSpeech("Hey Juniper", "Hey Juniper")
+        tally = ai_review.run(dataset.to_review(), self.cfg, "k", speech, pause=0)
+        self.assertEqual((tally["applied"], len(speech.calls)), (2, 2))
+        self.assertEqual([self.row(i)[:3] for i in (gone, damaged)], [("true", "ai", "applied")] * 2)
+        self.assertEqual(dataset.get(gone)["ai_error_kind"], None)
+
+    def test_skipped_clips_dont_count_towards_the_stop(self):
+        ids = ids_for(7)
+        for clip_id in ids:
+            self.clip(clip_id)
+        for clip_id in ids[1:5]:  # four in a row with no audio: the run goes on
+            dataset.wav_path(clip_id).unlink()
+        speech = FakeSpeech(*[OSError("down")] * 3, "Hey Juniper", "Hey Juniper")
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual((tally["done"], tally["errors"], tally["applied"]), (7, 1, 2))
+        self.assertIsNone(ai_review.status()["stop_kind"])
+
+    def test_skipped_clips_dont_break_a_streak(self):
+        """error, skip, error, error: three errors in a row (the skip is neutral), so the run stops."""
+        ids = ids_for(5)
+        for clip_id in ids:
+            self.clip(clip_id)
+        dataset.wav_path(ids[1]).unlink()
+        speech = FakeSpeech(*[OSError("down")] * 9, "Hey Juniper")
+        tally = ai_review.run(ids, self.cfg, "k", speech, pause=0)
+        self.assertEqual((tally["done"], tally["errors"], len(speech.calls)), (4, 3, 9))
+        status = ai_review.status()
+        self.assertEqual(status["stop_kind"], ai_review.UNREACHABLE)
+        self.assertIn(ids[4], dataset.to_review())  # not reached
+
+    def test_a_label_clears_the_skip(self):
+        gone = self.clip(ids_for(1)[0])
+        dataset.wav_path(gone).unlink()
+        ai_review.run([gone], self.cfg, "k", FakeSpeech(), pause=0)
+        self.assertEqual(dataset.get(gone)["ai_decision"], dataset.AI_NO_AUDIO)
+        dataset.set_label(gone, "false")
+        self.assertEqual(dataset.get(gone)["label"], "false")
+
+
+class RunTableMigrationTests(_DataDir, SimpleTestCase):
+    """Ruling (c): the new columns come in through _migrate, and an old run still shows."""
+
+    def test_an_old_index_gains_the_columns(self):
+        dataset.to_review()  # an index, then made to look like 0.3.0b15's
+        raw("DROP TABLE ai_review_run")
+        raw("CREATE TABLE ai_review_run (id INTEGER PRIMARY KEY CHECK (id = 1), running INTEGER, heartbeat REAL, "
+            "started_at TEXT, finished_at TEXT, total INTEGER, done INTEGER, applied INTEGER, needs_review INTEGER, "
+            "errors INTEGER, last_error TEXT)")
+        raw("INSERT INTO ai_review_run VALUES (1, 0, 0, '2026-12-04T01:00:00+00:00', '2026-12-04T01:05:00+00:00', "
+            "5, 5, 1, 1, 3, ?)", (DETAIL,))
+        add_row(CLIP, "2026-11-28T15:44:07+00:00")
+        raw("UPDATE clips SET ai_decision = 'error', ai_error = ? WHERE id = ?", (DETAIL, CLIP))
+        raw("ALTER TABLE clips DROP COLUMN ai_error_kind")
+        reopen()
+        status = ai_review.status()
+        db = sqlite3.connect(str(index_path()))
+        try:
+            run_cols = {r[1] for r in db.execute("PRAGMA table_info(ai_review_run)")}
+            clip_cols = {r[1] for r in db.execute("PRAGMA table_info(clips)")}
+        finally:
+            db.close()
+        self.assertLessEqual({n for n, _ in dataset._RUN_COLUMNS}, run_cols)
+        self.assertIn("ai_error_kind", clip_cols)
+        self.assertEqual(status["kinds"], {ai_review.UNKNOWN: 3})
+        self.assertEqual(status["message"]["error"]["heading"], "3 clips not checked: the reason wasn't recorded.")
+        self.assertEqual(dataset.to_review(), [CLIP])  # an old failure is still retried
+        self.assertIsNone(dataset.get(CLIP)["ai_error_kind"])
 
 
 B11_COLUMNS = [(n, t) for n, t in dataset._COLUMNS if n not in ("ai_reason", "ai_version", "ai_reset")]
@@ -1434,9 +1723,13 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.client.force_login(User.objects.create_user("dash", password="pw"))
         with patch.object(ai_review, "start") as start:
             self.assertEqual(self.client.post(reverse("voice_dataset_ai_review")).status_code, 404)
-            self.assertEqual(self.client.get(reverse("voice_dataset_ai_review_json")).status_code, 404)
+            resp = self.client.get(reverse("voice_dataset_ai_review_json"))
+            self.assertEqual((resp.status_code, resp.json()), (403, {"error": "forbidden"}))
             self.client.logout()
             self.assertIn(self.client.post(reverse("voice_dataset_ai_review")).status_code, (403, 404))
+            # The poll, signed out: a 403 it stops on (not a page or a redirect it can't read).
+            resp = self.client.get(reverse("voice_dataset_ai_review_json"))
+            self.assertEqual((resp.status_code, resp.json()), (403, {"error": "signed_out"}))
         start.assert_not_called()
 
     def test_admin_starts_a_review(self):
@@ -1449,19 +1742,29 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertTrue(resp["Location"].endswith("?label=needs_review"))
         with patch.object(ai_review, "start", return_value="no_key"):
             resp = self.client.post(reverse("voice_dataset_ai_review"))
-        self.assertContains(self.client.get(resp["Location"]), "Set the Azure Speech key in the Voice settings first.")
+        self.assertContains(self.client.get(resp["Location"]),
+                            '<small class="vd-no">Review with AI needs an Azure Speech key. Add it in “Azure Speech '
+                            'key” in Settings → Voice.</small>', count=1)
+        with patch.object(ai_review, "start", return_value="nothing"):
+            resp = self.client.post(reverse("voice_dataset_ai_review"))
+        self.assertContains(self.client.get(resp["Location"]),  # neutral, not red
+                            "<small>Every clip is labelled or already reviewed.</small>")
         data = self.client.get(reverse("voice_dataset_ai_review_json")).json()
         self.assertEqual((data["running"], data["pending"]), (False, 1))
 
     def test_no_key_disables_the_button(self):
         self.client.force_login(self.admin)
+        no_key = "Review with AI needs an Azure Speech key. Add it in “Azure Speech key” in Settings → Voice."
         body = self.client.get(reverse("voice_dataset")).content.decode()
-        self.assertNotIn("Set the Azure Speech key in the Voice settings to use this.", body)
+        self.assertNotIn(no_key, body)
         self.assertNotRegex(body, r'id="vd-ai-btn" disabled')
         with patch.object(config, "speech_key", return_value=""):
             body = self.client.get(reverse("voice_dataset")).content.decode()
-        self.assertIn("Set the Azure Speech key in the Voice settings to use this.", body)
+            self.assertEqual(body.count(no_key), 1)
+            # Pressed anyway (another tab): still said once, in the same words.
+            self.assertEqual(self.client.get(reverse("voice_dataset") + "?ai=no_key").content.decode().count(no_key), 1)
         self.assertRegex(body, r'id="vd-ai-btn" disabled')
+        self.assertNotIn("in the Voice settings", body)
 
     def test_badges_and_filters(self):
         self.client.force_login(self.admin)
@@ -1551,3 +1854,101 @@ class AiReviewPageTests(_DataDir, TestCase):
         self.assertContains(page, day.format("Mon, Nov 30", "8:20:28 PM"))
         status = self.client.get(reverse("voice_status_json")).json()
         self.assertEqual(status["tz_note"], "Times are MST (UTC-7).")
+
+
+class NoRawTextTests(_Clips, TestCase):
+    """The page and the progress JSON hold plain words only, whatever went wrong; the detail is
+    in the app log."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.force_login(self.admin)
+        p = patch.object(config, "speech_key", return_value="k")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def card(self):
+        """The AI card and its message data, as the page sends them; and the poll's JSON."""
+        body = self.client.get(reverse("voice_dataset")).content.decode()
+        start = body.index('id="vd-ai"')
+        card = body[start:body.index("<script>", body.index('id="vd-ai-msg-data"'))]
+        resp = self.client.get(reverse("voice_dataset_ai_review_json"))
+        self.assertEqual(resp.status_code, 200)
+        return card, resp.content.decode()
+
+    def assertPlain(self, *texts):
+        for text in texts:
+            for pattern in RAW_TEXT:
+                self.assertNotRegex(text, pattern)
+            self.assertNotIn("last_error", text)
+
+    def test_every_kind(self):
+        ids = ids_for(len(FAILURES) + 3)
+        for clip_id in ids:
+            self.clip(clip_id)
+        dataset.wav_path(ids[-3]).unlink()  # clip_gone
+        dataset.wav_path(ids[-2]).write_bytes(b"RIFF nope")  # clip_damaged
+        scripts = [s for failure in FAILURES.values() for s in failure] + [HANG] * 3
+        with patch.object(ai_review, "MAX_ERRORS_IN_A_ROW", 100), patch.object(ai_review, "CALL_TIMEOUT", 0.2), \
+                self.assertLogs("voice.ai_review", "WARNING") as logs:
+            ai_review.run(ids, self.cfg, "k3y", FakeSpeech(*scripts), pause=0)
+        logged = "\n".join(logs.output)
+        self.assertIn(DETAIL, logged)  # the detail went to the log
+        self.assertIn("HTTP 401", logged)
+        self.assertNotIn("k3y", logged)
+        status = ai_review.status()
+        self.assertEqual(status["kinds"], {**{k: 1 for k in FAILURES}, ai_review.TIMEOUT: 1})
+        self.assertEqual(status["skipped"], {ai_review.CLIP_GONE: 1, ai_review.CLIP_DAMAGED: 1})
+        card, data = self.card()
+        self.assertPlain(card, data)
+        self.assertIn("7 clips not checked:", card)
+        self.assertIn("and 4 more", card)
+        self.assertIn("1 clip skipped: its audio file is damaged.", card)
+        self.assertNotIn(DETAIL, card)
+        self.assertIn(DETAIL, dataset.get(ids[3])["ai_error"])  # the raw detail stays in the index, for support
+
+    def test_each_kind_alone(self):
+        for kind, scripts in list(FAILURES.items()) + [(ai_review.TIMEOUT, [HANG] * 3)]:
+            with self.subTest(kind):
+                ids = ids_for(3, "d")
+                for clip_id in ids:
+                    self.clip(clip_id)
+                with patch.object(ai_review, "CALL_TIMEOUT", 0.2), self.assertLogs("voice.ai_review", "WARNING"):
+                    ai_review.run(ids, self.cfg, "k3y", FakeSpeech(*scripts * 3), pause=0)
+                status = ai_review.status()
+                self.assertEqual(status["stop_kind"], kind)
+                card, data = self.card()
+                self.assertPlain(card, data)
+                reason, advice = ai_review.KINDS[kind]
+                self.assertIn(escape(f"Stopped: {reason} (3 clips not checked)."), card)
+                self.assertIn(escape(advice), card)
+                self.assertIn('class="hst-btn ghost vd-ai-hide"', card)
+
+    def test_a_crash_and_an_old_run(self):
+        ids = [self.clip(i) for i in ids_for(1)]
+        with patch.object(dataset, "get", side_effect=RuntimeError(DETAIL)), self.assertLogs("voice.ai_review"):
+            ai_review.run(ids, self.cfg, "k", FakeSpeech(), pause=0)
+        card, data = self.card()
+        self.assertPlain(card, data)
+        self.assertIn("Stopped: something went wrong in the Voice app.", card)
+        raw("UPDATE ai_review_run SET kinds = NULL, stop_kind = NULL, errors = 2, last_error = ?", (DETAIL,))
+        card, data = self.card()
+        self.assertPlain(card, data)
+        self.assertIn(escape("2 clips not checked: the reason wasn't recorded."), card)
+
+    def test_paused_and_interrupted_are_neutral(self):
+        ids = [self.clip(i) for i in ids_for(2)]
+        with self.assertLogs("voice.ai_review", "WARNING"):
+            ai_review.run(ids, self.cfg, "k", FakeSpeech(http_error(429, 600)), pause=0)
+        card, data = self.card()
+        self.assertPlain(card, data)
+        self.assertIn('<p class="vd-ai-note">', card)
+        self.assertIn("Paused: Azure Speech asked the hub to wait about 10 minutes.", card)
+        self.assertNotIn('class="vd-ai-err"', card)
+        self.assertTrue(ai_review._claim(1))
+        raw("UPDATE ai_review_run SET heartbeat = 0")
+        card, data = self.card()
+        self.assertIn("The last review stopped part-way", card)
+        self.assertNotIn('class="vd-ai-err"', card)
+        self.assertEqual(json.loads(data)["interrupted"], True)

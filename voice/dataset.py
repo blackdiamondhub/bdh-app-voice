@@ -78,6 +78,10 @@ _COLUMNS = (
     # or Undo); NULL for any other write. A request whose answer was lost is the latest
     # change exactly when this is its id; the revision alone never says whose a write was.
     ("label_req", "TEXT"),
+    # What went wrong when the AI review failed or skipped a clip (a voice.ai_review kind:
+    # "unreachable", "clip_gone"...). ``ai_error`` keeps the raw detail for support; only
+    # the kind is ever shown. NULL on an error from before kinds (shown as "unknown").
+    ("ai_error_kind", "TEXT"),
 )
 FIELDS = tuple(name for name, _ in _COLUMNS)
 
@@ -86,6 +90,9 @@ AI_APPLIED = "applied"  # the verdict was confident: it set the label
 AI_NEEDS_REVIEW = "needs_review"  # not sure enough: an admin should listen
 AI_ERROR = "error"  # the review failed; it is retried next time
 AI_SKIPPED = "skipped"  # an admin labelled the clip while it was being reviewed
+# The clip's audio is missing or damaged (ai_error_kind says which): runs leave it alone, and
+# it doesn't count as an error, until its audio is back (see to_review).
+AI_NO_AUDIO = "no_audio"
 
 # The review logic's version. AI labels and verdicts made by an older one are dropped when a
 # process first opens the index (human labels stay), so the next Review with AI redoes them.
@@ -130,10 +137,7 @@ def _connect():
     db.execute("CREATE TABLE IF NOT EXISTS clips (%s)" % ", ".join(f"{n} {t}" for n, t in _COLUMNS))
     db.execute("CREATE INDEX IF NOT EXISTS clips_at ON clips (at)")
     # One row: the latest AI review run (voice.ai_review), shared by every web worker.
-    db.execute("CREATE TABLE IF NOT EXISTS ai_review_run (id INTEGER PRIMARY KEY CHECK (id = 1), "
-               "running INTEGER, heartbeat REAL, started_at TEXT, finished_at TEXT, "
-               "total INTEGER, done INTEGER, applied INTEGER, needs_review INTEGER, "
-               "errors INTEGER, last_error TEXT)")
+    db.execute(_RUN_TABLE)
     # A label's Undo (label_undoable / restore): the clip's labelling fields before and after
     # the label and its label_rev after it, so Undo can put back exactly what was there if
     # nothing happened since. The token is the page's request id, so a repeated request is
@@ -147,6 +151,18 @@ def _connect():
 
 _UNDO_TABLE = ("CREATE TABLE IF NOT EXISTS label_undo (token TEXT PRIMARY KEY, clip_id TEXT, "
                "before TEXT, after TEXT, created REAL, rev INTEGER, used INTEGER)")
+# The run's columns after ``id``. ``last_error`` is from before kinds (raw text: never shown).
+# ``kinds``/``skipped``: JSON {kind: clips}; ``stop_kind``: the kind that stopped the run;
+# ``paused``: Azure asked to wait (``wait_seconds``, NULL if it didn't say a usable time).
+_RUN_COLUMNS = (
+    ("running", "INTEGER"), ("heartbeat", "REAL"), ("started_at", "TEXT"), ("finished_at", "TEXT"),
+    ("total", "INTEGER"), ("done", "INTEGER"), ("applied", "INTEGER"), ("needs_review", "INTEGER"),
+    ("errors", "INTEGER"), ("last_error", "TEXT"),
+    ("kinds", "TEXT"), ("skipped", "TEXT"), ("stop_kind", "TEXT"), ("paused", "INTEGER"),
+    ("wait_seconds", "REAL"),
+)
+_RUN_TABLE = ("CREATE TABLE IF NOT EXISTS ai_review_run (id INTEGER PRIMARY KEY CHECK (id = 1), %s)"
+              % ", ".join(f"{n} {t}" for n, t in _RUN_COLUMNS))
 
 
 def _migrate(db):
@@ -173,6 +189,11 @@ def _migrate(db):
             for name in ("rev", "used"):
                 if name not in undo_cols:
                     db.execute(f"ALTER TABLE label_undo ADD COLUMN {name} INTEGER")
+            db.execute(_RUN_TABLE)  # likewise
+            run_cols = {r[1] for r in db.execute("PRAGMA table_info(ai_review_run)")}
+            for name, kind in _RUN_COLUMNS:
+                if name not in run_cols:
+                    db.execute(f"ALTER TABLE ai_review_run ADD COLUMN {name} {kind}")
             _drop_stale_ai(db)
             db.execute("COMMIT")
         except BaseException:
@@ -188,7 +209,7 @@ _BUMP = "label_rev = COALESCE(label_rev, 0) + 1, label_req = NULL"
 
 # Every AI verdict field: cleared together when a verdict is dropped.
 _AI_CLEAR = ("ai_wake = NULL, ai_confidence = NULL, ai_heard = NULL, ai_intelligible = NULL, "
-             "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, "
+             "ai_model = NULL, ai_at = NULL, ai_decision = NULL, ai_error = NULL, ai_error_kind = NULL, "
              "ai_reason = NULL, ai_version = NULL, ai_reset = 1")
 
 
@@ -311,6 +332,7 @@ def _set_label(db, clip_id, label, req=None):
 LABEL_FIELDS = ("label", "labelled_at", "label_source", "ai_wake", "ai_confidence", "ai_heard",
                 "ai_intelligible", "ai_model", "ai_at", "ai_decision", "ai_error", "ai_reason",
                 "ai_version", "ai_reset")
+# (ai_error_kind isn't one: a label never changes it, and Undo records from before it stay valid.)
 # How long the server honours a label's Undo. The page offers Undo for 6 s (longer while the
 # bar is hovered or focused) and closes the bar before this runs out; a record older than
 # this is deleted by the next label, Undo or clean-up (prune).
@@ -532,7 +554,7 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
             with db:
                 cur = db.execute(
                     "UPDATE clips SET ai_wake = ?, ai_confidence = ?, ai_heard = ?, "
-                    "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, "
+                    "ai_intelligible = ?, ai_model = ?, ai_at = ?, ai_error = NULL, ai_error_kind = NULL, "
                     "ai_reason = ?, ai_version = ?, "
                     "ai_reset = CASE WHEN label IS NULL THEN NULL ELSE ai_reset END, "
                     "ai_decision = CASE WHEN label IS NULL THEN ? ELSE ? END, "
@@ -550,30 +572,58 @@ def set_ai_verdict(clip_id, verdict, model, label, decision, reason=None):
             db.close()
 
 
-def set_ai_error(clip_id, error, model):
+def set_ai_error(clip_id, error, model, kind=None):
     """The AI review of a clip failed: note why; the clip stays unlabelled and is retried.
 
-    It carries no :data:`AI_VERSION` (an older release may review the clip
-    after a rollback, and its verdict must not pass for a current one) and
-    keeps any ``ai_reset`` quarantine.
+    ``error`` is the raw detail (support only; never shown) and ``kind`` what went wrong
+    (a voice.ai_review kind; the page's words come from it). It carries no
+    :data:`AI_VERSION` (an older release may review the clip after a rollback, and its
+    verdict must not pass for a current one) and keeps any ``ai_reset`` quarantine.
     """
+    _set_ai_failure(clip_id, AI_ERROR, error, kind, model)
+
+
+def set_ai_no_audio(clip_id, error, kind, model):
+    """The clip's audio is missing or damaged (``kind``): skip it until the audio is back."""
+    _set_ai_failure(clip_id, AI_NO_AUDIO, error, kind, model)
+
+
+def _set_ai_failure(clip_id, decision, error, kind, model):
     at = datetime.now(timezone.utc).isoformat()
     with _db_lock:
         db = _connect()
         try:
             with db:
-                db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_model = ?, ai_at = ?, "
-                           "ai_reason = NULL, ai_version = NULL, " + _BUMP + " WHERE id = ? AND label IS NULL",
-                           (AI_ERROR, str(error)[:300], model, at, clip_id))
+                db.execute("UPDATE clips SET ai_decision = ?, ai_error = ?, ai_error_kind = ?, ai_model = ?, "
+                           "ai_at = ?, ai_reason = NULL, ai_version = NULL, " + _BUMP +
+                           " WHERE id = ? AND label IS NULL",
+                           (decision, str(error)[:300], kind, model, at, clip_id))
         finally:
             db.close()
 
 
+def _audio_back(row):
+    """A skipped clip (:data:`AI_NO_AUDIO`) whose audio may be reviewable again: a missing
+    file is there again, or a damaged one was written after it was skipped."""
+    path = wav_path(row["id"])
+    try:
+        if path is None or not path.is_file():
+            return False
+        if row["ai_error_kind"] != "clip_damaged":
+            return True
+        skipped_at = datetime.fromisoformat(row["ai_at"]).timestamp()
+        return path.stat().st_mtime > skipped_at
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def to_review():
-    """Ids of the clips the AI should review: unlabelled and not reviewed yet (or that failed)."""
+    """Ids of the clips the AI should review: unlabelled and not reviewed yet (or that
+    failed, or were skipped for their audio and it is back)."""
     return [r["id"] for r in _query(
-        "SELECT id FROM clips WHERE label IS NULL AND (ai_decision IS NULL OR ai_decision = ?) "
-        "ORDER BY at, id", (AI_ERROR,))]
+        "SELECT id, ai_decision, ai_error_kind, ai_at FROM clips WHERE label IS NULL "
+        "AND (ai_decision IS NULL OR ai_decision IN (?, ?)) ORDER BY at, id", (AI_ERROR, AI_NO_AUDIO))
+        if r["ai_decision"] != AI_NO_AUDIO or _audio_back(r)]
 
 
 # --- reading --------------------------------------------------------------------------
