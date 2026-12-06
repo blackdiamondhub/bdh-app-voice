@@ -104,7 +104,7 @@ def text(html):
     return " ".join(unescape(re.sub(r"<[^>]+>", " ", html)).split())
 
 
-class ConversationPageTests(_DataDir, TestCase):
+class _Page(_DataDir, TestCase):
     def setUp(self):
         super().setUp()
         broker = FakeBroker.for_plugin(spec, install=True)
@@ -115,6 +115,8 @@ class ConversationPageTests(_DataDir, TestCase):
     def page(self, conversation_id):
         return self.client.get(reverse("voice_conversation", args=[conversation_id])).content.decode()
 
+
+class ConversationPageTests(_Page):
     def turns_line(self, body):
         return text(re.search(r"<dt>Turns</dt><dd>(.*?)</dd>", body, re.S).group(1))
 
@@ -143,7 +145,8 @@ class ConversationPageTests(_DataDir, TestCase):
                            {"screen": "lobby", "ip": "192.168.10.50", "sid": "s-c3", "mode": "guest", "model": "m"})
         self.assertTrue(self.recorder.flush())
         body = self.page("c3")
-        shown = text(body)
+        # The page's words, outside the closed "Details for support" (raw text for support, by ruling).
+        shown = text(re.sub(r"<details\b.*?</details>", " ", body, flags=re.S))
         self.assertNotIn("Gateway session", shown)
         self.assertNotIn("s-c3", shown)
         for glyph in GLYPHS:
@@ -151,6 +154,55 @@ class ConversationPageTests(_DataDir, TestCase):
         self.assertNotIn("end_conversation", shown)
         self.assertNotIn("{}", shown)
         self.assertIn("Tool Used fireplace on (level 3)", shown)
-        self.assertIn("Tool Couldn't use lights off: the hub refused the request", shown)
+        self.assertIn("Tool Couldn't use lights off Didn't work: the hub said no", shown)
         self.assertIn("Tool Ended the conversation", shown)
         self.assertIn("Problem realtime: rate_limited", shown)
+
+
+class ToolResultTests(_Page):
+    """A tool call's raw result never shows on success; a failure reads in plain words with an icon,
+    the raw text only in a closed "Details for support" (an admin page: the one place it may show)."""
+
+    def calls(self):
+        from voice.tests.test_conversations import TOOL_CALLS
+
+        record(self.recorder, "t1", tools=TOOL_CALLS)
+        return self.page("t1")
+
+    def test_success_hides_the_raw_result(self):
+        body = self.calls()
+        self.assertIn("Used fireplace on (level 3)", text(body))
+        self.assertNotIn('"state"', body)
+        self.assertNotIn("&quot;state&quot;", body)
+
+    def test_failure_reads_in_plain_words_with_details_closed(self):
+        body = self.calls()
+        fail = re.search(r'<div class="vc-fail">(.*?)</div>', body, re.S)
+        self.assertIsNotNone(fail, "no failure note")
+        self.assertIn("<svg", fail.group(1))
+        self.assertEqual(text(fail.group(1)), "Didn't work: the hub said no")
+        details = re.findall(r"<details[^>]*>.*?</details>", body, re.S)
+        self.assertEqual(len(details), 1, "one Details, for the one failure")
+        self.assertNotIn(" open", details[0].split(">", 1)[0])
+        summary = re.search(r"<summary>(.*?)</summary>", details[0], re.S).group(1)
+        self.assertEqual(text(summary), "Details for support")
+        self.assertIn("<svg", summary, "a chevron: a flex summary has no browser marker to say it opens")
+        # The raw error is only inside Details.
+        outside = body.replace(details[0], "")
+        self.assertNotIn("the hub refused the request", unescape(outside))
+        self.assertIn("the hub refused the request", unescape(details[0]))
+
+    def test_every_recorded_error_has_plain_words(self):
+        """Every error the assistant writes (string literals after "error": in assistant.py) has words."""
+        src = (Path(views.__file__).parent / "assistant.py").read_text()
+        errors = re.findall(r'"error":\s*"([^"]+)"', src)
+        self.assertGreaterEqual(len(errors), 6)
+        for error in errors:
+            words, raw = views.tool_trouble({"name": "x", "args": {}, "ok": False, "error": error})
+            self.assertNotEqual(words, "Didn't work", error)
+            self.assertIn(error, raw)
+
+    def test_an_unknown_error_reads_didnt_work_and_is_logged(self):
+        with self.assertLogs("voice.views", "INFO"):
+            words, _ = views.tool_trouble({"name": "x", "ok": False, "error": "kaboom 42"})
+        self.assertEqual(words, "Didn't work")

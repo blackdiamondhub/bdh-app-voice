@@ -1,4 +1,5 @@
 """Settings → Voice (screens and detections) and Settings → Wake-word clips (admins only)."""
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -652,6 +653,27 @@ def tool_words(tool):
     return ("Used " if ok else "Couldn't use ") + what
 
 
+# Why a tool call failed, in plain words, from the error the assistant recorded (assistant._call,
+# _switch_off, _run_tool). The raw text goes only in the page's "Details for support".
+TOOL_TROUBLE = (("the hub refused", "the hub said no"),
+                ("unavailable", "the hub didn't answer"),
+                ("the tool is unavailable", "the hub didn't answer"),
+                ("no tools are available", "this screen has no tools"),
+                ("this conversation has ended", "the conversation had already ended"),
+                ("the arguments were not valid", "the assistant's request was garbled"))
+
+
+def tool_trouble(tool):
+    """A failed tool call: (plain words, the raw text for support). Unknown errors read "Didn't
+    work" and are logged once per page view."""
+    error = str(tool.get("error") or "")
+    why = next((words for start, words in TOOL_TROUBLE if error.startswith(start)), None)
+    if why is None and error:
+        log.info("conversation page: no plain words for tool error %r", error[:80])
+    raw = json.dumps({k: tool.get(k) for k in ("name", "args", "error") if k in tool}, default=str, ensure_ascii=False)
+    return ("Didn't work: " + why) if why else "Didn't work", raw
+
+
 @require_GET
 def conversation_page(request, conversation_id):
     _admin_only(request)
@@ -665,4 +687,6 @@ def conversation_page(request, conversation_id):
         turn["at_local"] = _local(turn.get("at"), tz, always=True, default=turn.get("at") or "")
         for tool in turn.get("tools") or ():
             tool["words"] = tool_words(tool)
+            if not tool.get("ok"):
+                tool["trouble"], tool["raw"] = tool_trouble(tool)
     return render(request, "voice/settings_conversation.html", {"active": "voice", "c": rec})
