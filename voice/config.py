@@ -6,11 +6,13 @@ assistant's API key is a secret and is read separately (:func:`api_key`).
 """
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from bdh_sdk import secrets
-from bdh_sdk.settings import app_setting, as_bool
+from bdh_sdk.settings import app_setting, as_bool, normalize_text
 
 from .detector import DEFAULT_WORD, WAKE_WORDS
 
@@ -35,6 +37,10 @@ DEFAULT_FOLLOW_UP = 5
 DEFAULT_MEMORY_MINUTES = 10
 DEFAULT_TRANSCRIPT_GUEST_DAYS = 7
 DEFAULT_TRANSCRIPT_DAYS = 30
+# "About this place" (a TEXT setting): background facts for the assistant. A saved change reaches
+# conversations that start after the SDK's settings lookup (5 s) and :data:`TTL` (10 s) expire.
+ABOUT_KEY = "site_description"
+ABOUT_MAX = 300
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,8 @@ class Config:
     # (same stay, same guest/admin mode). 0: every conversation starts fresh.
     memory_minutes: int = DEFAULT_MEMORY_MINUTES
     instructions: str = ""
+    # "About this place", cleaned (bdh_sdk.settings.normalize_text); "" when unset or invalid.
+    site_description: str = ""
     speech_region: str = DEFAULT_SPEECH_REGION
     # "<screen ip or name>=<room>; ..." or just "<room>" for every screen.
     screen_rooms: str = ""
@@ -102,6 +110,47 @@ def _choice(key, default, allowed):
     return value if value in allowed else default
 
 
+def about(value):
+    """``value`` as "About this place" may use it: the SDK's cleaned text, or "" when it's
+    missing, not a string or invalid (e.g. over :data:`ABOUT_MAX` once cleaned). Never cut
+    to fit, never logged. Used on read and again when the prompt is built."""
+    try:
+        return normalize_text(value, ABOUT_MAX) or ""
+    except Exception:  # a missing value must never stop a conversation
+        return ""
+
+
+def _fetch_about():
+    try:
+        return about(app_setting(APP_ID, ABOUT_KEY, ""))
+    except Exception:
+        return ""
+
+
+ABOUT_BUDGET = 0.5  # seconds a config refresh waits for "About this place"
+_about_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-about")
+_about_lock = threading.Lock()
+_about_job = None  # the lookup in flight, if any
+
+
+def _about():
+    """The cleaned "About this place", or "" — never a wait of more than :data:`ABOUT_BUDGET`.
+
+    The text is optional, so it never holds up a config refresh (and with it the listen socket
+    and the audio): the broker lookup runs on its own thread, and if it isn't back in time this
+    refresh goes without it (""). The lookup carries on and fills the SDK's settings cache, so
+    the next refresh usually has it. Only one lookup is ever in flight."""
+    global _about_job
+    with _about_lock:
+        job = _about_job
+        if job is None or job.done():
+            job = _about_job = _about_pool.submit(_fetch_about)
+    try:
+        return job.result(timeout=ABOUT_BUDGET)
+    except Exception:  # FutureTimeout: too slow this time
+        return ""
+
+
 def _region():
     """The Azure Speech region ("westus3"): letters and digits only, it goes into a host name."""
     value = str(app_setting(APP_ID, "speech_region", DEFAULT_SPEECH_REGION) or "").strip().lower()
@@ -127,6 +176,7 @@ def load():
         follow_up_seconds=_int("follow_up_seconds", DEFAULT_FOLLOW_UP, 2, 60),
         memory_minutes=_int("memory_minutes", DEFAULT_MEMORY_MINUTES, 0, 60),
         instructions=str(app_setting(APP_ID, "instructions", "") or "").strip(),
+        site_description=_about(),
         speech_region=_region(),
         screen_rooms=str(app_setting(APP_ID, "screen_rooms", "") or "").strip(),
         transcript_guest_days=_int("transcript_guest_days", DEFAULT_TRANSCRIPT_GUEST_DAYS, 0, 365),

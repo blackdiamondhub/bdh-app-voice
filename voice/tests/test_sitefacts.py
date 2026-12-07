@@ -252,3 +252,24 @@ class SourceScanTests(SimpleTestCase):
     def test_the_endpoint_allowance_is_narrow(self):
         self.assertEqual(self.hits([("x.py", "https://bdh-ai-lodge.openai.azure.com")]), [])
         self.assertEqual(len(self.hits([("x.py", "the lodge-house")])), 1)
+
+    def test_the_placeholder_passes_the_scan_with_no_allowance(self):
+        from voice.plugin import ABOUT_EXAMPLE, spec
+        row = next(s for s in spec.settings if s.key == "site_description")
+        self.assertEqual(row.placeholder, ABOUT_EXAMPLE)
+        self.assertEqual(ABOUT_EXAMPLE,
+                         "e.g. A family cabin where friends and guests stay. Many visitors don't know the area.")
+        self.assertEqual(ALLOWED, ("bdh-ai-lodge",), "the scan allows nothing else")
+        self.assertEqual(self.hits([("plugin.py", f'ABOUT_EXAMPLE = "{ABOUT_EXAMPLE}"')]), [])
+        self.assertEqual(row.default, "")
+
+    def test_the_placeholder_never_reaches_the_prompt(self):
+        from zoneinfo import ZoneInfo
+
+        from voice import assistant, config
+        from voice.plugin import ABOUT_EXAMPLE
+        for about in ("", "A cabin."):
+            got = assistant.instructions(config.Config(site_description=about), place="Somewhere",
+                                         tz=ZoneInfo("UTC"))
+            self.assertNotIn(ABOUT_EXAMPLE, got)
+            self.assertNotIn("family cabin", got)
