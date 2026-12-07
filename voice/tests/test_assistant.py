@@ -959,7 +959,8 @@ class DroppedTurnTests(_Assistant, SimpleTestCase):
             await answer_recovery(rt, ws)
 
         rt, kiosk, out, final = self.converse(script)
-        self.assertIn("transcription failed (server_error): audio unreadable; heard nothing", out)
+        self.assertIn("transcription failed (server_error); heard nothing", out)
+        self.assertNotIn("audio unreadable", out)  # a provider's message is never logged
         [turn] = final["turns"]
         self.assertEqual(turn["user"], assistant.NOT_TRANSCRIBED)
         self.assertEqual(turn["assistant"], assistant.RECOVERY_UNHEARD)

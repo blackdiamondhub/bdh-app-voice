@@ -9,6 +9,7 @@ import json
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from bdh_sdk.plugins import TEXT
@@ -192,22 +193,45 @@ class ReadPathTests(SimpleTestCase):
             release.set()
 
 
-class ScrubTests(SimpleTestCase):
-    """What the log and the conversation record may keep of a provider's message."""
+class DiagnosticsTests(SimpleTestCase):
+    """What the log and the conversation record may keep of a provider's diagnostics: protocol
+    tokens only, never free text."""
 
     ABOUT = 'Zebra-7Q: the sauna key is "under" the blue stone, près du lac.'
 
-    def test_any_echo_is_withheld(self):
-        for echo in (self.ABOUT, self.ABOUT.upper(), json.dumps(self.ABOUT), json.dumps(self.ABOUT)[1:-1],
-                     json.dumps(self.ABOUT, ensure_ascii=False), "bad: 'the sauna key is \\\"un'",
-                     f"Invalid 'session.instructions': {json.dumps({'instructions': self.ABOUT})}"):
-            with self.subTest(echo=echo[:40]):
-                self.assertEqual(assistant.scrub(f"rejected: {echo} (truncated)", self.ABOUT), assistant.WITHHELD)
+    def test_protocol_tokens_are_kept(self):
+        for code in ("rate_limit_exceeded", "content_filter", "max_output_tokens", "invalid_request_error",
+                     "response.failed", "server_error", "a" * 64):
+            self.assertEqual(assistant.token(code), code)
+        for rid in ("resp_AbC123-xyz", "event_9", "recover_1a2b3c4d_1", "A" * 64):
+            self.assertEqual(assistant.ident(rid), rid)
 
-    def test_other_messages_are_kept(self):
-        for text in ("rate_limit_exceeded: try again in 2 s", "", None):
-            self.assertEqual(assistant.scrub(text, self.ABOUT), "" if text is None else text)
-        self.assertEqual(assistant.scrub("the sauna key", ""), "the sauna key")  # nothing set
+    def test_anything_else_is_redacted(self):
+        for echo in (self.ABOUT, self.ABOUT.upper(), json.dumps(self.ABOUT), "sauna key", "Zebra-7Q",
+                     "the sauna key", "bad\ncode", "a" * 65, "près", 42, ["x"], {"m": "x"}, True):
+            with self.subTest(echo=str(echo)[:30]):
+                self.assertEqual(assistant.token(echo), assistant.REDACTED)
+        for echo in (self.ABOUT, "sauna key", "a.b", "x/y", "A" * 65, 7, "id\n"):
+            with self.subTest(id=str(echo)[:30]):
+                self.assertEqual(assistant.ident(echo), assistant.REDACTED)
+        self.assertEqual((assistant.token(None, "unknown"), assistant.token("", "x")), ("unknown", "x"))
+        self.assertEqual((assistant.ident(None), assistant.ident("")), ("-", "-"))
+
+    def test_an_exception_shows_its_kind_and_place_never_its_text(self):
+        import websockets  # noqa: PLC0415
+        from websockets.frames import Close  # noqa: PLC0415
+
+        closed = websockets.exceptions.ConnectionClosedError(Close(1011, self.ABOUT[:100]), None)
+        try:
+            raise KeyError(self.ABOUT)
+        except KeyError as exc:
+            key_error = exc
+        for exc, shown in ((closed, "ConnectionClosedError (close code 1011)"), (key_error, "KeyError"),
+                           (ValueError(self.ABOUT), "ValueError")):
+            self.assertEqual(assistant.failure(exc), shown)
+        self.assertIn("test_an_exception_shows_its_kind_and_place_never_its_text", assistant.where(key_error))
+        self.assertNotIn("sauna", assistant.where(key_error))
+        self.assertEqual(assistant.failure(assistant.RealtimeError("bad_voice")), "bad_voice")
 
 
 class SlowBrokerTests(_Assistant, SimpleTestCase):
@@ -268,40 +292,75 @@ class _Grab(logging.Handler):
             self.into.append((record.name, record.levelno, text))
 
 
+SENTINEL = "Zebra-7Q sentinel: the sauna key is under the blue stone."
+ECHOES = {"whole": SENTINEL, "fragment": "sauna key"}  # the fragment: 9 characters, as an echo cut short
+NEEDLES = ("zebra", "sauna")
+
+
+def echoed(echo):
+    """A provider error with the echo in every field it has."""
+    return {"type": echo, "code": echo, "message": echo, "param": echo, "event_id": echo}
+
+
 class EchoRealtime(FakeRealtime):
-    """A provider that rejects the session.update and quotes the instructions back, as an
-    invalid_request_error can."""
+    """A provider that rejects the session.update and quotes it back in every field."""
+
+    echo = SENTINEL
 
     async def handler(self, ws):
         self.connections += 1
         self.headers.append(ws.request.headers)
         self.paths.append(ws.request.path)
         await self.send(ws, "session.created", session={})
-        update = json.loads(await ws.recv())
-        self.received.append(update)
-        await self.send(ws, "error", error={
-            "type": "invalid_request_error", "code": "invalid_value",
-            "message": "Invalid 'session.instructions': " + json.dumps(update["session"]["instructions"])})
+        self.received.append(json.loads(await ws.recv()))
+        await self.send(ws, "error", error=echoed(self.echo))
         await ws.wait_closed()
         self.closed += 1
 
 
-SENTINEL = "Zebra-7Q sentinel: the sauna key is under the blue stone."
+class ClosingRealtime(FakeRealtime):
+    """A provider that hangs up with the echo as the close reason."""
+
+    echo = SENTINEL
+
+    def __init__(self):
+        async def script(rt, ws):
+            await ws.close(1011, self.echo)
+        super().__init__(script=script)
 
 
-async def echo_mid_conversation(rt, ws):
-    """Errors during the conversation that quote parts of the description."""
-    await rt.send(ws, "error", error={"type": "invalid_request_error", "code": "odd",
-                                      "message": f"could not parse '{SENTINEL[:30]}'"})
-    await rt.send(ws, "response.done", response={
-        "id": "resp_x", "status": "failed", "output": [],
-        "status_details": {"type": "failed", "error": {"type": "server_error", "code": "bad",
-                                                       "message": json.dumps(SENTINEL)[5:40]}}})
-    await rt.send(ws, "something.failed", error={"message": SENTINEL})
-    recovery = await rt.wait_for("response.create")  # "Sorry, something went wrong": refuse it too
-    await rt.send(ws, "error", error={"type": "invalid_request_error", "code": "nope",
-                                      "event_id": recovery.get("event_id"),
-                                      "message": "refused: " + SENTINEL.upper()})
+def mid_conversation(echo):
+    """Every error path during a conversation, each with ``echo`` in every field it has."""
+    async def script(rt, ws):
+        await rt.send(ws, "error", error=echoed(echo))
+        await rt.send(ws, "response.done", response={
+            "id": echo, "status": "failed", "output": [],
+            "status_details": {"type": echo, "reason": echo, "error": echoed(echo)}})
+        await rt.send(ws, f"{echo}.failed", error=echoed(echo))  # an event type nothing handles
+        recovery = await rt.wait_for("response.create")  # the "Sorry…" reply: refuse it too
+        await rt.send(ws, "error", error={**echoed(echo), "event_id": recovery["event_id"]})
+        await rt.send(ws, "conversation.item.input_audio_transcription.failed", item_id="u1",
+                      content_index=0, error=echoed(echo))
+        await asyncio.sleep(0.5)  # the grace for an unanswered transcription
+    return script
+
+
+def well_formed():
+    """The same paths with the codes, reasons and ids a provider really sends."""
+    async def script(rt, ws):
+        await rt.send(ws, "error", error={"type": "invalid_request_error", "code": "invalid_value",
+                                          "message": "provider prose"})
+        await rt.send(ws, "response.done", response={
+            "id": "resp_AbC-12", "status": "incomplete", "output": [],
+            "status_details": {"type": "incomplete", "reason": "max_output_tokens"}})
+        recovery = await rt.wait_for("response.create")
+        await rt.send(ws, "error", error={"code": "conversation_already_has_active_response",
+                                          "event_id": recovery["event_id"]})
+        await rt.send(ws, "conversation.item.input_audio_transcription.failed", item_id="u1",
+                      content_index=0, error={"type": "server_error", "message": "audio unreadable"})
+        await rt.send(ws, "response.mystery.failed", error={"code": "rate_limit_exceeded"})
+        await asyncio.sleep(0.5)
+    return script
 
 
 class PayloadTests(_Assistant, SimpleTestCase):
@@ -311,6 +370,7 @@ class PayloadTests(_Assistant, SimpleTestCase):
         from bdh_sdk import settings as sdk_settings  # noqa: PLC0415
 
         config._about_job = None
+        config.forget()  # the app's settings cache would keep the last fake provider's URL
         getattr(sdk_settings._store, "_cache", {}).clear()  # the SDK's 5 s lookup cache
         self.broker.settings.pop(("voice", "site_description"), None)
         if store:
@@ -365,30 +425,77 @@ class PayloadTests(_Assistant, SimpleTestCase):
         self.assertEqual(frames, [])
         self.assertNeverLogged(logs, "Zebra-7Q", "sauna key")
 
-    def test_a_provider_error_quoting_the_instructions_is_withheld(self):
+    def assertNeverShown(self, logs, *needles):
+        """Not in the log, not in what the conversation record published, not on the screen."""
+        self.assertNeverLogged(logs, *needles)
+        turns = json.dumps(self.published("turn"), default=str).casefold()
+        screen = json.dumps(self.kiosk_sent, default=str).casefold()
+        for needle in needles:
+            self.assertNotIn(needle.casefold(), turns, f"{needle!r} was published in a turn")
+            self.assertNotIn(needle.casefold(), screen, f"{needle!r} was sent to the screen")
+
+    def test_a_refused_session_quoting_it_anywhere_is_never_logged(self):
+        for name, echo in ECHOES.items():
+            with self.subTest(echo=name):
+                logs = []
+                self.converse(SENTINEL, realtime=type("Echo", (EchoRealtime,), {"echo": echo}), logs=logs)
+                self.assertNeverShown(logs, *NEEDLES)
+                self.assertIn(f"realtime error: {assistant.REDACTED}", "\n".join(m for _n, _l, m in logs))
+                end = [m for m in self.texts() if m["type"] == "conversation_end"]
+                self.assertEqual(end[-1].get("message"), "Sorry, I can't talk right now.")
+
+    def test_a_close_reason_quoting_it_is_never_logged(self):
+        for name, echo in ECHOES.items():
+            with self.subTest(echo=name):
+                logs = []
+                self.converse(SENTINEL, realtime=type("Close", (ClosingRealtime,), {"echo": echo}), logs=logs)
+                self.assertNeverShown(logs, *NEEDLES)
+                self.assertIn("close code 1011", "\n".join(m for _n, _l, m in logs))
+
+    @patch("voice.assistant.RECOVERY_GRACE", 0.1)
+    def test_provider_errors_quoting_it_in_any_field_are_never_logged_or_recorded(self):
+        """error, a refused recovery, response.done failed (id, reason, code, type, message), a
+        failed transcription and an unknown *.failed event, each with the echo in every field."""
+        for name, echo in ECHOES.items():
+            with self.subTest(echo=name):
+                logs = []
+                rt = type("Mid", (FakeRealtime,), {"__init__": lambda s, e=echo: FakeRealtime.__init__(
+                    s, script=mid_conversation(e))})
+                self.converse(SENTINEL, realtime=rt, logs=logs)
+                self.assertNeverShown(logs, *NEEDLES)
+                text = "\n".join(m for _n, _l, m in logs)
+                for line in (f"realtime error event {assistant.REDACTED}",
+                             f"response {assistant.REDACTED} failed ({assistant.REDACTED})",
+                             f"unhandled realtime event {assistant.REDACTED} ({assistant.REDACTED})",
+                             f"recovery reply refused: {assistant.REDACTED}",
+                             f"transcription failed ({assistant.REDACTED})"):
+                    self.assertIn(line, text)
+                issues = [i for t in self.published("turn") for i in t["issues"]]
+                self.assertEqual({(i["kind"], i["reason"]) for i in issues},
+                                 {("response_failed", assistant.REDACTED),
+                                  ("transcription_failed", assistant.REDACTED)})
+                self.assertFalse([i for i in issues if "message" in i])
+
+    @patch("voice.assistant.RECOVERY_GRACE", 0.1)
+    def test_well_formed_codes_are_still_logged_and_recorded(self):
         logs = []
-        self.converse(SENTINEL, realtime=EchoRealtime, logs=logs)
-        self.assertNeverLogged(logs, "Zebra-7Q", "sauna key")
-        self.assertTrue([m for _n, _l, m in logs if "realtime error" in m and assistant.WITHHELD in m], logs[-5:])
-        end = [json.loads(m["text"]) for m in self.kiosk_sent if m.get("text") and "conversation_end" in m["text"]]
-        self.assertEqual(end[-1].get("message"), "Sorry, I can't talk right now.")
+        rt = type("Fine", (FakeRealtime,), {"__init__": lambda s: FakeRealtime.__init__(s, script=well_formed())})
+        self.converse(SENTINEL, realtime=rt, logs=logs)
+        text = "\n".join(m for _n, _l, m in logs)
+        for line in ("realtime error event invalid_value", "response resp_AbC-12 incomplete (max_output_tokens)",
+                     "recovery reply refused: conversation_already_has_active_response",
+                     "transcription failed (server_error); heard nothing",
+                     "unhandled realtime event response.mystery.failed (rate_limit_exceeded)"):
+            self.assertIn(line, text)
+        self.assertNotIn(assistant.REDACTED, text)
+        self.assertNotIn("provider prose", text)
+        self.assertNotIn("audio unreadable", text)  # a message is never kept, however harmless
+        issues = [i for t in self.published("turn") for i in t["issues"]]
+        self.assertEqual({(i["kind"], i["reason"]) for i in issues},
+                         {("response_incomplete", "max_output_tokens"), ("transcription_failed", "server_error")})
 
-    def test_provider_errors_quoting_it_mid_conversation_are_withheld(self):
-        logs = []
-
-        class Echoing(FakeRealtime):
-            def __init__(self):
-                super().__init__(script=echo_mid_conversation)
-
-        self.converse(SENTINEL, realtime=Echoing, logs=logs)
-        self.assertNeverLogged(logs, "Zebra-7Q", "sauna key", "under the blue")
-        self.assertGreaterEqual(sum(assistant.WITHHELD in m for _n, _l, m in logs), 4, logs[-8:])
-        # The conversation record (Settings → Voice → Conversations) keeps the issues: withheld too.
-        turns = json.dumps(self.published("turn"), default=str)
-        self.assertIn("response_failed", turns)
-        self.assertIn(assistant.WITHHELD, turns)
-        self.assertNotIn("sauna key", turns.casefold())
-        self.assertNotIn("zebra-7q", turns.casefold())
+    def texts(self):
+        return [json.loads(m["text"]) for m in self.kiosk_sent if m.get("text")]
 
     def test_nothing_stored_sends_no_block(self):
         """The old-hub case: the row was dropped, so nothing was ever saved."""

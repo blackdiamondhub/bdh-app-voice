@@ -166,9 +166,10 @@ app's own event topic `voice/conversation`:
 
 `issues` lists why the model dropped or cut a turn, e.g.
 `{"kind": "response_incomplete", "reason": "content_filter"}`,
-`{"kind": "response_failed", "reason": "server_error", "message": "…"}` or
+`{"kind": "response_failed", "reason": "server_error"}` or
 `{"kind": "transcription_failed", "reason": "…"}`; `"recovery": true` marks
-the short reply that told the user.
+the short reply that told the user. A reason is a protocol token or
+`<redacted>`; a provider's message is never kept (see About this place).
 
 `tool_calls` counts every call, `end_conversation` included. Tool results are
 cut to 200 characters. `completeness` is:
@@ -278,10 +279,14 @@ Admins can change these settings:
   that is not to be obeyed or read out word for word. Empty, the instructions are
   exactly what they were without it. It's sent to the realtime service with every
   conversation and is never logged: the realtime socket never logs its frames,
-  even at `DEBUG`, and a provider error or failed-response message that quotes
-  any part of it (16 characters or more, plain or JSON-escaped) is logged and
-  recorded as "(the provider's message is withheld: it quoted the site
-  description)". What the assistant says out loud is a reply like any other, so
+  even at `DEBUG`. The provider may quote what it was sent in any field of an
+  error, so the app keeps none of its free text: a provider's error `message` is
+  never logged, recorded or shown, and an event type, code, type or reason is
+  kept only if it is a plain token (`a-z`, `0-9`, `_`, `.`, up to 64 characters),
+  a response or event id only if it is `A-Z`, `a-z`, `0-9`, `_`, `-` (up to 64);
+  anything else becomes `<redacted>`. An exception from the realtime socket is
+  logged as its kind (and close code or HTTP status), never its text. What the
+  assistant says out loud is a reply like any other, so
   a fact it speaks from here can appear in the conversation's transcript, which
   is kept as set below. The lookup waits at most 0.5 s when a conversation
   starts; a slow or unreachable hub means that conversation goes without it, and

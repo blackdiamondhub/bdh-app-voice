@@ -29,7 +29,9 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
+import traceback
 import urllib.parse
 from datetime import datetime, timezone
 
@@ -271,26 +273,48 @@ class _NoFrames(logging.LoggerAdapter):
 
 SOCKET_LOG = _NoFrames(logging.getLogger("voice.realtime"), {})
 
-SCRUB_WINDOW = 16  # characters of "About this place" that, quoted back, withhold a message
-WITHHELD = "(the provider's message is withheld: it quoted the site description)"
+# Provider diagnostics. The provider may quote what it was sent ("About this place" among it) in
+# any field of an error, so nothing it writes is logged, recorded or shown as free text: only
+# fields that look like protocol tokens are kept, anything else is REDACTED, and a ``message``
+# is never kept at all.
+_TOKEN = re.compile(r"[a-z0-9_.]{1,64}")  # an event type, error code/type, a status reason
+_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # a response or event id
+REDACTED = "<redacted>"
 
 
-def scrub(text, about):
-    """``text`` (a provider's error message or an exception) as the log and the conversation
-    record may keep it: withheld when it quotes any :data:`SCRUB_WINDOW` characters of the
-    cleaned "About this place" ``about``, raw or JSON-escaped. Nothing to hide: unchanged."""
-    text = "" if text is None else str(text)
-    if not about or not text:
-        return text
-    escaped = json.dumps(about, ensure_ascii=False)[1:-1]
-    ascii_escaped = json.dumps(about)[1:-1]
-    folded = text.casefold()
-    for form in {about, escaped, ascii_escaped}:
-        form = form.casefold()
-        n = min(SCRUB_WINDOW, len(form))
-        if any(form[i:i + n] in folded for i in range(len(form) - n + 1)):
-            return WITHHELD
-    return text
+def token(value, default=""):
+    """A provider's code/type/reason/event type, if it's a plain protocol token; else REDACTED."""
+    if value is None or value == "":
+        return default
+    return value if isinstance(value, str) and _TOKEN.fullmatch(value) else REDACTED
+
+
+def ident(value, default="-"):
+    """A provider's response/event id, if it looks like one; else REDACTED."""
+    if value is None or value == "":
+        return default
+    return value if isinstance(value, str) and _ID.fullmatch(value) else REDACTED
+
+
+def failure(exc):
+    """An exception as the log may show it: never the text of one built from what the provider
+    sent (a close reason, a rejected handshake's body). Our own RealtimeError is built from
+    :func:`token` only; OS errors are local."""
+    if isinstance(exc, RealtimeError):
+        return str(exc)
+    if isinstance(exc, websockets.exceptions.ConnectionClosed):
+        frame = exc.rcvd or exc.sent
+        return f"{type(exc).__name__} (close code {frame.code if frame else 'none'})"
+    if isinstance(exc, websockets.exceptions.InvalidStatus):
+        return f"InvalidStatus (HTTP {exc.response.status_code})"
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {exc}"
+    return type(exc).__name__
+
+
+def where(exc):
+    """Where ``exc`` was raised (file, line, function, for each frame), without its message."""
+    return "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__))).rstrip()
 
 
 class Out:
@@ -551,17 +575,13 @@ class Conversation:
         except asyncio.CancelledError:
             reason = self.reason or "stopped"
         except RealtimeError as exc:
-            log.warning("screen %s: realtime error: %s", self.screen.display, self._scrub(exc))
+            log.warning("screen %s: realtime error: %s", self.screen.display, failure(exc))
             message = "Sorry, I can't talk right now."
         except (OSError, websockets.exceptions.WebSocketException) as exc:
-            log.warning("screen %s: realtime connection failed: %s", self.screen.display, self._scrub(exc))
+            log.warning("screen %s: realtime connection failed: %s", self.screen.display, failure(exc))
             message = "Sorry, I can't reach the assistant right now."
         except Exception as exc:
-            if self._scrub(exc) == str(exc):
-                log.exception("screen %s: conversation failed", self.screen.display)
-            else:  # the traceback would repeat the message
-                log.error("screen %s: conversation failed: %s: %s", self.screen.display,
-                          type(exc).__name__, self._scrub(exc))
+            log.error("screen %s: conversation failed: %s\n%s", self.screen.display, failure(exc), where(exc))
         finally:
             self.reason = self.reason or reason
             await self._finish(message)
@@ -698,12 +718,12 @@ class Conversation:
             ev = json.loads(await asyncio.wait_for(ws.recv(), CONNECT_TIMEOUT))
             if ev.get("type") == "error":
                 err = ev.get("error") or {}
-                raise RealtimeError(self._scrub(f"{err.get('code') or err.get('type')}: {err.get('message')}"))
+                raise RealtimeError(token(err.get("code") or err.get("type"), "error"))
             return ev
 
         ev = await next_event()
         if ev.get("type") != "session.created":
-            raise RealtimeError(f"expected session.created, got {ev.get('type')}")
+            raise RealtimeError(f"expected session.created, got {token(ev.get('type'), 'nothing')}")
         room = config.room_for(self.cfg, self.screen.ip, self.screen.display)
         await ws.send(json.dumps(session_update(self.cfg, function_tools(self.tools), room=room,
                                                 tz=self.tz, place=self.place)))
@@ -746,23 +766,27 @@ class Conversation:
             elif ("failed" in kind or "error" in kind) and kind not in self._unhandled:
                 # A new way for the API to drop a turn must at least show up in the log.
                 self._unhandled.add(kind)
-                log.warning("screen %s: unhandled realtime event %s: %s", self.screen.display, kind,
-                            self._scrub(json.dumps(ev.get("error") or {}, default=str))[:300])
+                log.warning("screen %s: unhandled realtime event %s (%s)", self.screen.display, token(kind),
+                            self._code(ev.get("error")))
+
+    @staticmethod
+    def _code(err):
+        """A provider error's code (or type), as a protocol token: never its message."""
+        err = err if isinstance(err, dict) else {}
+        return token(err.get("code") or err.get("type"), "no code")
 
     async def _on_error(self, ws, ev):
         err = ev.get("error") or {}
         if self._recovery_pending and err.get("event_id") == self._recovery_id:
             # The recovery reply was refused: give up on it and listen again.
-            log.warning("screen %s: recovery reply refused: %s: %s", self.screen.display,
-                        err.get("code") or err.get("type"), self._scrub(err.get("message")))
+            log.warning("screen %s: recovery reply refused: %s", self.screen.display, self._code(err))
             self._recovery_pending = False
             self._publish_turn()
             await self._listen_if_idle()
             return
         if err.get("code") in HARMLESS_ERRORS:
             return
-        log.warning("screen %s: realtime error event %s: %s", self.screen.display,
-                    err.get("code") or err.get("type"), self._scrub(err.get("message")))
+        log.warning("screen %s: realtime error event %s", self.screen.display, self._code(err))
 
     async def _on_input_audio_buffer_speech_started(self, ws, ev):
         self.user_speaking = True
@@ -803,13 +827,13 @@ class Conversation:
     async def _on_conversation_item_input_audio_transcription_failed(self, ws, ev):
         key = ev.get("item_id", "")
         err = ev.get("error") or {}
-        reason = err.get("code") or err.get("type") or "unknown"
-        if filtered(reason, err.get("type"), err.get("message")):
-            reason = CONTENT_FILTER
+        reason = token(err.get("code") or err.get("type"), "unknown")
+        if filtered(err.get("code"), err.get("type"), err.get("message")):
+            reason = CONTENT_FILTER  # decided on the raw text, which is never kept
         heard = (self._heard.get(key) or self._taken.get(key) or "").strip()
-        log.warning("screen %s: transcription failed (%s): %s; heard %s", self.screen.display, reason,
-                    self._scrub(err.get("message"))[:200], self._loggable(heard) if heard else "nothing")
-        self._issue("transcription_failed", reason, err.get("message"))
+        log.warning("screen %s: transcription failed (%s); heard %s", self.screen.display, reason,
+                    self._loggable(heard) if heard else "nothing")
+        self._issue("transcription_failed", reason)
         if key not in self._taken and not await self._take_heard(key):
             self.turn["user"] = (self.turn["user"] + " " + NOT_TRANSCRIBED).strip()
         if not self._responded and not self.response_id:
@@ -923,14 +947,13 @@ class Conversation:
         rid = response.get("id")
         details = response.get("status_details") or {}
         err = details.get("error") or {}
-        reason = details.get("reason") or err.get("code") or err.get("type") or status
-        if filtered(reason, err.get("code"), err.get("type"), err.get("message")):
-            reason = CONTENT_FILTER
+        reason = token(details.get("reason") or err.get("code") or err.get("type"), status)
+        if filtered(details.get("reason"), err.get("code"), err.get("type"), err.get("message")):
+            reason = CONTENT_FILTER  # decided on the raw text, which is never kept
         recovery = bool(rid) and rid == self._recovery_id
-        log.warning("screen %s: %sresponse %s %s (%s)%s", self.screen.display,
-                    "recovery " if recovery else "", rid or "-", status, reason,
-                    f": {self._scrub(err.get('message'))[:200]}" if err.get("message") else "")
-        self._issue("response_" + status, reason, err.get("message"), recovery=recovery)
+        log.warning("screen %s: %sresponse %s %s (%s)", self.screen.display,
+                    "recovery " if recovery else "", ident(rid), status, reason)
+        self._issue("response_" + status, reason, recovery=recovery)
         for key in list(self._heard):
             await self._take_heard(key)  # its transcript may never come now
         if calls or recovery or rid in self._audible:
@@ -967,8 +990,9 @@ class Conversation:
                 await self._listen_if_idle()
         except asyncio.CancelledError:
             pass
-        except Exception:
-            log.exception("screen %s: could not recover a dropped turn", self.screen.display)
+        except Exception as exc:
+            log.error("screen %s: could not recover a dropped turn: %s\n%s", self.screen.display,
+                      failure(exc), where(exc))
 
     async def _take_heard(self, key):
         """Keep a user item's partial transcript in the turn and show it as final. True if any."""
@@ -981,14 +1005,9 @@ class Conversation:
         await self.out.text({"type": "transcript", "role": "user", "text": heard, "final": True})
         return True
 
-    def _scrub(self, text):
-        """A provider's message or an exception, without any echo of "About this place"."""
-        return scrub(text, config.about(getattr(self.cfg, "site_description", "")))
-
-    def _issue(self, kind, reason, message=None, recovery=False):
-        issue = {"kind": kind, "reason": self._scrub(str(reason or "")[:80])}
-        if message:
-            issue["message"] = self._scrub(message)[:200]
+    def _issue(self, kind, reason, recovery=False):
+        """A dropped or cut turn, for the conversation record: protocol tokens only."""
+        issue = {"kind": token(kind, "unknown"), "reason": token(reason, "unknown")}
         if recovery:
             issue["recovery"] = True
         self.turn["issues"].append(issue)
@@ -1110,8 +1129,9 @@ class Conversation:
                 self.tool_tasks.pop(c, None)
             if not self.reason and not self.session_lost:
                 await ws.send(json.dumps({"type": "response.create"}))
-        except Exception:
-            log.exception("screen %s: could not continue after tools", self.screen.display)
+        except Exception as exc:
+            log.error("screen %s: could not continue after tools: %s\n%s", self.screen.display,
+                      failure(exc), where(exc))
         finally:
             self.followups -= 1
             self.last_activity = time.monotonic()
