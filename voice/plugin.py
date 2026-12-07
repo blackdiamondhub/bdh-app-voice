@@ -1,11 +1,16 @@
 from bdh_sdk import PluginSpec, Setting, SettingsPage
-from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, STR
+from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, STR, TEXT
 
-from .config import (DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP, DEFAULT_MEMORY_MINUTES,
-                     DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL, DEFAULT_SPEECH_REGION,
+from .config import (ABOUT_KEY, ABOUT_MAX, DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP,
+                     DEFAULT_MEMORY_MINUTES, DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL,
+                     DEFAULT_SPEECH_REGION,
                      DEFAULT_TRANSCRIPT_DAYS, DEFAULT_TRANSCRIPT_GUEST_DAYS, DEFAULT_VOICE,
                      MODELS, VOICES)
 from .detector import WAKE_WORDS
+
+# The placeholder is a made-up example for the admin, never site data: the app sends it only to the
+# settings form, and the prompt never sees it. One literal so the site-facts scan can allow exactly it.
+ABOUT_EXAMPLE = "e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area."
 
 spec = PluginSpec(
     id="voice",
@@ -67,6 +72,13 @@ spec = PluginSpec(
                 help="A new conversation on the same screen carries on from the last one if it "
                      "ended this recently, during the same stay and in the same guest or admin "
                      "mode. 0: always start fresh."),
+        Setting(ABOUT_KEY, "About this place", TEXT, "", max_length=ABOUT_MAX,
+                placeholder=ABOUT_EXAMPLE,
+                help="One or two sentences the assistant keeps in mind when it answers, such as "
+                     "what kind of place this is and who is usually here. It's sent over the "
+                     "internet to the assistant's voice provider, and guests may hear it, so "
+                     "write only what you'd tell a guest.",
+                site_facts_note=True),
         Setting("instructions", "Extra instructions", STR, "",
                 help="Added to the assistant's instructions, e.g. house rules or local tips."),
         Setting("screen_rooms", "Where the screens are", STR, "",

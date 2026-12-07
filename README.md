@@ -89,7 +89,8 @@ On a wake, the app:
    instructions (where it is: the site's name from the hub's brand and its
    place from Settings → Location, "a home" when neither is set; the local
    time in the hub's time zone from Settings → Location, short replies, and
-   no claims without a tool result), the tools, `semantic_vad` turn detection,
+   no claims without a tool result; and, when an admin wrote one, the "About
+   this place" description as quoted background data), the tools, `semantic_vad` turn detection,
    `far_field` noise reduction, `whisper-1` transcription and the voice.
 4. streams the mic audio, upsampled from 16 to 24 kHz. Audio heard after the
    wake word and while connecting is buffered and sent first.
@@ -266,6 +267,21 @@ Admins can change these settings:
   but only during the same stay and in the same guest or admin mode: it never
   crosses from a guest to an admin conversation or back, nor between stays. It's
   kept in memory only, so a restart of the app forgets it.
+- **About this place** (`site_description`): optional, up to 300 characters, empty
+  by default. One paragraph the assistant keeps as background, such as what kind
+  of place this is and who is usually here. The hub cleans it when it's saved
+  (`bdh_sdk.settings.normalize_text`: line breaks become spaces, control and bidi
+  characters go, spaces collapse), and the app checks it again on read and when
+  it builds the instructions; anything invalid (over 300 characters, not text)
+  is left out, never cut, and the conversation goes ahead without it. It goes at
+  the end of the instructions as one JSON string, framed as data guests may hear
+  that is not to be obeyed or read out word for word. Empty, the instructions are
+  exactly what they were without it. It's sent to the realtime service with every
+  conversation and is never logged. A change reaches conversations that start
+  after the SDK's settings lookup (5 s) and the app's settings cache (10 s), so
+  within about 15 s. Reset (or clearing it) returns it to empty. Needs a hub with
+  bdh-sdk 0.65.0b3 or later; an older hub can't show the field, and the app then
+  treats it as empty.
 - **Extra instructions** (`instructions`): text added to the assistant's
   instructions, such as house rules or local tips.
 - **Where the screens are** (`screen_rooms`): the room each screen is in, so

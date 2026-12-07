@@ -7,7 +7,10 @@ on:
 
 jobs:
   hub:
-    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0.65.0b3
     with:
       app_id: voice
       selenium: true
+      # The text setting and normalize_text are in 0.65.0b3, and so is the beta-runtime selection
+      # (runtime_channel: auto). Back to @v0 / the default sdk_ref once 0.65.0 is final.
+      sdk_ref: v0.65.0b3

@@ -6,9 +6,13 @@ on:
 
 jobs:
   release:
-    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@v0
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@v0.65.0b3
     permissions:
       contents: write
       id-token: write
       attestations: write
+    # A beta (0.3.0bN) builds its lock and smoke image on hub-api-2-beta (runtime_channel: auto,
+    # from 0.65.0b3), the base the catalog builds it on. Back to @v0 once 0.65.0 is final.
+    with:
+      sdk_ref: v0.65.0b3
     secrets: inherit

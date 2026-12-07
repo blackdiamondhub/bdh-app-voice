@@ -23,7 +23,9 @@ MERCER_ISLAND = ({"name": "Slivinski Hub", "subtitle": "Mercer Island"},
 # Every site's facts; none may appear in app code. Case-insensitive.
 SITE_WORDS = ("Black Diamond Lodge", "Sun Peaks", "British Columbia", "Mercer Island", "Slivinski",
               "Washington", "Canada", "United States", r"\blodge\b", "ski-in", "ski-out", "vacation home")
-ALLOWED = ("bdh-ai-lodge",)  # the Azure resource's name in the default endpoint, not a place
+ALLOWED = ("bdh-ai-lodge",  # the Azure resource's name in the default endpoint, not a place
+           # The "About this place" placeholder: a made-up example (UX spec, #41), shown only in the form.
+           "e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area.")
 
 
 def first_line(text):
@@ -252,3 +254,15 @@ class SourceScanTests(SimpleTestCase):
     def test_the_endpoint_allowance_is_narrow(self):
         self.assertEqual(self.hits([("x.py", "https://bdh-ai-lodge.openai.azure.com")]), [])
         self.assertEqual(len(self.hits([("x.py", "the lodge-house")])), 1)
+
+    def test_the_placeholder_allowance_is_narrow(self):
+        from voice.plugin import ABOUT_EXAMPLE, spec
+        row = next(s for s in spec.settings if s.key == "site_description")
+        self.assertEqual(row.placeholder, ABOUT_EXAMPLE)
+        self.assertIn(ABOUT_EXAMPLE, ALLOWED)
+        # Only the exact example is allowed: the same words anywhere else are still caught.
+        self.assertEqual(self.hits([("x.py", f'X = "{ABOUT_EXAMPLE}"')]), [])
+        self.assertEqual(len(self.hits([("x.py", "e.g. A ski-in, ski-out vacation home at the lodge.")])), 4)
+        # And the example never reaches the prompt.
+        from voice import assistant
+        self.assertNotIn("ski-in", assistant.INSTRUCTIONS)
