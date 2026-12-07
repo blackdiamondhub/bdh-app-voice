@@ -15,7 +15,7 @@ from bdh_sdk.plugins import TEXT
 from bdh_sdk.settings import normalize_text
 from django.test import SimpleTestCase
 
-from voice import assistant, config
+from voice import assistant, config, plugin
 from voice.plugin import spec
 from voice.tests.test_assistant import FakeRealtime, Kiosk, _Assistant, tone
 
@@ -113,6 +113,9 @@ class PromptTests(SimpleTestCase):
 class ReadPathTests(SimpleTestCase):
     """config.load reads through normalize_text; nothing invalid gets in, and nothing raises."""
 
+    def setUp(self):
+        config._about_job = None  # a lookup left in flight by another test isn't this one's
+
     def load_with(self, value, missing=False):
         from unittest.mock import patch  # noqa: PLC0415
 
@@ -158,58 +161,242 @@ class ReadPathTests(SimpleTestCase):
                 patch("voice.config.switch", return_value=True):
             self.assertEqual(REAL_LOAD().site_description, "")
 
+    def test_a_stalled_lookup_costs_at_most_the_budget_and_is_empty(self):
+        """A cold broker can take three 10 s attempts; a config refresh waits ABOUT_BUDGET at most."""
+        import threading  # noqa: PLC0415
+        import time  # noqa: PLC0415
+        from unittest.mock import patch  # noqa: PLC0415
+
+        release = threading.Event()
+        calls = []
+
+        def lookup(app, key, default=None, **kw):
+            if key == "site_description":
+                calls.append(key)
+                release.wait(10)
+                return "A cabin."
+            return default
+
+        try:
+            with patch("voice.config.app_setting", side_effect=lookup), \
+                    patch("voice.config.switch", return_value=True):
+                for _ in range(2):  # the second refresh doesn't start a second lookup
+                    t0 = time.monotonic()
+                    self.assertEqual(REAL_LOAD().site_description, "")
+                    self.assertLess(time.monotonic() - t0, config.ABOUT_BUDGET + 0.4)
+                self.assertEqual(calls, ["site_description"])
+                release.set()
+                config._about_job.result(5)
+                self.assertEqual(REAL_LOAD().site_description, "A cabin.")
+        finally:
+            release.set()
+
+
+class ScrubTests(SimpleTestCase):
+    """What the log and the conversation record may keep of a provider's message."""
+
+    ABOUT = 'Zebra-7Q: the sauna key is "under" the blue stone, près du lac.'
+
+    def test_any_echo_is_withheld(self):
+        for echo in (self.ABOUT, self.ABOUT.upper(), json.dumps(self.ABOUT), json.dumps(self.ABOUT)[1:-1],
+                     json.dumps(self.ABOUT, ensure_ascii=False), "bad: 'the sauna key is \\\"un'",
+                     f"Invalid 'session.instructions': {json.dumps({'instructions': self.ABOUT})}"):
+            with self.subTest(echo=echo[:40]):
+                self.assertEqual(assistant.scrub(f"rejected: {echo} (truncated)", self.ABOUT), assistant.WITHHELD)
+
+    def test_other_messages_are_kept(self):
+        for text in ("rate_limit_exceeded: try again in 2 s", "", None):
+            self.assertEqual(assistant.scrub(text, self.ABOUT), "" if text is None else text)
+        self.assertEqual(assistant.scrub("the sauna key", ""), "the sauna key")  # nothing set
+
+
+class SlowBrokerTests(_Assistant, SimpleTestCase):
+    """A broker that stalls on "About this place" never holds up the listen socket or the audio."""
+
+    STALL = 4.0
+
+    def test_startup_and_audio_go_on_time_without_the_text(self):
+        import time  # noqa: PLC0415
+        from unittest.mock import patch  # noqa: PLC0415
+
+        config._about_job = None
+        config.forget()
+        real = config.app_setting
+
+        def slow(app, key, default=None, **kw):
+            if key == "site_description":
+                time.sleep(self.STALL)
+                return "A cabin."
+            return real(app, key, default, **kw)
+
+        async def go():
+            async with FakeRealtime() as rt:
+                with patch("voice.config.load",
+                           lambda: replace(REAL_LOAD(), endpoint=rt.url, follow_up_seconds=1, max_seconds=30)):
+                    t0 = time.monotonic()
+                    async with Kiosk() as kiosk:
+                        hello = time.monotonic() - t0
+                        kiosk.push(tone(1.0))
+                        update = await rt.wait_for("session.update")
+                        await rt.wait_for("input_audio_buffer.append")
+                        audio = time.monotonic() - t0
+                        await kiosk.wait_for("conversation_end")
+                return hello, audio, update["session"]["instructions"]
+
+        with patch("voice.config.app_setting", side_effect=slow):
+            hello, audio, instructions = asyncio.run(go())
+            config._about_job.result(self.STALL + 5)  # let the stalled lookup finish here
+        self.assertLess(hello, config.ABOUT_BUDGET + 1.0, "the screen got its hello on time")
+        self.assertLess(audio, self.STALL - 1.0, "the audio reached the model before the lookup came back")
+        self.assertNotIn("about_this_place", instructions)
+        config._about_job = None
+
+
+class _Grab(logging.Handler):
+    """Every log record while a test runs, except the fake provider's own socket ("websockets.server"
+    is the test's stand-in for Azure, not the app)."""
+
+    def __init__(self, into):
+        super().__init__(level=logging.DEBUG)
+        self.into = into
+
+    def emit(self, record):
+        if not record.name.startswith("websockets.server"):
+            text = record.getMessage()
+            if record.exc_info:
+                text += "\n" + logging.Formatter().formatException(record.exc_info)
+            self.into.append((record.name, record.levelno, text))
+
+
+class EchoRealtime(FakeRealtime):
+    """A provider that rejects the session.update and quotes the instructions back, as an
+    invalid_request_error can."""
+
+    async def handler(self, ws):
+        self.connections += 1
+        self.headers.append(ws.request.headers)
+        self.paths.append(ws.request.path)
+        await self.send(ws, "session.created", session={})
+        update = json.loads(await ws.recv())
+        self.received.append(update)
+        await self.send(ws, "error", error={
+            "type": "invalid_request_error", "code": "invalid_value",
+            "message": "Invalid 'session.instructions': " + json.dumps(update["session"]["instructions"])})
+        await ws.wait_closed()
+        self.closed += 1
+
+
+SENTINEL = "Zebra-7Q sentinel: the sauna key is under the blue stone."
+
+
+async def echo_mid_conversation(rt, ws):
+    """Errors during the conversation that quote parts of the description."""
+    await rt.send(ws, "error", error={"type": "invalid_request_error", "code": "odd",
+                                      "message": f"could not parse '{SENTINEL[:30]}'"})
+    await rt.send(ws, "response.done", response={
+        "id": "resp_x", "status": "failed", "output": [],
+        "status_details": {"type": "failed", "error": {"type": "server_error", "code": "bad",
+                                                       "message": json.dumps(SENTINEL)[5:40]}}})
+    await rt.send(ws, "something.failed", error={"message": SENTINEL})
+    recovery = await rt.wait_for("response.create")  # "Sorry, something went wrong": refuse it too
+    await rt.send(ws, "error", error={"type": "invalid_request_error", "code": "nope",
+                                      "event_id": recovery.get("event_id"),
+                                      "message": "refused: " + SENTINEL.upper()})
+
 
 class PayloadTests(_Assistant, SimpleTestCase):
     """The realtime session.update, with the value stored on a (fake) hub and read for real."""
 
-    def converse(self, stored=None, store=True):
+    def converse(self, stored=None, store=True, realtime=FakeRealtime, logs=None):
         from bdh_sdk import settings as sdk_settings  # noqa: PLC0415
 
+        config._about_job = None
         getattr(sdk_settings._store, "_cache", {}).clear()  # the SDK's 5 s lookup cache
         self.broker.settings.pop(("voice", "site_description"), None)
         if store:
             self.broker.settings[("voice", "site_description")] = stored
 
         async def go():
-            async with FakeRealtime() as rt:
+            async with realtime() as rt:
                 self.cfg = replace(REAL_LOAD(), endpoint=rt.url, follow_up_seconds=1, max_seconds=30)
                 async with Kiosk() as kiosk:
                     kiosk.push(tone(1.0))
                     await kiosk.wait_for("conversation_end")
+                    self.kiosk_sent = list(kiosk.sent)
                 return rt.events("session.update")[0]["session"]["instructions"]
 
-        return asyncio.run(go())
+        if logs is None:
+            return asyncio.run(go())
+        grab = _Grab(logs)
+        root = logging.getLogger()
+        old = root.level
+        root.addHandler(grab)
+        root.setLevel(logging.DEBUG)  # BDH_LOG_LEVEL=DEBUG
+        try:
+            return asyncio.run(go())
+        finally:
+            root.removeHandler(grab)
+            root.setLevel(old)
 
     def without_block(self, text):
         return text.split(assistant.ABOUT_BLOCK.split("{")[0], 1)[0]
 
+    def assertNeverLogged(self, logs, *needles):
+        self.assertTrue(logs, "the capture saw the conversation's logs")
+        for needle in needles:
+            hits = [f"{name}: {msg[:120]}" for name, _lvl, msg in logs if needle.casefold() in msg.casefold()]
+            self.assertFalse(hits, f"{needle!r} was logged")
+
     def test_stored_text_reaches_the_model_as_quoted_data_and_is_never_logged(self):
-        records = []
-
-        class Grab(logging.Handler):
-            def emit(self, record):
-                records.append(record.getMessage())
-
-        grab = Grab(level=logging.DEBUG)
-        root = logging.getLogger()
-        old = root.level
-        root.addHandler(grab)
-        root.setLevel(logging.DEBUG)
-        try:
-            got = self.converse(BANANA)
-        finally:
-            root.removeHandler(grab)
-            root.setLevel(old)
+        logs = []
+        got = self.converse(BANANA, logs=logs)
         self.assertTrue(got.endswith("\nabout_this_place = " + json.dumps(BANANA)))
         self.assertEqual(got.count(BANANA), 1)
         self.assertNotIn("banana", self.without_block(got).lower())
-        self.assertFalse([r for r in records if "banana" in r.lower()], "the text is never logged")
+        self.assertNeverLogged(logs, "banana")
+
+    def test_no_outgoing_realtime_frame_is_logged_at_debug(self):
+        """websockets logs frames at DEBUG, cut to a few dozen characters: the description sits at the
+        end of the instructions, so "the sentinel isn't there" alone could pass with frames logged."""
+        logs = []
+        self.converse(SENTINEL, logs=logs)
+        frames = [f"{name}: {msg[:80]}" for name, _lvl, msg in logs
+                  if msg.startswith(("> TEXT", "> BINARY", "< TEXT")) or "session.update" in msg]
+        self.assertEqual(frames, [])
+        self.assertNeverLogged(logs, "Zebra-7Q", "sauna key")
+
+    def test_a_provider_error_quoting_the_instructions_is_withheld(self):
+        logs = []
+        self.converse(SENTINEL, realtime=EchoRealtime, logs=logs)
+        self.assertNeverLogged(logs, "Zebra-7Q", "sauna key")
+        self.assertTrue([m for _n, _l, m in logs if "realtime error" in m and assistant.WITHHELD in m], logs[-5:])
+        end = [json.loads(m["text"]) for m in self.kiosk_sent if m.get("text") and "conversation_end" in m["text"]]
+        self.assertEqual(end[-1].get("message"), "Sorry, I can't talk right now.")
+
+    def test_provider_errors_quoting_it_mid_conversation_are_withheld(self):
+        logs = []
+
+        class Echoing(FakeRealtime):
+            def __init__(self):
+                super().__init__(script=echo_mid_conversation)
+
+        self.converse(SENTINEL, realtime=Echoing, logs=logs)
+        self.assertNeverLogged(logs, "Zebra-7Q", "sauna key", "under the blue")
+        self.assertGreaterEqual(sum(assistant.WITHHELD in m for _n, _l, m in logs), 4, logs[-8:])
+        # The conversation record (Settings → Voice → Conversations) keeps the issues: withheld too.
+        turns = json.dumps(self.published("turn"), default=str)
+        self.assertIn("response_failed", turns)
+        self.assertIn(assistant.WITHHELD, turns)
+        self.assertNotIn("sauna key", turns.casefold())
+        self.assertNotIn("zebra-7q", turns.casefold())
 
     def test_nothing_stored_sends_no_block(self):
         """The old-hub case: the row was dropped, so nothing was ever saved."""
         got = self.converse(store=False)
         self.assertNotIn("About this place", got)
         self.assertNotIn("about_this_place", got)
+        self.assertNotIn(plugin.ABOUT_EXAMPLE, got, "the placeholder is only an example on the page")
+        self.assertNotIn("family cabin", got.lower())
 
     def test_invalid_stored_values_send_no_block_and_the_conversation_still_runs(self):
         for bad in ("a" * 301, 42, {"text": "x"}):

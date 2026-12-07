@@ -6,7 +6,9 @@ assistant's API key is a secret and is read separately (:func:`api_key`).
 """
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from bdh_sdk import secrets
@@ -118,10 +120,34 @@ def about(value):
         return ""
 
 
-def _about():
+def _fetch_about():
     try:
         return about(app_setting(APP_ID, ABOUT_KEY, ""))
     except Exception:
+        return ""
+
+
+ABOUT_BUDGET = 0.5  # seconds a config refresh waits for "About this place"
+_about_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-about")
+_about_lock = threading.Lock()
+_about_job = None  # the lookup in flight, if any
+
+
+def _about():
+    """The cleaned "About this place", or "" — never a wait of more than :data:`ABOUT_BUDGET`.
+
+    The text is optional, so it never holds up a config refresh (and with it the listen socket
+    and the audio): the broker lookup runs on its own thread, and if it isn't back in time this
+    refresh goes without it (""). The lookup carries on and fills the SDK's settings cache, so
+    the next refresh usually has it. Only one lookup is ever in flight."""
+    global _about_job
+    with _about_lock:
+        job = _about_job
+        if job is None or job.done():
+            job = _about_job = _about_pool.submit(_fetch_about)
+    try:
+        return job.result(timeout=ABOUT_BUDGET)
+    except Exception:  # FutureTimeout: too slow this time
         return ""
 
 

@@ -23,9 +23,7 @@ MERCER_ISLAND = ({"name": "Slivinski Hub", "subtitle": "Mercer Island"},
 # Every site's facts; none may appear in app code. Case-insensitive.
 SITE_WORDS = ("Black Diamond Lodge", "Sun Peaks", "British Columbia", "Mercer Island", "Slivinski",
               "Washington", "Canada", "United States", r"\blodge\b", "ski-in", "ski-out", "vacation home")
-ALLOWED = ("bdh-ai-lodge",  # the Azure resource's name in the default endpoint, not a place
-           # The "About this place" placeholder: a made-up example (UX spec, #41), shown only in the form.
-           "e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area.")
+ALLOWED = ("bdh-ai-lodge",)  # the Azure resource's name in the default endpoint, not a place
 
 
 def first_line(text):
@@ -255,14 +253,23 @@ class SourceScanTests(SimpleTestCase):
         self.assertEqual(self.hits([("x.py", "https://bdh-ai-lodge.openai.azure.com")]), [])
         self.assertEqual(len(self.hits([("x.py", "the lodge-house")])), 1)
 
-    def test_the_placeholder_allowance_is_narrow(self):
+    def test_the_placeholder_passes_the_scan_with_no_allowance(self):
         from voice.plugin import ABOUT_EXAMPLE, spec
         row = next(s for s in spec.settings if s.key == "site_description")
         self.assertEqual(row.placeholder, ABOUT_EXAMPLE)
-        self.assertIn(ABOUT_EXAMPLE, ALLOWED)
-        # Only the exact example is allowed: the same words anywhere else are still caught.
-        self.assertEqual(self.hits([("x.py", f'X = "{ABOUT_EXAMPLE}"')]), [])
-        self.assertEqual(len(self.hits([("x.py", "e.g. A ski-in, ski-out vacation home at the lodge.")])), 4)
-        # And the example never reaches the prompt.
-        from voice import assistant
-        self.assertNotIn("ski-in", assistant.INSTRUCTIONS)
+        self.assertEqual(ABOUT_EXAMPLE,
+                         "e.g. A family cabin where friends and guests stay. Many visitors don't know the area.")
+        self.assertEqual(ALLOWED, ("bdh-ai-lodge",), "the scan allows nothing else")
+        self.assertEqual(self.hits([("plugin.py", f'ABOUT_EXAMPLE = "{ABOUT_EXAMPLE}"')]), [])
+        self.assertEqual(row.default, "")
+
+    def test_the_placeholder_never_reaches_the_prompt(self):
+        from zoneinfo import ZoneInfo
+
+        from voice import assistant, config
+        from voice.plugin import ABOUT_EXAMPLE
+        for about in ("", "A cabin."):
+            got = assistant.instructions(config.Config(site_description=about), place="Somewhere",
+                                         tz=ZoneInfo("UTC"))
+            self.assertNotIn(ABOUT_EXAMPLE, got)
+            self.assertNotIn("family cabin", got)

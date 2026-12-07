@@ -8,9 +8,9 @@ from .config import (ABOUT_KEY, ABOUT_MAX, DEFAULT_COLLECT_THRESHOLD, DEFAULT_EN
                      MODELS, VOICES)
 from .detector import WAKE_WORDS
 
-# The placeholder is a made-up example for the admin, never site data: the app sends it only to the
-# settings form, and the prompt never sees it. One literal so the site-facts scan can allow exactly it.
-ABOUT_EXAMPLE = "e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area."
+# The placeholder is a made-up example for the admin, shown in the settings form only; the prompt
+# never sees it. It suits any hub, so it names no place (the site-facts scan checks it).
+ABOUT_EXAMPLE = "e.g. A family cabin where friends and guests stay. Many visitors don't know the area."
 
 spec = PluginSpec(
     id="voice",

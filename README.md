@@ -277,7 +277,15 @@ Admins can change these settings:
   the end of the instructions as one JSON string, framed as data guests may hear
   that is not to be obeyed or read out word for word. Empty, the instructions are
   exactly what they were without it. It's sent to the realtime service with every
-  conversation and is never logged. A change reaches conversations that start
+  conversation and is never logged: the realtime socket never logs its frames,
+  even at `DEBUG`, and a provider error or failed-response message that quotes
+  any part of it (16 characters or more, plain or JSON-escaped) is logged and
+  recorded as "(the provider's message is withheld: it quoted the site
+  description)". What the assistant says out loud is a reply like any other, so
+  a fact it speaks from here can appear in the conversation's transcript, which
+  is kept as set below. The lookup waits at most 0.5 s when a conversation
+  starts; a slow or unreachable hub means that conversation goes without it, and
+  the lookup finishes in the background for the next one. A change reaches conversations that start
   after the SDK's settings lookup (5 s) and the app's settings cache (10 s), so
   within about 15 s. Reset (or clearing it) returns it to empty. Needs a hub with
   bdh-sdk 0.65.0b3 or later; an older hub can't show the field, and the app then

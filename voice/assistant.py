@@ -257,6 +257,42 @@ class RealtimeError(Exception):
     pass
 
 
+class _NoFrames(logging.LoggerAdapter):
+    """The realtime socket's logger. websockets logs every frame at DEBUG, and the frames carry
+    the session's instructions ("About this place" among them) and the guest's audio, so this
+    one never logs DEBUG, whatever ``BDH_LOG_LEVEL`` is. Connection warnings still get through."""
+
+    def isEnabledFor(self, level):
+        return level > logging.DEBUG and self.logger.isEnabledFor(level)
+
+    def debug(self, *args, **kwargs):
+        pass
+
+
+SOCKET_LOG = _NoFrames(logging.getLogger("voice.realtime"), {})
+
+SCRUB_WINDOW = 16  # characters of "About this place" that, quoted back, withhold a message
+WITHHELD = "(the provider's message is withheld: it quoted the site description)"
+
+
+def scrub(text, about):
+    """``text`` (a provider's error message or an exception) as the log and the conversation
+    record may keep it: withheld when it quotes any :data:`SCRUB_WINDOW` characters of the
+    cleaned "About this place" ``about``, raw or JSON-escaped. Nothing to hide: unchanged."""
+    text = "" if text is None else str(text)
+    if not about or not text:
+        return text
+    escaped = json.dumps(about, ensure_ascii=False)[1:-1]
+    ascii_escaped = json.dumps(about)[1:-1]
+    folded = text.casefold()
+    for form in {about, escaped, ascii_escaped}:
+        form = form.casefold()
+        n = min(SCRUB_WINDOW, len(form))
+        if any(form[i:i + n] in folded for i in range(len(form) - n + 1)):
+            return WITHHELD
+    return text
+
+
 class Out:
     """Sends to one screen's listen socket; text and binary frames never interleave."""
 
@@ -515,13 +551,17 @@ class Conversation:
         except asyncio.CancelledError:
             reason = self.reason or "stopped"
         except RealtimeError as exc:
-            log.warning("screen %s: realtime error: %s", self.screen.display, exc)
+            log.warning("screen %s: realtime error: %s", self.screen.display, self._scrub(exc))
             message = "Sorry, I can't talk right now."
         except (OSError, websockets.exceptions.WebSocketException) as exc:
-            log.warning("screen %s: realtime connection failed: %s", self.screen.display, exc)
+            log.warning("screen %s: realtime connection failed: %s", self.screen.display, self._scrub(exc))
             message = "Sorry, I can't reach the assistant right now."
-        except Exception:
-            log.exception("screen %s: conversation failed", self.screen.display)
+        except Exception as exc:
+            if self._scrub(exc) == str(exc):
+                log.exception("screen %s: conversation failed", self.screen.display)
+            else:  # the traceback would repeat the message
+                log.error("screen %s: conversation failed: %s: %s", self.screen.display,
+                          type(exc).__name__, self._scrub(exc))
         finally:
             self.reason = self.reason or reason
             await self._finish(message)
@@ -627,7 +667,7 @@ class Conversation:
         url = realtime_url(self.cfg.endpoint, self.cfg.model)
         async with websockets.connect(url, additional_headers={"api-key": self._key},
                                       open_timeout=CONNECT_TIMEOUT, max_size=16 * 2 ** 20,
-                                      ping_interval=20, ping_timeout=20) as ws:
+                                      ping_interval=20, ping_timeout=20, logger=SOCKET_LOG) as ws:
             await self._start_session(ws)
             self.ws = ws
             self.last_activity = time.monotonic()
@@ -658,7 +698,7 @@ class Conversation:
             ev = json.loads(await asyncio.wait_for(ws.recv(), CONNECT_TIMEOUT))
             if ev.get("type") == "error":
                 err = ev.get("error") or {}
-                raise RealtimeError(f"{err.get('code') or err.get('type')}: {err.get('message')}")
+                raise RealtimeError(self._scrub(f"{err.get('code') or err.get('type')}: {err.get('message')}"))
             return ev
 
         ev = await next_event()
@@ -707,14 +747,14 @@ class Conversation:
                 # A new way for the API to drop a turn must at least show up in the log.
                 self._unhandled.add(kind)
                 log.warning("screen %s: unhandled realtime event %s: %s", self.screen.display, kind,
-                            json.dumps(ev.get("error") or {}, default=str)[:300])
+                            self._scrub(json.dumps(ev.get("error") or {}, default=str))[:300])
 
     async def _on_error(self, ws, ev):
         err = ev.get("error") or {}
         if self._recovery_pending and err.get("event_id") == self._recovery_id:
             # The recovery reply was refused: give up on it and listen again.
             log.warning("screen %s: recovery reply refused: %s: %s", self.screen.display,
-                        err.get("code") or err.get("type"), err.get("message"))
+                        err.get("code") or err.get("type"), self._scrub(err.get("message")))
             self._recovery_pending = False
             self._publish_turn()
             await self._listen_if_idle()
@@ -722,7 +762,7 @@ class Conversation:
         if err.get("code") in HARMLESS_ERRORS:
             return
         log.warning("screen %s: realtime error event %s: %s", self.screen.display,
-                    err.get("code") or err.get("type"), err.get("message"))
+                    err.get("code") or err.get("type"), self._scrub(err.get("message")))
 
     async def _on_input_audio_buffer_speech_started(self, ws, ev):
         self.user_speaking = True
@@ -768,7 +808,7 @@ class Conversation:
             reason = CONTENT_FILTER
         heard = (self._heard.get(key) or self._taken.get(key) or "").strip()
         log.warning("screen %s: transcription failed (%s): %s; heard %s", self.screen.display, reason,
-                    str(err.get("message") or "")[:200], self._loggable(heard) if heard else "nothing")
+                    self._scrub(err.get("message"))[:200], self._loggable(heard) if heard else "nothing")
         self._issue("transcription_failed", reason, err.get("message"))
         if key not in self._taken and not await self._take_heard(key):
             self.turn["user"] = (self.turn["user"] + " " + NOT_TRANSCRIBED).strip()
@@ -889,7 +929,7 @@ class Conversation:
         recovery = bool(rid) and rid == self._recovery_id
         log.warning("screen %s: %sresponse %s %s (%s)%s", self.screen.display,
                     "recovery " if recovery else "", rid or "-", status, reason,
-                    f": {str(err.get('message'))[:200]}" if err.get("message") else "")
+                    f": {self._scrub(err.get('message'))[:200]}" if err.get("message") else "")
         self._issue("response_" + status, reason, err.get("message"), recovery=recovery)
         for key in list(self._heard):
             await self._take_heard(key)  # its transcript may never come now
@@ -941,10 +981,14 @@ class Conversation:
         await self.out.text({"type": "transcript", "role": "user", "text": heard, "final": True})
         return True
 
+    def _scrub(self, text):
+        """A provider's message or an exception, without any echo of "About this place"."""
+        return scrub(text, config.about(getattr(self.cfg, "site_description", "")))
+
     def _issue(self, kind, reason, message=None, recovery=False):
-        issue = {"kind": kind, "reason": str(reason or "")[:80]}
+        issue = {"kind": kind, "reason": self._scrub(str(reason or "")[:80])}
         if message:
-            issue["message"] = str(message)[:200]
+            issue["message"] = self._scrub(message)[:200]
         if recovery:
             issue["recovery"] = True
         self.turn["issues"].append(issue)
