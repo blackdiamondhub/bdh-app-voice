@@ -3,10 +3,10 @@ from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SE
 
 from .config import (ABOUT_KEY, ABOUT_MAX, DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP,
                      DEFAULT_MEMORY_MINUTES, DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL,
-                     DEFAULT_SPEECH_REGION, DEFAULT_THRESHOLD,
+                     AUTO_THRESHOLD, DEFAULT_SPEECH_REGION, DEFAULT_THRESHOLD,
                      DEFAULT_TRANSCRIPT_DAYS, DEFAULT_TRANSCRIPT_GUEST_DAYS, DEFAULT_VOICE,
                      MODELS, VOICES)
-from .detector import WAKE_WORDS
+from .detector import WAKE_WORDS, WORD_THRESHOLDS
 
 # The placeholder is a made-up example for the admin, shown in the settings form only; the prompt
 # never sees it. It suits any hub, so it names no place (the site-facts scan checks it).
@@ -23,8 +23,12 @@ spec = PluginSpec(
                 help="Off: screens are told to stop streaming and retry later."),
         Setting("wake_word", "Wake word", CHOICE, "hey_jarvis",
                 choices=tuple((word, label) for word, (_, label) in WAKE_WORDS.items())),
-        Setting("threshold", "Detection threshold", INT, DEFAULT_THRESHOLD, minimum=1, maximum=99, unit="%",
-                help="Score a wake word needs. Lower hears more, and falsely more."),
+        Setting("threshold", "Detection threshold", INT, AUTO_THRESHOLD, minimum=AUTO_THRESHOLD, maximum=99,
+                unit="%",
+                help="Score a wake word needs. Lower hears more, and falsely more. 0: the wake "
+                     "word's own default (" + ", ".join(f"{WAKE_WORDS[w][1]} {p}%" for w, p in
+                                                         WORD_THRESHOLDS.items())
+                     + f", the others {DEFAULT_THRESHOLD}%)."),
         Setting("save_clips", "Save detection clips", BOOL, True,
                 help="Keep 3 s of audio around each detection (newest 100) for admins. "
                      "Never saved while guests are staying, only between stays and during "

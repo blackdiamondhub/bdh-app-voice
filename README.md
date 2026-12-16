@@ -243,9 +243,11 @@ Admins can change these settings:
 - **Listen for the wake word**: on by default.
 - **Wake word**: Hey Jarvis (default), Alexa, Hey Mycroft or Hey Juniper (a custom
   model, see below; hey_juniper-v4 was reviewed at a 70% threshold).
-- **Detection threshold**: in percent, 70 by default (50 before 0.3.0b19). A value saved
-  on Settings is kept as it is: an upgrade does not change it. The hello message sends it
-  as 0..1.
+- **Detection threshold**: in percent. 0 (the default) means the wake word's own default:
+  70 for Hey Juniper, 50 for the others (`WORD_THRESHOLDS` in `voice/detector.py`). A value
+  of 1-99 saved on Settings wins, and an upgrade never changes it, so a hub that saved 60
+  for hey_juniper-v2 keeps 60 until an admin sets 70 (or 0). The hello message sends the
+  threshold in use as 0..1.
 - **Save detection clips**: on by default.
 - **Collect wake-word training clips** (`collect_clips`): on by default. Stores
   audio around wakes and near-misses on the hub (see below).
@@ -533,5 +535,5 @@ The ONNX models in `voice/models/` come from openWakeWord's
   and [hey_juniper-v2](https://github.com/blackdiamondhub/bdh-wakeword/releases/tag/hey_juniper-v2),
   with their evaluation reports). v4 also learned from the hubs' labelled clips. Their training
   data has non-commercial terms too. `voice/detector.py` `MODEL_SHA256` pins both files. v2 stays
-  bundled: to roll back, point `WAKE_WORDS["hey_juniper"]` at it again (or reinstall 0.3.0b18),
-  and set the threshold back to 60%.
+  bundled: to roll back, point `WAKE_WORDS["hey_juniper"]` at it again and set its
+  `WORD_THRESHOLDS` entry to 60 (or reinstall 0.3.0b18 and set the threshold to 60%).

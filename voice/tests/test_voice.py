@@ -106,7 +106,8 @@ class DetectorTests(SimpleTestCase):
         choices = dict(next(s for s in spec.settings if s.key == "wake_word").choices)
         self.assertEqual(choices["hey_juniper"], "Hey Juniper")
         self.assertEqual(Detector("hey_juniper").wake_model.get_inputs()[0].shape, [1, 16, 96])
-        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"), config.DEFAULT_THRESHOLD / 100)
+        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"),
+                           config.default_threshold("hey_juniper") / 100)
         self.assertLess(score_clip(read_wav(FIXTURES / "hey_jarvis.wav"), "hey_juniper"), 0.5)
         self.assertLess(score_clip(read_wav(FIXTURES / "other_speech.wav"), "hey_juniper"), 0.5)
 
@@ -122,11 +123,49 @@ class DetectorTests(SimpleTestCase):
         # The previous model stays bundled and loadable, so a rollback is a one-line change.
         self.assertEqual(detector._session("hey_juniper_v2.onnx").get_inputs()[0].shape, [1, 16, 96])
 
-    def test_default_threshold_is_70_and_a_saved_value_wins(self):
+    def test_threshold_default_is_per_wake_word(self):
+        from unittest.mock import patch
+
         from voice.plugin import spec
 
-        self.assertEqual(next(s for s in spec.settings if s.key == "threshold").default, 70)
-        self.assertEqual(config.Config().threshold, 0.7)
+        setting = next(s for s in spec.settings if s.key == "threshold")
+        # The setting's own default is "auto" (0): the hub's form shows it, so it must not be a
+        # number that's wrong for some words. Its help names each word's default.
+        self.assertEqual((setting.default, setting.minimum), (config.AUTO_THRESHOLD, 0))
+        self.assertIn("Hey Juniper 70%", setting.help)
+        self.assertIn("the others 50%", setting.help)
+        self.assertEqual(config.default_threshold("hey_juniper"), 70)
+        for word in ("hey_jarvis", "alexa", "hey_mycroft"):
+            self.assertEqual(config.default_threshold(word), 50, word)
+
+        def load(**stored):
+            with patch("voice.config.app_setting",
+                       side_effect=lambda app, key, default: stored.get(key, default)):
+                return config.load()
+
+        cases = [  # (saved settings, expected threshold)
+            ({}, 0.5),  # the default word, hey_jarvis, keeps 50
+            ({"wake_word": "hey_juniper"}, 0.7),
+            ({"wake_word": "hey_juniper", "threshold": "0"}, 0.7),  # 0 = the word's default
+            ({"wake_word": "hey_juniper", "threshold": 0}, 0.7),
+            ({"wake_word": "alexa"}, 0.5),
+            # A saved value wins and is never migrated (both hubs saved 60 for v2).
+            ({"wake_word": "hey_juniper", "threshold": "60"}, 0.6),
+            ({"wake_word": "hey_jarvis", "threshold": "70"}, 0.7),
+            ({"wake_word": "hey_juniper", "threshold": "50"}, 0.5),
+            ({"wake_word": "hey_juniper", "threshold": "1"}, 0.01),
+            ({"wake_word": "hey_juniper", "threshold": "-5"}, 0.7),  # clamped to 0 = auto
+            ({"wake_word": "hey_juniper", "threshold": "250"}, 0.99),
+            ({"wake_word": "hey_juniper", "threshold": "junk"}, 0.7),
+            ({"wake_word": "nope", "threshold": "0"}, 0.5),  # unknown word: hey_jarvis
+        ]
+        for stored, want in cases:
+            with self.subTest(stored):
+                self.assertEqual(load(**stored).threshold, want)
+        # Every wake word that has its own default is one the app offers.
+        from voice.detector import WAKE_WORDS, WORD_THRESHOLDS
+        self.assertLessEqual(set(WORD_THRESHOLDS), set(WAKE_WORDS))
+        self.assertEqual(config.Config().threshold, 0.5)
 
 
 class FakeDetector:
@@ -274,7 +313,7 @@ class ListenSocketTests(_DataDir, SimpleTestCase):
         sent = run_socket(scope(), frames(audio))
         self.assertEqual(sent[0], {"type": "websocket.accept"})
         msgs = texts(sent)
-        self.assertEqual(msgs[0], {"type": "hello", "words": ["hey_jarvis"], "threshold": 0.7,
+        self.assertEqual(msgs[0], {"type": "hello", "words": ["hey_jarvis"], "threshold": 0.5,
                                    "assistant": True, "ping": listen.PING_SECONDS})
         wakes = [m for m in msgs if m["type"] == "wake"]
         self.assertEqual(len(wakes), 1, msgs)
@@ -551,7 +590,7 @@ class DatasetCollectTests(_DataDir, SimpleTestCase):
         [row] = self.saved()
         self.assertEqual(row["score"], 0.45)
         self.assertEqual((row["fired"], row["auto_label"], row["label"]), (0, dataset.NEAR_MISS, None))
-        self.assertEqual((row["ip"], row["threshold"], row["collect_threshold"]), ("192.168.10.195", 0.7, 0.3))
+        self.assertEqual((row["ip"], row["threshold"], row["collect_threshold"]), ("192.168.10.195", 0.5, 0.3))
         self.assert_training_wav(row["id"])
         # The clip ends 1 s after the peak (chunk 31): samples are placed by position.
         ramp = np.arange(5 * SAMPLE_RATE, dtype=np.int64) % 30000

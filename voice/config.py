@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from bdh_sdk import secrets
 from bdh_sdk.settings import app_setting, as_bool, normalize_text
 
-from .detector import DEFAULT_WORD, WAKE_WORDS
+from .detector import DEFAULT_WORD, WAKE_WORDS, WORD_THRESHOLDS
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +23,16 @@ DEFAULT_MAX_CLIPS = 3000
 
 APP_ID = "voice"
 TTL = 10.0
-DEFAULT_THRESHOLD = 70  # percent; hey_juniper-v4 was reviewed at 70 (a saved value wins)
+DEFAULT_THRESHOLD = 50  # percent, for a wake word without its own (detector.WORD_THRESHOLDS)
+# The "threshold" setting's default: 0 means "the wake word's own default". A single fixed number
+# can't be right for every word, and the hub's settings form shows (and won't save) the setting's
+# default, so a hidden per-word default behind a fixed one would show the wrong number there.
+AUTO_THRESHOLD = 0
+
+
+def default_threshold(word):
+    """The detection threshold (percent) ``word`` uses while no other one is saved."""
+    return WORD_THRESHOLDS.get(word, DEFAULT_THRESHOLD)
 
 DEFAULT_ENDPOINT = "https://bdh-ai-lodge.openai.azure.com"
 MODELS = (("gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini (fast, cheaper)"),
@@ -158,10 +167,12 @@ def _region():
 
 
 def load():
-    pct = _int("threshold", DEFAULT_THRESHOLD, 1, 99)
+    word = _choice("wake_word", DEFAULT_WORD, WAKE_WORDS)
+    # A saved value (1-99) wins, as it always has; 0 or none saved: the word's own default.
+    pct = _int("threshold", AUTO_THRESHOLD, AUTO_THRESHOLD, 99) or default_threshold(word)
     return Config(
         listen=_bool("listen", True),
-        word=_choice("wake_word", DEFAULT_WORD, WAKE_WORDS),
+        word=word,
         threshold=pct / 100,
         save_clips=_bool("save_clips", True),
         collect_clips=_bool("collect_clips", True),

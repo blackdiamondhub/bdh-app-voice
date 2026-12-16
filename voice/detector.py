@@ -50,6 +50,11 @@ MODEL_SHA256 = {
     "hey_juniper_v4.onnx": "4f920150b17f1e49d8d4c1222c9f2931a2e9e5d4802b1764c1e865e5ce97f336",
     "hey_juniper_v2.onnx": "37747486881ea686983f5588349712d996251223bb491542f20f7608eb41e318",
 }
+# Detection threshold (percent) a wake word uses while the admin hasn't saved one
+# (voice.config.default_threshold). hey_juniper-v4 was reviewed at 70; a word not listed uses
+# voice.config.DEFAULT_THRESHOLD (50, openWakeWord's usual for its pre-trained models).
+# Rolling back to hey_juniper_v2.onnx: set this back to 60.
+WORD_THRESHOLDS = {"hey_juniper": 70}
 DEFAULT_WORD = "hey_jarvis"
 
 
