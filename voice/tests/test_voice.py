@@ -106,8 +106,78 @@ class DetectorTests(SimpleTestCase):
         choices = dict(next(s for s in spec.settings if s.key == "wake_word").choices)
         self.assertEqual(choices["hey_juniper"], "Hey Juniper")
         self.assertEqual(Detector("hey_juniper").wake_model.get_inputs()[0].shape, [1, 16, 96])
-        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"), 0.5)
+        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"),
+                           config.default_threshold("hey_juniper") / 100)
         self.assertLess(score_clip(read_wav(FIXTURES / "hey_jarvis.wav"), "hey_juniper"), 0.5)
+        self.assertLess(score_clip(read_wav(FIXTURES / "other_speech.wav"), "hey_juniper"), 0.5)
+
+    def test_custom_models_are_the_released_files(self):
+        import hashlib
+
+        from voice import detector
+
+        self.assertEqual(detector.WAKE_WORDS["hey_juniper"][0], "hey_juniper_v4.onnx")
+        for name, sha in detector.MODEL_SHA256.items():
+            with self.subTest(name):
+                self.assertEqual(hashlib.sha256((detector.MODELS_DIR / name).read_bytes()).hexdigest(), sha)
+        # The previous model stays bundled and loadable, so a rollback is a one-line change.
+        self.assertEqual(detector._session("hey_juniper_v2.onnx").get_inputs()[0].shape, [1, 16, 96])
+
+    def test_threshold_default_is_per_wake_word(self):
+        from unittest.mock import patch
+
+        from voice.plugin import spec
+
+        setting = next(s for s in spec.settings if s.key == "threshold")
+        # The setting's own default is "Recommended" (0): the hub's form shows it, so it must not be
+        # a number that's wrong for some words. Its help names each word's default.
+        self.assertEqual((setting.type, setting.default), ("choice", config.AUTO_THRESHOLD))
+        self.assertEqual(setting.label, "Wake word strictness")
+        self.assertEqual(setting.options[0], (0, "Recommended"))
+        self.assertEqual(setting.options[1:], tuple((p, f"{p}%") for p in range(30, 91, 5)))
+        # The form's value parses back to the stored int, so both hubs' saved 60 reads "60%".
+        self.assertEqual((setting.parse("0"), setting.parse("60")), (0, 60))
+        self.assertEqual(setting.help, (
+            "How sure the assistant must be that it heard the wake word before it answers. Lower answers "
+            "more easily but wakes by mistake more often; higher wakes by mistake less but may need you to "
+            "say it again. Recommended is 70% for Hey Juniper and 50% for the other wake words."))
+        collect = next(s for s in spec.settings if s.key == "collect_threshold")
+        self.assertEqual(collect.label, "Training clip strictness")
+        self.assertEqual(collect.help, (
+            "How sure the assistant must be before it keeps a 3 s clip on the hub for training. Keep it "
+            'below "Wake word strictness" so near-misses are kept too.'))
+        self.assertEqual(config.default_threshold("hey_juniper"), 70)
+        for word in ("hey_jarvis", "alexa", "hey_mycroft"):
+            self.assertEqual(config.default_threshold(word), 50, word)
+
+        def load(**stored):
+            with patch("voice.config.app_setting",
+                       side_effect=lambda app, key, default: stored.get(key, default)):
+                return config.load()
+
+        cases = [  # (saved settings, expected threshold)
+            ({}, 0.5),  # the default word, hey_jarvis, keeps 50
+            ({"wake_word": "hey_juniper"}, 0.7),
+            ({"wake_word": "hey_juniper", "threshold": "0"}, 0.7),  # 0 = the word's default
+            ({"wake_word": "hey_juniper", "threshold": 0}, 0.7),
+            ({"wake_word": "alexa"}, 0.5),
+            # A saved value wins and is never migrated (both hubs saved 60 for v2).
+            ({"wake_word": "hey_juniper", "threshold": "60"}, 0.6),
+            ({"wake_word": "hey_jarvis", "threshold": "70"}, 0.7),
+            ({"wake_word": "hey_juniper", "threshold": "50"}, 0.5),
+            ({"wake_word": "hey_juniper", "threshold": "1"}, 0.01),
+            ({"wake_word": "hey_juniper", "threshold": "-5"}, 0.7),  # clamped to 0 = auto
+            ({"wake_word": "hey_juniper", "threshold": "250"}, 0.99),
+            ({"wake_word": "hey_juniper", "threshold": "junk"}, 0.7),
+            ({"wake_word": "nope", "threshold": "0"}, 0.5),  # unknown word: hey_jarvis
+        ]
+        for stored, want in cases:
+            with self.subTest(stored):
+                self.assertEqual(load(**stored).threshold, want)
+        # Every wake word that has its own default is one the app offers.
+        from voice.detector import WAKE_WORDS, WORD_THRESHOLDS
+        self.assertLessEqual(set(WORD_THRESHOLDS), set(WAKE_WORDS))
+        self.assertEqual(config.Config().threshold, 0.5)
 
 
 class FakeDetector:

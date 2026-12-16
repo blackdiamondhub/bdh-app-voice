@@ -636,6 +636,10 @@ body.vd-err-on .hub-scroll-hint { display: none !important; }
                 .then(function (r) {
                     var json = (r.headers.get('Content-Type') || '').indexOf('application/json') === 0;
                     return (json ? r.json() : r.text().then(function () { return null; })).then(function (d) {
+                        // A failed CSRF check is never the app's answer, whichever page says it:
+                        // Django's (HTML, the app runtime) or the hub's JSON {error: 'csrf'} (when
+                        // the app runs inside the hub). Both are asked about below, the same way.
+                        if (r.status === 403 && d && d.error === 'csrf') d = null;
                         return {status: r.status, ok: r.ok, redirected: r.redirected, d: d};
                     });
                 });

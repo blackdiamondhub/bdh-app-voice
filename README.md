@@ -242,12 +242,20 @@ Admins can change these settings:
 
 - **Listen for the wake word**: on by default.
 - **Wake word**: Hey Jarvis (default), Alexa, Hey Mycroft or Hey Juniper (a custom
-  model, see below; its evaluation suggests a 60% threshold).
-- **Detection threshold**: in percent, 50 by default. The hello message sends it as 0..1.
+  model, see below; hey_juniper-v4 was reviewed at a 70% threshold).
+- **Wake word strictness** (`threshold`): Recommended (the default) or 30-90% in 5% steps.
+  Recommended is stored as 0 and means the wake word's own default: 70% for Hey Juniper, 50%
+  for the others (`WORD_THRESHOLDS` in `voice/detector.py`). A saved percentage wins, and an
+  upgrade never changes it, so a hub that saved 60 for hey_juniper-v2 keeps 60% until an admin
+  picks 70% or Recommended. The hello message sends the threshold in use as 0..1.
+  A value 0.3.0b18 allowed that isn't a 5% step (say 67) still applies after the upgrade, but
+  the list has no option for it: the form shows Recommended, and the next save of any Voice
+  setting stores Recommended. Pick the nearest step before saving. (Both hubs saved 60, which
+  is a step.)
 - **Save detection clips**: on by default.
 - **Collect wake-word training clips** (`collect_clips`): on by default. Stores
   audio around wakes and near-misses on the hub (see below).
-- **Collect threshold** (`collect_threshold`): in percent, 30 by default. Scores
+- **Training clip strictness** (`collect_threshold`): in percent, 30 by default. Scores
   at or above it save a training clip.
 - **Collect clips during guest stays** (`collect_during_stays`): off by default.
 - **Clips to keep** (`collect_max_clips`): 3000 by default (about 100 KB each).
@@ -312,6 +320,27 @@ Settings → Voice is for admins only. It shows:
 Clips cover 2 s before and 1 s after the wake. The app keeps the newest 100
 under `/data/voice/clips`, outside the media folder, so they are only served
 to admins.
+
+### Rolling back to 0.3.0b18 (hey_juniper-v2)
+
+0.3.0b18 has no "Recommended" strictness, which 0.3.0b19 stores as 0, and it reads a saved
+0 as 1%, so the screens would wake on almost any sound. Do it in this order, on each hub:
+
+1. Turn the Voice app's auto-update off (Settings → Apps → Voice), so the nightly update
+   doesn't put 0.3.0b19 back.
+2. While 0.3.0b19 is still installed, set **Wake word strictness** to **60%** on Settings → Voice
+   (a saved 60 is what 0.3.0b18 expects for hey_juniper-v2).
+3. Then install 0.3.0b18 (Settings → Apps, or `manage.py app_install voice --version 0.3.0b18`).
+4. After the screens reconnect, check that Settings → Voice says it is listening for
+   "Hey Juniper" at 60%.
+
+If step 2 can't be done first (0.3.0b19 already gone or not starting), turn **Listen for
+the wake word** off before the downgrade, set the threshold to 60 on 0.3.0b18, check it,
+and only then turn listening back on.
+
+Without a downgrade (0.3.0b19 or later), roll the model back in code: point
+`WAKE_WORDS["hey_juniper"]` in `voice/detector.py` at `hey_juniper_v2.onnx` again and set
+its `WORD_THRESHOLDS` entry to 60.
 
 ## Wake-word training clips
 
@@ -524,7 +553,12 @@ The ONNX models in `voice/models/` come from openWakeWord's
 - The pre-trained wake word models (`hey_jarvis`, `alexa` and `hey_mycroft`)
   are [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
   They are for non-commercial use only. This private hub is non-commercial.
-- `hey_juniper_v2.onnx` was trained with openWakeWord's training pipeline by
-  [bdh-wakeword](https://github.com/blackdiamondhub/bdh-wakeword) (release
-  [hey_juniper-v2](https://github.com/blackdiamondhub/bdh-wakeword/releases/tag/hey_juniper-v2),
-  with its evaluation report). Its training data has non-commercial terms too.
+- `hey_juniper_v4.onnx` (used since 0.3.0b19) and `hey_juniper_v2.onnx` (before) were
+  trained with openWakeWord's training pipeline by
+  [bdh-wakeword](https://github.com/blackdiamondhub/bdh-wakeword) (releases
+  [hey_juniper-v4](https://github.com/blackdiamondhub/bdh-wakeword/releases/tag/hey_juniper-v4)
+  and [hey_juniper-v2](https://github.com/blackdiamondhub/bdh-wakeword/releases/tag/hey_juniper-v2),
+  with their evaluation reports). v4 also learned from the hubs' labelled clips. Their training
+  data has non-commercial terms too. `voice/detector.py` `MODEL_SHA256` pins both files. v2 stays
+  bundled for a rollback; see [Rolling back to 0.3.0b18](#rolling-back-to-030b18-hey_juniper-v2)
+  for the order that keeps the threshold safe.
