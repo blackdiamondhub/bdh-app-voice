@@ -129,11 +129,23 @@ class DetectorTests(SimpleTestCase):
         from voice.plugin import spec
 
         setting = next(s for s in spec.settings if s.key == "threshold")
-        # The setting's own default is "auto" (0): the hub's form shows it, so it must not be a
-        # number that's wrong for some words. Its help names each word's default.
-        self.assertEqual((setting.default, setting.minimum), (config.AUTO_THRESHOLD, 0))
-        self.assertIn("Hey Juniper 70%", setting.help)
-        self.assertIn("the others 50%", setting.help)
+        # The setting's own default is "Recommended" (0): the hub's form shows it, so it must not be
+        # a number that's wrong for some words. Its help names each word's default.
+        self.assertEqual((setting.type, setting.default), ("choice", config.AUTO_THRESHOLD))
+        self.assertEqual(setting.label, "Wake word strictness")
+        self.assertEqual(setting.options[0], (0, "Recommended"))
+        self.assertEqual(setting.options[1:], tuple((p, f"{p}%") for p in range(30, 91, 5)))
+        # The form's value parses back to the stored int, so both hubs' saved 60 reads "60%".
+        self.assertEqual((setting.parse("0"), setting.parse("60")), (0, 60))
+        self.assertEqual(setting.help, (
+            "How sure the assistant must be that it heard the wake word before it answers. Lower answers "
+            "more easily but wakes by mistake more often; higher wakes by mistake less but may need you to "
+            "say it again. Recommended is 70% for Hey Juniper and 50% for the other wake words."))
+        collect = next(s for s in spec.settings if s.key == "collect_threshold")
+        self.assertEqual(collect.label, "Training clip strictness")
+        self.assertEqual(collect.help, (
+            "How sure the assistant must be before it keeps a 3 s clip on the hub for training. Keep it "
+            'below "Wake word strictness" so near-misses are kept too.'))
         self.assertEqual(config.default_threshold("hey_juniper"), 70)
         for word in ("hey_jarvis", "alexa", "hey_mycroft"):
             self.assertEqual(config.default_threshold(word), 50, word)

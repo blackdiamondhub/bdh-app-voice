@@ -12,6 +12,17 @@ from .detector import WAKE_WORDS, WORD_THRESHOLDS
 # never sees it. It suits any hub, so it names no place (the site-facts scan checks it).
 ABOUT_EXAMPLE = "e.g. A family cabin where friends and guests stay. Many visitors don't know the area."
 
+# "Wake word strictness": Recommended (0, the wake word's own default), then 30-90% in 5% steps.
+THRESHOLD_CHOICES = ((AUTO_THRESHOLD, "Recommended"),) + tuple((p, f"{p}%") for p in range(30, 91, 5))
+
+
+def _recommended():
+    """'Recommended is 70% for Hey Juniper and 50% for the other wake words.' (from WORD_THRESHOLDS)"""
+    parts = [f"{p}% for {WAKE_WORDS[w][1]}" for w, p in WORD_THRESHOLDS.items()]
+    parts.append(f"{DEFAULT_THRESHOLD}% for the other wake words")
+    return "Recommended is " + ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1] + "."
+
+
 spec = PluginSpec(
     id="voice",
     app="voice",
@@ -23,27 +34,27 @@ spec = PluginSpec(
                 help="Off: screens are told to stop streaming and retry later."),
         Setting("wake_word", "Wake word", CHOICE, "hey_jarvis",
                 choices=tuple((word, label) for word, (_, label) in WAKE_WORDS.items())),
-        Setting("threshold", "Detection threshold", INT, AUTO_THRESHOLD, minimum=AUTO_THRESHOLD, maximum=99,
-                unit="%",
-                help="Score a wake word needs. Lower hears more, and falsely more. 0: the wake "
-                     "word's own default (" + ", ".join(f"{WAKE_WORDS[w][1]} {p}%" for w, p in
-                                                         WORD_THRESHOLDS.items())
-                     + f", the others {DEFAULT_THRESHOLD}%)."),
+        # A choice list, so the automatic default reads "Recommended", not "0 %" (stored as 0;
+        # config.load turns 0 into the wake word's own default).
+        Setting("threshold", "Wake word strictness", CHOICE, AUTO_THRESHOLD, choices=THRESHOLD_CHOICES,
+                help="How sure the assistant must be that it heard the wake word before it answers. "
+                     "Lower answers more easily but wakes by mistake more often; higher wakes by "
+                     "mistake less but may need you to say it again. " + _recommended()),
         Setting("save_clips", "Save detection clips", BOOL, True,
                 help="Keep 3 s of audio around each detection (newest 100) for admins. "
                      "Never saved while guests are staying, only between stays and during "
                      "admin stays."),
         Setting("collect_clips", "Collect wake-word training clips", BOOL, True,
                 help="Stores 3 s of microphone audio ON THE HUB around every wake and near-miss "
-                     "(scores at or above the collect threshold), with what was said after a "
+                     "(scores at or above \"Training clip strictness\"), with what was said after a "
                      "wake, so a custom wake word can be trained on real audio. Only admins can "
                      "listen, label or download them (Settings → Wake-word clips); they leave the "
                      "hub only if an admin runs Review with AI there, which sends them to the "
                      "Azure Speech resource below."),
-        Setting("collect_threshold", "Collect threshold", INT, DEFAULT_COLLECT_THRESHOLD,
+        Setting("collect_threshold", "Training clip strictness", INT, DEFAULT_COLLECT_THRESHOLD,
                 minimum=1, maximum=99, unit="%",
-                help="Score that stores a 3 s audio clip on the hub. Below the detection "
-                     "threshold, so near-misses are kept too."),
+                help='How sure the assistant must be before it keeps a 3 s clip on the hub for '
+                     'training. Keep it below "Wake word strictness" so near-misses are kept too.'),
         Setting("collect_during_stays", "Collect clips during guest stays", BOOL, False,
                 help="Audio around wake words and near-misses is stored on the hub. Off: none "
                      "is stored while guests are staying (for their privacy), only between "

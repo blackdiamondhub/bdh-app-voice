@@ -243,15 +243,15 @@ Admins can change these settings:
 - **Listen for the wake word**: on by default.
 - **Wake word**: Hey Jarvis (default), Alexa, Hey Mycroft or Hey Juniper (a custom
   model, see below; hey_juniper-v4 was reviewed at a 70% threshold).
-- **Detection threshold**: in percent. 0 (the default) means the wake word's own default:
-  70 for Hey Juniper, 50 for the others (`WORD_THRESHOLDS` in `voice/detector.py`). A value
-  of 1-99 saved on Settings wins, and an upgrade never changes it, so a hub that saved 60
-  for hey_juniper-v2 keeps 60 until an admin sets 70 (or 0). The hello message sends the
-  threshold in use as 0..1.
+- **Wake word strictness** (`threshold`): Recommended (the default) or 30-90% in 5% steps.
+  Recommended is stored as 0 and means the wake word's own default: 70% for Hey Juniper, 50%
+  for the others (`WORD_THRESHOLDS` in `voice/detector.py`). A saved percentage wins, and an
+  upgrade never changes it, so a hub that saved 60 for hey_juniper-v2 keeps 60% until an admin
+  picks 70% or Recommended. The hello message sends the threshold in use as 0..1.
 - **Save detection clips**: on by default.
 - **Collect wake-word training clips** (`collect_clips`): on by default. Stores
   audio around wakes and near-misses on the hub (see below).
-- **Collect threshold** (`collect_threshold`): in percent, 30 by default. Scores
+- **Training clip strictness** (`collect_threshold`): in percent, 30 by default. Scores
   at or above it save a training clip.
 - **Collect clips during guest stays** (`collect_during_stays`): off by default.
 - **Clips to keep** (`collect_max_clips`): 3000 by default (about 100 KB each).
@@ -319,10 +319,10 @@ to admins.
 
 ### Rolling back to 0.3.0b18 (hey_juniper-v2)
 
-0.3.0b18 has no "0 = the wake word's own default": it reads a saved 0 as 1%, so the
+0.3.0b18 has no "Recommended" strictness, which 0.3.0b19 stores as 0, and it reads a saved 0 as 1%, so the
 screens would wake on almost any sound. Do it in this order, on each hub:
 
-1. While 0.3.0b19 is still installed, save **Detection threshold = 60** on Settings → Voice
+1. While 0.3.0b19 is still installed, set **Wake word strictness** to **60%** on Settings → Voice
    (a saved 60 is what 0.3.0b18 expects for hey_juniper-v2).
 2. Then install 0.3.0b18 (Settings → Apps, or `manage.py app_install voice --version 0.3.0b18`).
 3. After the screens reconnect, check that Settings → Voice says it is listening for
