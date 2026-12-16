@@ -248,6 +248,10 @@ Admins can change these settings:
   for the others (`WORD_THRESHOLDS` in `voice/detector.py`). A saved percentage wins, and an
   upgrade never changes it, so a hub that saved 60 for hey_juniper-v2 keeps 60% until an admin
   picks 70% or Recommended. The hello message sends the threshold in use as 0..1.
+  A value 0.3.0b18 allowed that isn't a 5% step (say 67) still applies after the upgrade, but
+  the list has no option for it: the form shows Recommended, and the next save of any Voice
+  setting stores Recommended. Pick the nearest step before saving. (Both hubs saved 60, which
+  is a step.)
 - **Save detection clips**: on by default.
 - **Collect wake-word training clips** (`collect_clips`): on by default. Stores
   audio around wakes and near-misses on the hub (see below).
@@ -319,16 +323,18 @@ to admins.
 
 ### Rolling back to 0.3.0b18 (hey_juniper-v2)
 
-0.3.0b18 has no "Recommended" strictness, which 0.3.0b19 stores as 0, and it reads a saved 0 as 1%, so the
-screens would wake on almost any sound. Do it in this order, on each hub:
+0.3.0b18 has no "Recommended" strictness, which 0.3.0b19 stores as 0, and it reads a saved
+0 as 1%, so the screens would wake on almost any sound. Do it in this order, on each hub:
 
-1. While 0.3.0b19 is still installed, set **Wake word strictness** to **60%** on Settings → Voice
+1. Turn the Voice app's auto-update off (Settings → Apps → Voice), so the nightly update
+   doesn't put 0.3.0b19 back.
+2. While 0.3.0b19 is still installed, set **Wake word strictness** to **60%** on Settings → Voice
    (a saved 60 is what 0.3.0b18 expects for hey_juniper-v2).
-2. Then install 0.3.0b18 (Settings → Apps, or `manage.py app_install voice --version 0.3.0b18`).
-3. After the screens reconnect, check that Settings → Voice says it is listening for
+3. Then install 0.3.0b18 (Settings → Apps, or `manage.py app_install voice --version 0.3.0b18`).
+4. After the screens reconnect, check that Settings → Voice says it is listening for
    "Hey Juniper" at 60%.
 
-If step 1 can't be done first (0.3.0b19 already gone or not starting), turn **Listen for
+If step 2 can't be done first (0.3.0b19 already gone or not starting), turn **Listen for
 the wake word** off before the downgrade, set the threshold to 60 on 0.3.0b18, check it,
 and only then turn listening back on.
 
