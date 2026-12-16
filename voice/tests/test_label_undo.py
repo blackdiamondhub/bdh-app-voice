@@ -6,12 +6,22 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import User
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from voice import ai_review, dataset, views
 from voice.tests.test_ai_review import SURE_WAKE, raw, reopen, v1_verdict
 from voice.tests.test_voice import _DataDir, add_row, hub_zone
+
+# The pages a failed CSRF check can get: Django's own (the app runtime), and the hub's when the
+# app runs inside the hub (hub.csrf answers a fetch with JSON). The page must read both alike.
+CSRF_FAILURE_VIEWS = ["django.views.csrf.csrf_failure"]
+try:
+    from hub import csrf as _hub_csrf  # noqa: F401  (only importable inside the hub)
+except ImportError:
+    pass
+else:
+    CSRF_FAILURE_VIEWS.append("hub.csrf.csrf_failure")
 
 NEEDS = "20261201T032028-aac0ae3d"  # Needs you (Nov 30, 7:20 PM Pacific)
 AI_TRUE = "20261201T040000-bbbbbbbb"  # labelled True wake by the AI
@@ -441,14 +451,14 @@ class LabelJsonTests(_DataDir, TestCase):
         self.admin = User.objects.create_user("admin", password="pw", is_staff=True)
         self.client.force_login(self.admin)
 
-    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None, req=None, rev=None):
+    def label(self, clip_id, value, flt=dataset.AI_NEEDS_REVIEW, client=None, req=None, rev=None, **extra):
         """A press on the page; ``rev`` defaults to the clip's revision now (a freshly drawn row)."""
         data = {"label": value, "filter": flt, "rev": rev_of(clip_id) if rev is None else rev}
         if rev is False:
             del data["rev"]
         if req:
             data["req"] = req
-        return (client or self.client).post(reverse("voice_dataset_label_json", args=(clip_id,)), data)
+        return (client or self.client).post(reverse("voice_dataset_label_json", args=(clip_id,)), data, **extra)
 
     def restore(self, token, flt=dataset.AI_NEEDS_REVIEW, client=None, clip_id=None):
         data = {"token": token, "filter": flt}
@@ -646,16 +656,28 @@ class LabelJsonTests(_DataDir, TestCase):
         self.assertEqual(dataset.get(PLAIN)["label"], "true")  # nothing written
         self.assertEqual(self.restore(fixtures_token).status_code, 200)  # the token still works for the admin
 
+    def assert_not_the_apps_answer(self, resp):
+        """A failed CSRF check reaches the page as something it reads as "not the app's answer"
+        (settings_dataset.html post()): Django's HTML page (the app runtime) or the hub's JSON
+        {"error": "csrf"} (hub.csrf, when the app runs inside the hub). Never one of the app's
+        own errors, which the page would take at its word."""
+        if resp.get("Content-Type", "").startswith("application/json"):
+            self.assertEqual(resp.json().get("error"), "csrf", resp.content)
+        else:
+            self.assertNotIn(b'"error"', resp.content)
+
     def test_post_only_and_csrf(self):
         self.assertEqual(self.client.get(reverse("voice_dataset_label_json", args=(NEEDS,))).status_code, 405)
         self.assertEqual(self.client.get(reverse("voice_dataset_restore_json")).status_code, 405)
         self.assertEqual(self.client.get(reverse("voice_dataset_check_json", args=(NEEDS,))).status_code, 405)
         client = Client(enforce_csrf_checks=True)
         client.force_login(self.admin)
-        resp = self.label(NEEDS, "true", client=client)
-        self.assertEqual(resp.status_code, 403)  # not JSON: the page says "reload and try again"
-        self.assertNotEqual(resp.get("Content-Type", ""), "application/json")
-        self.assertIsNone(dataset.get(NEEDS)["label"])
+        for view in CSRF_FAILURE_VIEWS:
+            with self.subTest(view), override_settings(CSRF_FAILURE_VIEW=view):
+                resp = self.label(NEEDS, "true", client=client, HTTP_ACCEPT="application/json")
+                self.assertEqual(resp.status_code, 403)
+                self.assert_not_the_apps_answer(resp)
+                self.assertIsNone(dataset.get(NEEDS)["label"])
         page = client.get(reverse("voice_dataset") + "?label=needs_review").content.decode()
         token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)
         resp = client.post(reverse("voice_dataset_label_json", args=(NEEDS,)),

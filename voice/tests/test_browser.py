@@ -843,6 +843,28 @@ class ClipsReviewBrowserTests(_DataDir, StaticLiveServerTestCase):
         self.assertIsNone(dataset.get(FIRST)["label"])
         self.until(lambda d: self.snack_text() == "Yesterday, 6:15 PM clip → False wake", "its Undo")
 
+    def test_a_failed_csrf_check_reads_the_same_from_either_page(self):
+        """Django's CSRF failure page (the app runtime) and the hub's JSON one (hub.csrf, when the
+        app runs inside the hub) give the same messages: a stale form token is the neutral
+        reload, a session that ended is "Signed out". Nothing is written either way."""
+        from voice.tests.test_label_undo import CSRF_FAILURE_VIEWS
+
+        for view in CSRF_FAILURE_VIEWS:
+            with self.subTest(view), override_settings(CSRF_FAILURE_VIEW=view):
+                self.sign_in()
+                self.open()
+                self.js("document.querySelector('#c-' + arguments[0] + ' input[name=csrfmiddlewaretoken]').value"
+                        " = 'x'.repeat(64)", FIRST)
+                self.click(FIRST, "true")
+                self.until(lambda d: self.err(FIRST) == "Not saved. Reload the page and try again. Reload",
+                           f"stale token message ({view})")
+                self.sign_out()
+                self.click(SECOND, "true")
+                self.until(lambda d: self.err(SECOND) == "Signed out. Reload the page and sign in. Reload",
+                           f"signed out message ({view})")
+                self.assertIsNone(dataset.get(FIRST)["label"])
+                self.assertIsNone(dataset.get(SECOND)["label"])
+
     def test_a_label_while_an_undo_is_on_its_way_same_row(self):
         """Undo is held at the server while the same clip is labelled again: the Undo redraws the
         row first, and the second label still shows its stamp and its own Undo."""
