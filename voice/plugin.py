@@ -3,7 +3,7 @@ from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SE
 
 from .config import (ABOUT_KEY, ABOUT_MAX, DEFAULT_COLLECT_THRESHOLD, DEFAULT_ENDPOINT, DEFAULT_FOLLOW_UP,
                      DEFAULT_MEMORY_MINUTES, DEFAULT_MAX_CLIPS, DEFAULT_MAX_SECONDS, DEFAULT_MODEL,
-                     DEFAULT_SPEECH_REGION,
+                     DEFAULT_SPEECH_REGION, DEFAULT_THRESHOLD,
                      DEFAULT_TRANSCRIPT_DAYS, DEFAULT_TRANSCRIPT_GUEST_DAYS, DEFAULT_VOICE,
                      MODELS, VOICES)
 from .detector import WAKE_WORDS
@@ -23,7 +23,7 @@ spec = PluginSpec(
                 help="Off: screens are told to stop streaming and retry later."),
         Setting("wake_word", "Wake word", CHOICE, "hey_jarvis",
                 choices=tuple((word, label) for word, (_, label) in WAKE_WORDS.items())),
-        Setting("threshold", "Detection threshold", INT, 50, minimum=1, maximum=99, unit="%",
+        Setting("threshold", "Detection threshold", INT, DEFAULT_THRESHOLD, minimum=1, maximum=99, unit="%",
                 help="Score a wake word needs. Lower hears more, and falsely more."),
         Setting("save_clips", "Save detection clips", BOOL, True,
                 help="Keep 3 s of audio around each detection (newest 100) for admins. "

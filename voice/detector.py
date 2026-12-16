@@ -40,8 +40,15 @@ WAKE_WORDS = {
     "hey_jarvis": ("hey_jarvis_v0.1.onnx", "Hey Jarvis"),
     "alexa": ("alexa_v0.1.onnx", "Alexa"),
     "hey_mycroft": ("hey_mycroft_v0.1.onnx", "Hey Mycroft"),
-    # Custom model from blackdiamondhub/bdh-wakeword (release hey_juniper-v2).
-    "hey_juniper": ("hey_juniper_v2.onnx", "Hey Juniper"),
+    # Custom model from blackdiamondhub/bdh-wakeword (release hey_juniper-v4, reviewed at a 70%
+    # threshold). hey_juniper_v2.onnx (release hey_juniper-v2) stays bundled for a rollback: point
+    # this entry back at it, or reinstall voice 0.3.0b18.
+    "hey_juniper": ("hey_juniper_v4.onnx", "Hey Juniper"),
+}
+# sha256 of the custom models as published in their bdh-wakeword releases (the tests check them).
+MODEL_SHA256 = {
+    "hey_juniper_v4.onnx": "4f920150b17f1e49d8d4c1222c9f2931a2e9e5d4802b1764c1e865e5ce97f336",
+    "hey_juniper_v2.onnx": "37747486881ea686983f5588349712d996251223bb491542f20f7608eb41e318",
 }
 DEFAULT_WORD = "hey_jarvis"
 

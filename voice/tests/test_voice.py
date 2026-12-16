@@ -106,8 +106,27 @@ class DetectorTests(SimpleTestCase):
         choices = dict(next(s for s in spec.settings if s.key == "wake_word").choices)
         self.assertEqual(choices["hey_juniper"], "Hey Juniper")
         self.assertEqual(Detector("hey_juniper").wake_model.get_inputs()[0].shape, [1, 16, 96])
-        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"), 0.5)
+        self.assertGreater(score_clip(read_wav(FIXTURES / "hey_juniper.wav"), "hey_juniper"), config.DEFAULT_THRESHOLD / 100)
         self.assertLess(score_clip(read_wav(FIXTURES / "hey_jarvis.wav"), "hey_juniper"), 0.5)
+        self.assertLess(score_clip(read_wav(FIXTURES / "other_speech.wav"), "hey_juniper"), 0.5)
+
+    def test_custom_models_are_the_released_files(self):
+        import hashlib
+
+        from voice import detector
+
+        self.assertEqual(detector.WAKE_WORDS["hey_juniper"][0], "hey_juniper_v4.onnx")
+        for name, sha in detector.MODEL_SHA256.items():
+            with self.subTest(name):
+                self.assertEqual(hashlib.sha256((detector.MODELS_DIR / name).read_bytes()).hexdigest(), sha)
+        # The previous model stays bundled and loadable, so a rollback is a one-line change.
+        self.assertEqual(detector._session("hey_juniper_v2.onnx").get_inputs()[0].shape, [1, 16, 96])
+
+    def test_default_threshold_is_70_and_a_saved_value_wins(self):
+        from voice.plugin import spec
+
+        self.assertEqual(next(s for s in spec.settings if s.key == "threshold").default, 70)
+        self.assertEqual(config.Config().threshold, 0.7)
 
 
 class FakeDetector:
@@ -255,7 +274,7 @@ class ListenSocketTests(_DataDir, SimpleTestCase):
         sent = run_socket(scope(), frames(audio))
         self.assertEqual(sent[0], {"type": "websocket.accept"})
         msgs = texts(sent)
-        self.assertEqual(msgs[0], {"type": "hello", "words": ["hey_jarvis"], "threshold": 0.5,
+        self.assertEqual(msgs[0], {"type": "hello", "words": ["hey_jarvis"], "threshold": 0.7,
                                    "assistant": True, "ping": listen.PING_SECONDS})
         wakes = [m for m in msgs if m["type"] == "wake"]
         self.assertEqual(len(wakes), 1, msgs)
@@ -532,7 +551,7 @@ class DatasetCollectTests(_DataDir, SimpleTestCase):
         [row] = self.saved()
         self.assertEqual(row["score"], 0.45)
         self.assertEqual((row["fired"], row["auto_label"], row["label"]), (0, dataset.NEAR_MISS, None))
-        self.assertEqual((row["ip"], row["threshold"], row["collect_threshold"]), ("192.168.10.195", 0.5, 0.3))
+        self.assertEqual((row["ip"], row["threshold"], row["collect_threshold"]), ("192.168.10.195", 0.7, 0.3))
         self.assert_training_wav(row["id"])
         # The clip ends 1 s after the peak (chunk 31): samples are placed by position.
         ramp = np.arange(5 * SAMPLE_RATE, dtype=np.int64) % 30000

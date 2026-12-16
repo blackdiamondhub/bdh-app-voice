@@ -23,7 +23,7 @@ DEFAULT_MAX_CLIPS = 3000
 
 APP_ID = "voice"
 TTL = 10.0
-DEFAULT_THRESHOLD = 50  # percent
+DEFAULT_THRESHOLD = 70  # percent; hey_juniper-v4 was reviewed at 70 (a saved value wins)
 
 DEFAULT_ENDPOINT = "https://bdh-ai-lodge.openai.azure.com"
 MODELS = (("gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini (fast, cheaper)"),
