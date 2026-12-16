@@ -317,6 +317,25 @@ Clips cover 2 s before and 1 s after the wake. The app keeps the newest 100
 under `/data/voice/clips`, outside the media folder, so they are only served
 to admins.
 
+### Rolling back to 0.3.0b18 (hey_juniper-v2)
+
+0.3.0b18 has no "0 = the wake word's own default": it reads a saved 0 as 1%, so the
+screens would wake on almost any sound. Do it in this order, on each hub:
+
+1. While 0.3.0b19 is still installed, save **Detection threshold = 60** on Settings → Voice
+   (a saved 60 is what 0.3.0b18 expects for hey_juniper-v2).
+2. Then install 0.3.0b18 (Settings → Apps, or `manage.py app_install voice --version 0.3.0b18`).
+3. After the screens reconnect, check that Settings → Voice says it is listening for
+   "Hey Juniper" at 60%.
+
+If step 1 can't be done first (0.3.0b19 already gone or not starting), turn **Listen for
+the wake word** off before the downgrade, set the threshold to 60 on 0.3.0b18, check it,
+and only then turn listening back on.
+
+Without a downgrade (0.3.0b19 or later), roll the model back in code: point
+`WAKE_WORDS["hey_juniper"]` in `voice/detector.py` at `hey_juniper_v2.onnx` again and set
+its `WORD_THRESHOLDS` entry to 60.
+
 ## Wake-word training clips
 
 To train a custom wake word (openWakeWord) on real audio from the screens, the
@@ -535,5 +554,5 @@ The ONNX models in `voice/models/` come from openWakeWord's
   and [hey_juniper-v2](https://github.com/blackdiamondhub/bdh-wakeword/releases/tag/hey_juniper-v2),
   with their evaluation reports). v4 also learned from the hubs' labelled clips. Their training
   data has non-commercial terms too. `voice/detector.py` `MODEL_SHA256` pins both files. v2 stays
-  bundled: to roll back, point `WAKE_WORDS["hey_juniper"]` at it again and set its
-  `WORD_THRESHOLDS` entry to 60 (or reinstall 0.3.0b18 and set the threshold to 60%).
+  bundled for a rollback; see [Rolling back to 0.3.0b18](#rolling-back-to-030b18-hey_juniper-v2)
+  for the order that keeps the threshold safe.
