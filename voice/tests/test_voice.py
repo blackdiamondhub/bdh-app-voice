@@ -370,6 +370,15 @@ class ListenSocketTests(_DataDir, SimpleTestCase):
         self.assertEqual(clips.detections(), [])
         self.assertEqual(listen.screens(), [])
 
+    def test_switched_back_on_is_read_fresh_before_refusing(self):
+        # #48: the switch was cached off a moment ago and the hub has just turned it on.
+        # The screen reconnects at once; it gets a hello, not assistant_off from the cache.
+        self.cfg = config.Config(switched_on=False)
+        self.assertFalse(config.current().switched_on)  # cached off
+        self.cfg = config.Config(switched_on=True)
+        sent = run_socket(scope())
+        self.assertEqual(texts(sent)[0]["type"], "hello")
+
     def test_switching_off_closes_a_live_socket_before_detecting(self):
         from bdh_sdk.assistant import AssistantState
 

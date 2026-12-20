@@ -321,6 +321,10 @@ async def listen(scope, receive, send):
         return
     query = _query(scope)
     cfg = await _config()
+    if cfg.listen and not cfg.switched_on:
+        # The cache may be up to TTL old: a screen turned back on reconnects at once,
+        # so ask the hub again before telling it the switch is off (#48).
+        cfg = await _config(refresh=True)
     await send({"type": "websocket.accept"})
     if not cfg.listen or not cfg.switched_on:
         # Before the hello: kiosks from 1.16 only open the mic after one.
